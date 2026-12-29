@@ -1,5 +1,5 @@
 {
-  "schema": "pcbrebuild.view_hints.v1",
+  "schema": "suwmairka.view_hints.v1",
   "model": "mlx-community/Qwen3-VL-4B-Instruct-4bit",
   "revision": "2fd8dacbdb8f1e54b8c005f081ec5bf79c56376b",
   "load_s": 1.46,

@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "pcbrebuild"
+name = "suwmairka"
 version = "0.1.0"
 description = "Reconstruct calibrated PCB geometry and enclosure views from photos for CAD export."
 readme = "README.md"
@@ -32,11 +32,11 @@ desktop = ["PySide6-Essentials>=6.9,<7"]
 dev = ["pytest>=8.3"]
 
 [project.scripts]
-pcbrebuild = "pcbrebuild.cli:main"
-pcbrebuild-desktop = "pcbrebuild.qtapp.app:main"
+suwmairka = "suwmairka.cli:main"
+suwmairka-desktop = "suwmairka.qtapp.app:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/pcbrebuild"]
+packages = ["src/suwmairka"]
 
 [project.urls]
 Homepage = "https://github.com/kred/suwmairka"

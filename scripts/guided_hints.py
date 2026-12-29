@@ -4,7 +4,7 @@
 Processing is deterministic and uses Python imaging libraries:
   1. Re-compute the board homography from each reconstruction report and
      rectify every source view at 24 px/mm (OpenCV/Pillow).
-  2. Build cleaned/enhanced and edge-map views with ``pcbrebuild.imaging`` and
+  2. Build cleaned/enhanced and edge-map views with ``suwmairka.imaging`` and
      save an analysis sheet; prepare OCR tiles from either the standard Pillow
      tile enhancement or the pre-enhanced board.
   3. Ask the local VLM to transcribe only clearly visible labels in each tile.
@@ -44,8 +44,8 @@ sys.path.insert(0, str(ROOT / "src"))
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
-from pcbrebuild.geometry import solve_board_dimensions
-from pcbrebuild.hints import (
+from suwmairka.geometry import solve_board_dimensions
+from suwmairka.hints import (
     HintResult,
     build_hint_artifact,
     hint_key,
@@ -55,9 +55,9 @@ from pcbrebuild.hints import (
     reconcile_views,
     write_hint_artifact,
 )
-from pcbrebuild.imaging import edge_map_rgb, enhance_board_image, render_analysis_sheet
-from pcbrebuild.models import Measurement
-from pcbrebuild.rectify import rectify_image
+from suwmairka.imaging import edge_map_rgb, enhance_board_image, render_analysis_sheet
+from suwmairka.models import Measurement
+from suwmairka.rectify import rectify_image
 
 TILE_PROMPT = (
     "This is a rectified top-down view of a printed circuit board (cropped section). "

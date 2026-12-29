@@ -68,7 +68,7 @@ def export_svg(source: Mapping[str, Any] | Any, path: str | Path) -> Path:
         f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" '
         f'width="{_num(W)}mm" height="{_num(H)}mm" viewBox="0 0 {_num(W)} {_num(H)}" version="1.1">'
     )
-    lines.append("  <title>PCB Rebuild reconstruction</title>")
+    lines.append("  <title>Suwmairka reconstruction</title>")
     lines.append(
         f"  <desc>Board {_num(W)} x {_num(H)} mm. Units: mm. Origin: top-left, x right, y down. "
         "Layers: BOARD_OUTLINE, HOLES. Verify before fabrication.</desc>"
@@ -264,7 +264,7 @@ def render_proposal_svg(source: Mapping[str, Any] | Any, path: str | Path) -> Pa
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{_num(vb_w * px)}" height="{_num(vb_h * px)}" '
         f'viewBox="{_num(vb_x)} {_num(vb_y)} {_num(vb_w)} {_num(vb_h)}" preserveAspectRatio="xMidYMid meet">'
     )
-    parts.append("  <title>PCB Rebuild proposal preview</title>")
+    parts.append("  <title>Suwmairka proposal preview</title>")
     parts.append(
         f"  <desc>Proposed board {_num(W)} x {_num(H)} mm with {len(holes)} hole(s). "
         "Human-readable preview; outline.svg is the clean CAD export.</desc>"
@@ -443,7 +443,7 @@ def export_obj(source: Mapping[str, Any] | Any, path: str | Path) -> Path:
         return (float(pt[0]), H - float(pt[1]), float(z))
 
     lines: list[str] = []
-    lines.append("# PCB Rebuild enclosure model")
+    lines.append("# Suwmairka enclosure model")
     lines.append(f"# units: mm; X right, Y up (CAD), Z up; board {_num(W)} x {_num(H)} mm; PCB thickness {_num(thickness)} mm")
     verts: list[tuple[float, float, float]] = []
 

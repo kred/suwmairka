@@ -24,9 +24,9 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from PIL import Image, ImageDraw
 
-from pcbrebuild.models import Measurement
-from pcbrebuild.outline import BoardDetectionError, detect_board_quad
-from pcbrebuild.pipeline import load_image_rgb, reconstruct
+from suwmairka.models import Measurement
+from suwmairka.outline import BoardDetectionError, detect_board_quad
+from suwmairka.pipeline import load_image_rgb, reconstruct
 
 
 def main() -> int:

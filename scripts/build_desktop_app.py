@@ -4,9 +4,9 @@
 The app itself is portable Python + PySide6 (Qt widgets). Build each target
 natively (PyInstaller does not cross-compile):
 
-  macOS   -> dist/PCB Rebuild.app   (windowed .app, ad-hoc signed)
-  Windows -> dist/PCB Rebuild/PCB Rebuild.exe
-  Linux   -> dist/PCB Rebuild/PCB Rebuild
+  macOS   -> dist/Suwmairka.app   (windowed .app, ad-hoc signed)
+  Windows -> dist/Suwmairka/Suwmairka.exe
+  Linux   -> dist/Suwmairka/Suwmairka
 
 All build caches, the freeze environment and intermediates stay under .tmp/.
 """
@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FREEZE_ROOT = ROOT / ".tmp" / "desktop_freeze"
 BUILD_ENV = ROOT / ".tmp" / "tools" / "freeze-env"
-APP_NAME = "PCB Rebuild"
+APP_NAME = "Suwmairka"
 
 
 def _env_python() -> Path:
@@ -77,7 +77,7 @@ def customize_macos_bundle(app: Path) -> None:
     data = plistlib.loads(plist_path.read_bytes())
     data.update(
         {
-            "CFBundleIdentifier": "dev.pcbrebuild.app",
+            "CFBundleIdentifier": "dev.suwmairka.app",
             "CFBundleDisplayName": APP_NAME,
             "CFBundleName": APP_NAME,
             "CFBundleShortVersionString": "0.1.0",
@@ -85,7 +85,7 @@ def customize_macos_bundle(app: Path) -> None:
             "LSMinimumSystemVersion": "13.0",
             "NSHighResolutionCapable": True,
             "LSApplicationCategoryType": "public.app-category.graphics-design",
-            "NSHumanReadableCopyright": "PCB Rebuild contributors",
+            "NSHumanReadableCopyright": "Suwmairka contributors",
             "CFBundleDocumentTypes": [
                 {
                     "CFBundleTypeName": "PCB Photo",
@@ -98,7 +98,7 @@ def customize_macos_bundle(app: Path) -> None:
     )
     plist_path.write_bytes(plistlib.dumps(data))
     sign = subprocess.run(
-        ["codesign", "--force", "--deep", "--sign", os.environ.get("PCBREBUILD_CODESIGN_IDENTITY", "-"), "--timestamp=none", str(app)],
+        ["codesign", "--force", "--deep", "--sign", os.environ.get("SUWMAIRKA_CODESIGN_IDENTITY", "-"), "--timestamp=none", str(app)],
         capture_output=True,
         text=True,
     )
@@ -143,7 +143,7 @@ def main() -> int:
         "--exclude-module", "PySide6.QtWebEngineCore",
     ]
     if sys.platform == "darwin":
-        cmd += ["--osx-bundle-identifier", "dev.pcbrebuild.app"]
+        cmd += ["--osx-bundle-identifier", "dev.suwmairka.app"]
         if icns:
             cmd += ["--icon", str(icns)]
     elif sys.platform.startswith("win") and ico:

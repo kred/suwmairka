@@ -20,10 +20,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pcbrebuild.geometry import solve_board_dimensions
-from pcbrebuild.models import Measurement
-from pcbrebuild.outline import BoardDetectionError, detect_board_quad
-from pcbrebuild.pipeline import load_image_rgb, reconstruct
+from suwmairka.geometry import solve_board_dimensions
+from suwmairka.models import Measurement
+from suwmairka.outline import BoardDetectionError, detect_board_quad
+from suwmairka.pipeline import load_image_rgb, reconstruct
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_DIR = ROOT / "fixtures" / "validation" / "real_pcbs"
@@ -123,7 +123,7 @@ def test_cm4_real_photo_hole_pitch_calibration_and_mounting_holes(tmp_path: Path
 
 def test_cm4_auto_detection_background_fallback_handles_rounded_corners() -> None:
     """Uniform studio background mask recovers true outer edges despite rounded corners/highlight."""
-    from pcbrebuild.outline import _uniform_background_quad
+    from suwmairka.outline import _uniform_background_quad
 
     e = _cm4_entry(); gv = e["geometry_validation"]
     image = load_image_rgb(ROOT / e["file"])

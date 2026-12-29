@@ -1,4 +1,4 @@
-"""Command-line interface for PCB Rebuild."""
+"""Command-line interface for Suwmairka."""
 
 from __future__ import annotations
 
@@ -246,16 +246,16 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 
 
 def _project_root() -> Path:
-    """Repository root for source checkouts (src/pcbrebuild/cli.py -> root)."""
+    """Repository root for source checkouts (src/suwmairka/cli.py -> root)."""
     return Path(__file__).resolve().parents[2]
 
 
 def _desktop_artifact(root: Path) -> Path:
     if sys.platform == "darwin":
-        return root / "dist" / "PCB Rebuild.app"
+        return root / "dist" / "Suwmairka.app"
     if sys.platform.startswith("win"):
-        return root / "dist" / "PCB Rebuild" / "PCB Rebuild.exe"
-    return root / "dist" / "PCB Rebuild" / "PCB Rebuild"
+        return root / "dist" / "Suwmairka" / "Suwmairka.exe"
+    return root / "dist" / "Suwmairka" / "Suwmairka"
 
 
 def _desktop_main(argv: list[str] | None = None) -> int:
@@ -297,7 +297,7 @@ def _cmd_app(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="pcbrebuild", description="Reconstruct calibrated PCB geometry from a photo and caliper measurements.")
+    parser = argparse.ArgumentParser(prog="suwmairka", description="Reconstruct calibrated PCB geometry from a photo and caliper measurements.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     rec = sub.add_parser("reconstruct", help="Reconstruct board outline and holes from a photo")

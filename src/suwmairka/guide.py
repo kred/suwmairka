@@ -20,7 +20,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 from .geometry import order_quad, signed_area
 from .outline import BoardDetectionError, assess_edge_support, detect_board_quad
 
-GUIDE_SCHEMA = "pcbrebuild.measurement_guide.v1"
+GUIDE_SCHEMA = "suwmairka.measurement_guide.v1"
 
 
 def _load_font(size: int) -> ImageFont.ImageFont:

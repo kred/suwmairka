@@ -17,7 +17,7 @@ from typing import Any
 
 from PIL import Image, ImageEnhance, ImageFilter
 
-SCHEMA = "pcbrebuild.silkscreen_hints.v1"
+SCHEMA = "suwmairka.silkscreen_hints.v1"
 DEFAULT_MODEL = "mlx-community/Qwen3-VL-4B-Instruct-4bit"
 OCR_PROMPT = (
     "Read all visible silkscreen text printed on this PCB. "

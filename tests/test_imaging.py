@@ -7,17 +7,17 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from pcbrebuild.geometry import order_quad, solve_board_dimensions
-from pcbrebuild.imaging import (
+from suwmairka.geometry import order_quad, solve_board_dimensions
+from suwmairka.imaging import (
     edge_map_rgb,
     enhance_board_image,
     geometric_correction_info,
     measure_rectangularity,
     render_analysis_sheet,
 )
-from pcbrebuild.models import Measurement
-from pcbrebuild.pipeline import load_image_rgb, reconstruct
-from pcbrebuild.rectify import rectify_image
+from suwmairka.models import Measurement
+from suwmairka.pipeline import load_image_rgb, reconstruct
+from suwmairka.rectify import rectify_image
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -157,7 +157,7 @@ def test_measure_rectangularity_is_canonical_at_different_ppm(standard_image, st
 
 
 def test_straightening_proof_and_hole_candidate_sheet_artifacts(tmp_path: Path, standard_image, standard_truth, standard_measurements) -> None:
-    from pcbrebuild.imaging import render_hole_candidate_sheet, render_straightening_proof
+    from suwmairka.imaging import render_hole_candidate_sheet, render_straightening_proof
 
     corners = order_quad(standard_truth["corners_px"])
     cal, H = solve_board_dimensions(corners, standard_measurements)

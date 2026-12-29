@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate desktop app icons for PCB Rebuild (Pillow only).
+"""Generate desktop app icons for Suwmairka (Pillow only).
 
 Outputs AppIcon.ico for Windows and, when iconutil is available, AppIcon.icns
 for macOS. Linux builds use the runtime QIcon / themed window icon.

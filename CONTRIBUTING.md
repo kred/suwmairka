@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for considering a contribution to PCB Rebuild.
+Thanks for considering a contribution to Suwmairka.
 
 ## Development setup
 

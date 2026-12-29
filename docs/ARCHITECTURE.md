@@ -1,6 +1,6 @@
 # Architecture
 
-PCB Rebuild is organized around a deterministic geometry pipeline with two front ends: a command-line interface for single-photo reconstructions and a native PySide6 desktop application for multi-view projects.
+Suwmairka is organized around a deterministic geometry pipeline with two front ends: a command-line interface for single-photo reconstructions and a native PySide6 desktop application for multi-view projects.
 
 ## Pipeline overview
 
@@ -44,7 +44,7 @@ The resulting image-to-board homography maps photo pixels to millimetres and dri
 
 ### Desktop application
 
-`src/pcbrebuild/qtapp/` contains the native Qt Widgets application:
+`src/suwmairka/qtapp/` contains the native Qt Widgets application:
 
 - `project_window.py` implements the five-step workspace: Photos, Analyze, Outline, Parts & holes, Export.
 - `analysis_worker.py` runs processing and optional local hint generation on a background thread.

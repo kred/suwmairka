@@ -9,7 +9,7 @@ from pathlib import Path
 
 def resolve_work_root() -> Path:
     """Project-local .tmp for source/checkout runs, Application Support for installed copies."""
-    env = os.environ.get("PCBREBUILD_WORK_DIR")
+    env = os.environ.get("SUWMAIRKA_WORK_DIR")
     if env:
         root = Path(env).expanduser()
     else:
@@ -23,7 +23,7 @@ def resolve_work_root() -> Path:
         for start in candidates:
             for parent in [start, *start.parents]:
                 try:
-                    if (parent / "pyproject.toml").is_file() and (parent / "src/pcbrebuild/qtapp/project_window.py").is_file():
+                    if (parent / "pyproject.toml").is_file() and (parent / "src/suwmairka/qtapp/project_window.py").is_file():
                         project = parent
                         break
                 except OSError:
@@ -36,6 +36,6 @@ def resolve_work_root() -> Path:
             from PySide6.QtCore import QStandardPaths
 
             base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
-            root = (Path(base) if base else Path.home() / ".pcbrebuild") / "sessions"
+            root = (Path(base) if base else Path.home() / ".suwmairka") / "sessions"
     root.mkdir(parents=True, exist_ok=True)
     return root

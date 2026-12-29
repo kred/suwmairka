@@ -11,9 +11,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pcbrebuild.models import Measurement
-from pcbrebuild.outline import BoardDetectionError, detect_board_quad
-from pcbrebuild.pipeline import load_image_rgb, reconstruct
+from suwmairka.models import Measurement
+from suwmairka.outline import BoardDetectionError, detect_board_quad
+from suwmairka.pipeline import load_image_rgb, reconstruct
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONT = ROOT / "IMG_20261229_110851673_HDR.jpg"

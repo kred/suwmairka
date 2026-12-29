@@ -24,8 +24,8 @@ AMBER = "#fbbf24"
 DANGER = "#fb7185"
 
 # Replaced with QFontDatabase's platform fixed-width family in apply_dark_theme().
-MONO_FAMILY = "__PCBREBUILD_MONO_FAMILY__"
-SANS_FAMILY = '__PCBREBUILD_SANS_FAMILY__'
+MONO_FAMILY = "__SUWMAIRKA_MONO_FAMILY__"
+SANS_FAMILY = '__SUWMAIRKA_SANS_FAMILY__'
 
 DARK_QSS = f"""
 QWidget {{

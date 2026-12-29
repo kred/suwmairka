@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Optional local-VLM part/plane hints for the enclosure plane editor.
 
-The deterministic CV pass (``pcbrebuild.planes.detect_planes``) already proposes
+The deterministic CV pass (``suwmairka.planes.detect_planes``) already proposes
 part footprints.  This helper asks a local MLX VLM (Qwen3-VL-4B by default) for
 labels and coarse boxes on the rectified board.  Boxes are parsed by the hint
 boundary (``parse_part_hints``) and later snapped to the deterministic image
-mask by ``pcbrebuild.planes.merge_plane_hints``; raw VLM boxes never become
+mask by ``suwmairka.planes.merge_plane_hints``; raw VLM boxes never become
 exported geometry without human confirmation.
 
 Run in the project-local MLX environment:
@@ -25,7 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from pcbrebuild.planes import PART_HINT_PROMPT, parse_part_hints
+from suwmairka.planes import PART_HINT_PROMPT, parse_part_hints
 
 
 def main() -> int:
@@ -57,7 +57,7 @@ def main() -> int:
     text = getattr(gen, "text", str(gen))
     hints = parse_part_hints(text, width_mm, height_mm)
     payload = {
-        "schema": "pcbrebuild.part_hints.v1",
+        "schema": "suwmairka.part_hints.v1",
         "model": args.model,
         "revision": args.revision,
         "image": str(Path(args.image)),

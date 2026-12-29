@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from pcbrebuild.hints import (
+from suwmairka.hints import (
     FORBIDDEN_GEOMETRY_KEYS,
     HintResult,
     build_hint_artifact,
@@ -52,7 +52,7 @@ def test_hint_artifact_is_strictly_non_geometric() -> None:
         peak_memory_gb=4.3,
     )
     artifact = build_hint_artifact(result, source_image="photo.jpg")
-    assert artifact["schema"] == "pcbrebuild.silkscreen_hints.v1"
+    assert artifact["schema"] == "suwmairka.silkscreen_hints.v1"
     assert artifact["hints_only"] is True
     assert artifact["used_for_geometry"] is False
     assert artifact["human_confirmation_required"] is True

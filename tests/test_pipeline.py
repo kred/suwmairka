@@ -7,10 +7,10 @@ import ezdxf
 import numpy as np
 import pytest
 
-from pcbrebuild.geometry import CalibrationError
-from pcbrebuild.models import Measurement
-from pcbrebuild.pipeline import load_image_rgb, reconstruct
-from pcbrebuild.synth import CASES, make_case
+from suwmairka.geometry import CalibrationError
+from suwmairka.models import Measurement
+from suwmairka.pipeline import load_image_rgb, reconstruct
+from suwmairka.synth import CASES, make_case
 
 
 def test_full_pipeline_from_synthetic_photo(standard_image, standard_measurements, tmp_path: Path) -> None:
@@ -78,8 +78,8 @@ def test_extra_third_measurement_improves_or_preserves_accuracy(standard_image, 
     # Verify that a third independent valid span is accepted and reported with residual.
     t = standard_truth
     corner_map = {h["id"]: (h["x_mm"], h["y_mm"]) for h in t["holes"]}
-    from pcbrebuild.geometry import board_to_image
-    from pcbrebuild.geometry import solve_board_dimensions
+    from suwmairka.geometry import board_to_image
+    from suwmairka.geometry import solve_board_dimensions
 
     cal0, H = solve_board_dimensions(np.asarray(t["corners_px"]), standard_measurements)
     a_mm, b_mm = corner_map["H1"], corner_map["H5"]
@@ -95,8 +95,8 @@ def test_extra_third_measurement_improves_or_preserves_accuracy(standard_image, 
 
 def test_reconstruct_quarter_turn_rotates_frame_consistently(standard_image, standard_truth, standard_measurements, tmp_path: Path) -> None:
     """90-degree output rotation swaps board axes and rotates holes without changing shape accuracy."""
-    from pcbrebuild.geometry import board_to_image_homography, apply_homography, solve_board_dimensions
-    from pcbrebuild.rectify import quarter_turn_homography
+    from suwmairka.geometry import board_to_image_homography, apply_homography, solve_board_dimensions
+    from suwmairka.rectify import quarter_turn_homography
     import numpy as np
 
     corners = np.asarray(standard_truth["corners_px"], dtype=float)

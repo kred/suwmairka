@@ -1,10 +1,10 @@
-# PCB Rebuild
+# Suwmairka
 
-PCB Rebuild turns photos of a populated or bare PCB into dimensionally calibrated geometry for CAD and enclosure work. It runs entirely on your machine as a Python library, CLI, and native PySide6 desktop app.
+Suwmairka turns photos of a populated or bare PCB into dimensionally calibrated geometry for CAD and enclosure work. It runs entirely on your machine as a Python library, CLI, and native PySide6 desktop app.
 
 The pipeline uses deterministic computer vision (OpenCV, NumPy, SciPy, Pillow) for calibration, outline tracing, hole detection, part boxes, and exports. Optional local vision-language model hints can suggest labels and coarse boxes, but they never supply final coordinates or dimensions.
 
-![PCB Rebuild desktop app — Outline step](docs/assets/qt-app-flow-outline.jpg)
+![Suwmairka desktop app — Outline step](docs/assets/qt-app-flow-outline.jpg)
 
 ## Features
 
@@ -53,7 +53,7 @@ pip install -e ".[desktop,dev]"
 ### Desktop app
 
 ```bash
-.venv/bin/pcbrebuild app          # or: .venv/bin/pcbrebuild-desktop
+.venv/bin/suwmairka app          # or: .venv/bin/suwmairka-desktop
 ```
 
 1. **Photos** — add photos of the same board, check quality/duplicate warnings, assign a plane label, and rotate/flip photos upright if needed.
@@ -66,23 +66,23 @@ pip install -e ".[desktop,dev]"
 
 ```bash
 # Generate a synthetic demo board with ground truth
-.venv/bin/pcbrebuild synth --out outputs/synth --cases standard_100x65
+.venv/bin/suwmairka synth --out outputs/synth --cases standard_100x65
 
 # Reconstruct from a photo: each measurement is x1,y1,x2,y2,length_mm
-.venv/bin/pcbrebuild reconstruct outputs/synth/standard_100x65/photo.jpg \
+.venv/bin/suwmairka reconstruct outputs/synth/standard_100x65/photo.jpg \
   --measure "width=229.43,308.33,1193.63,154.00,100" \
   --measure "height=229.43,308.33,328.85,946.00,65" \
   --out outputs/standard
 
 # Capture-quality guide with suggested caliper spans
-.venv/bin/pcbrebuild guide fixtures/real/IMG_20261225_104626330_HDR.jpg \
+.venv/bin/suwmairka guide fixtures/real/IMG_20261225_104626330_HDR.jpg \
   --out outputs/guide/demo
 
 # Run the synthetic acceptance benchmark
-.venv/bin/pcbrebuild benchmark --out outputs/benchmark
+.venv/bin/suwmairka benchmark --out outputs/benchmark
 ```
 
-Useful reconstruction options: `--corners "x,y; x,y; x,y; x,y"` (manual TL, TR, BR, BL), `--spec manifest.json`, `--rotate 90`, `--shape auto|rectangle|polygon`, `--ppm 20`, `--no-holes`. Run `pcbrebuild reconstruct --help` for all options.
+Useful reconstruction options: `--corners "x,y; x,y; x,y; x,y"` (manual TL, TR, BR, BL), `--spec manifest.json`, `--rotate 90`, `--shape auto|rectangle|polygon`, `--ppm 20`, `--no-holes`. Run `suwmairka reconstruct --help` for all options.
 
 ### Python
 
@@ -90,8 +90,8 @@ Useful reconstruction options: `--corners "x,y; x,y; x,y; x,y"` (manual TL, TR, 
 from PIL import Image
 import numpy as np
 
-from pcbrebuild.models import Measurement
-from pcbrebuild.pipeline import reconstruct
+from suwmairka.models import Measurement
+from suwmairka.pipeline import reconstruct
 
 image = np.asarray(Image.open("board.jpg").convert("RGB"))
 measurements = [
@@ -156,11 +156,11 @@ Detailed design notes are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q
 
 # Run benchmark
-.venv/bin/pcbrebuild benchmark --out outputs/benchmark
+.venv/bin/suwmairka benchmark --out outputs/benchmark
 
 # Native app smoke test (writes smoke.json + screenshots)
-QT_QPA_PLATFORM=offscreen PCBREBUILD_SMOKE_SAVE_DIR=.tmp/qt_smoke/saved \
-  .venv/bin/python -m pcbrebuild.qtapp.app --smoke .tmp/qt_smoke
+QT_QPA_PLATFORM=offscreen SUWMAIRKA_SMOKE_SAVE_DIR=.tmp/qt_smoke/saved \
+  .venv/bin/python -m suwmairka.qtapp.app --smoke .tmp/qt_smoke
 
 # Build a standalone bundle for the current OS
 .venv/bin/python scripts/build_desktop_app.py
@@ -173,7 +173,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development and contribution guidelin
 ## Project layout
 
 ```text
-src/pcbrebuild/
+src/suwmairka/
   geometry.py       homography and metric calibration solver
   outline.py        board corner/edge detection
   shape.py          outline tracing and polygon helpers
@@ -198,6 +198,6 @@ docs/               architecture notes, screenshots, roadmap
 
 ## License and attribution
 
-PCB Rebuild is released under the [MIT License](LICENSE).
+Suwmairka is released under the [MIT License](LICENSE).
 
 The third-party PCB photos under `fixtures/validation/real_pcbs/` keep their original licenses (Public Domain, CC0, or CC BY 2.0); see [fixtures/validation/real_pcbs/ATTRIBUTION.md](fixtures/validation/real_pcbs/ATTRIBUTION.md). Optional model weights are not redistributed in this repository.

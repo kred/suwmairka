@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import numpy as np
 
-from pcbrebuild.features import HoleParams, detect_holes
-from pcbrebuild.geometry import solve_board_dimensions
-from pcbrebuild.rectify import rectify_image
+from suwmairka.features import HoleParams, detect_holes
+from suwmairka.geometry import solve_board_dimensions
+from suwmairka.rectify import rectify_image
 
 
 def _rectified(standard_image, standard_truth, standard_measurements):
-    from pcbrebuild.geometry import order_quad
+    from suwmairka.geometry import order_quad
 
     corners = order_quad(standard_truth["corners_px"])
     cal, H = solve_board_dimensions(corners, standard_measurements)
@@ -73,7 +73,7 @@ def test_hough_radius_bounds_are_stable_under_float_scale_noise(monkeypatch) -> 
     """A scale like 550 / 55.000000000000014 must not shrink minRadius from 10 to 9."""
     import cv2
 
-    from pcbrebuild.rectify import RectifiedImage
+    from suwmairka.rectify import RectifiedImage
 
     seen = {}
 
@@ -88,8 +88,8 @@ def test_hough_radius_bounds_are_stable_under_float_scale_noise(monkeypatch) -> 
 
 
 def test_hole_candidates_carry_pillow_interior_evidence(standard_image, standard_truth, standard_measurements) -> None:
-    from pcbrebuild.features import detect_holes
-    from pcbrebuild.geometry import order_quad
+    from suwmairka.features import detect_holes
+    from suwmairka.geometry import order_quad
 
     corners = order_quad(standard_truth["corners_px"])
     cal, H = solve_board_dimensions(corners, standard_measurements)
@@ -105,9 +105,9 @@ def test_hole_candidates_carry_pillow_interior_evidence(standard_image, standard
 
 def test_detection_handles_light_hole_interiors(tmp_path) -> None:
     """Holes showing a bright table through the board must be found as well as dark ones."""
-    from pcbrebuild.geometry import apply_homography, order_quad
-    from pcbrebuild.pipeline import load_image_rgb
-    from pcbrebuild.synth import CASES, make_case
+    from suwmairka.geometry import apply_homography, order_quad
+    from suwmairka.pipeline import load_image_rgb
+    from suwmairka.synth import CASES, make_case
 
     # The steep case uses a bright table showing through the holes, strong tilt and rotation.
     truth = make_case(CASES["steep_120x80"], tmp_path / "steep", write_annotated=False)
@@ -115,11 +115,11 @@ def test_detection_handles_light_hole_interiors(tmp_path) -> None:
     corners = order_quad(truth["corners_px"])
     W, H = truth["board"]["width_mm"], truth["board"]["height_mm"]
     # Use truth calibration: map mm points back to the photo to build exact measurement spans.
-    from pcbrebuild.geometry import board_to_image_homography
+    from suwmairka.geometry import board_to_image_homography
 
     H_b2i = board_to_image_homography(corners, W, H)
     pts = apply_homography(H_b2i, [[0, 0], [W, 0], [0, H]])
-    from pcbrebuild.models import Measurement
+    from suwmairka.models import Measurement
 
     ms = [Measurement("w", tuple(pts[0]), tuple(pts[1]), W), Measurement("h", tuple(pts[0]), tuple(pts[2]), H)]
     cal, H_i2b = solve_board_dimensions(corners, ms)
@@ -134,8 +134,8 @@ def test_detection_handles_light_hole_interiors(tmp_path) -> None:
 
 
 def test_hole_detection_is_stable_across_rectification_resolution(standard_image, standard_truth, standard_measurements) -> None:
-    from pcbrebuild.geometry import order_quad
-    from pcbrebuild.geometry import solve_board_dimensions
+    from suwmairka.geometry import order_quad
+    from suwmairka.geometry import solve_board_dimensions
 
     corners = order_quad(standard_truth["corners_px"])
     cal, H = solve_board_dimensions(corners, standard_measurements)

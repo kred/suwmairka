@@ -53,7 +53,7 @@ from .shape import (
     transform_plan_points,
 )
 
-SCHEMA = "pcbrebuild.plane_project.v1"
+SCHEMA = "suwmairka.plane_project.v1"
 PLANE_PAD_MM = 20.0
 OUTLINE_EDIT_MARGIN_MM = PLANE_PAD_MM
 ROLES = ("top", "bottom", "front", "back", "left", "right")
@@ -4005,7 +4005,7 @@ def build_ports_export(project: PlaneProject) -> dict[str, Any]:
                 port["wall_rects_by_view"] = wall_rects
         ports.append(port)
     return {
-        "schema": "pcbrebuild.enclosure_ports.v1",
+        "schema": "suwmairka.enclosure_ports.v1",
         "units": "mm",
         "board_mm": {"width": project.width_mm, "depth": project.depth_mm, "height": project.height_mm},
         "board_thickness_mm": project.board_thickness_mm,
@@ -4086,7 +4086,7 @@ def export_project_obj(project: PlaneProject, path: str | Path) -> Path:
     outline_top = (top_view or {}).get("outline_mm") or rectangle_outline(W, D)
     parts = project.joint_parts()
     lines: list[str] = [
-        "# PCB Rebuild multi-view enclosure assembly (millimetres, Z up)",
+        "# Suwmairka multi-view enclosure assembly (millimetres, Z up)",
         f"# board {W:g} x {D:g} mm; PCB slab thickness {thick:g} mm; top z {top_z:g}; enclosure reference height {H:g}",
         "# groups: PCB_SLAB_TOP/BOTTOM/SIDE, PART_<side>_<id>, HOLE_<id>, PLANE_<role> reference sheets",
         f"# slab z range: {bot_z:g} .. {top_z:g}",

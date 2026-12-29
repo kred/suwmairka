@@ -6,8 +6,8 @@ import ezdxf
 import numpy as np
 import pytest
 
-from pcbrebuild.export import export_dxf, export_svg, render_proposal_svg
-from pcbrebuild.models import Board, Calibration, Hole, Measurement, Reconstruction
+from suwmairka.export import export_dxf, export_svg, render_proposal_svg
+from suwmairka.models import Board, Calibration, Hole, Measurement, Reconstruction
 
 SVG_NS = "{http://www.w3.org/2000/svg}"
 

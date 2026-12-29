@@ -25,11 +25,11 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from pcbrebuild.benchmark import _validate_dxf, _validate_svg
-from pcbrebuild.geometry import image_to_board, solve_board_dimensions
-from pcbrebuild.models import Measurement
-from pcbrebuild.outline import detect_board_quad
-from pcbrebuild.pipeline import load_image_rgb, reconstruct
+from suwmairka.benchmark import _validate_dxf, _validate_svg
+from suwmairka.geometry import image_to_board, solve_board_dimensions
+from suwmairka.models import Measurement
+from suwmairka.outline import detect_board_quad
+from suwmairka.pipeline import load_image_rgb, reconstruct
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_DIR = REPO_ROOT / "fixtures" / "real"
@@ -64,7 +64,7 @@ def test_real_photo_fixture_hash_and_exif_orientation(real_image: np.ndarray) ->
 
 def test_real_photo_auto_detection_segments_green_board_near_envelope(real_image: np.ndarray) -> None:
     """Cluttered-scene fallback: green-solder-mask segmentation gives a usable board envelope."""
-    from pcbrebuild.geometry import signed_area
+    from suwmairka.geometry import signed_area
 
     quad = detect_board_quad(real_image)
     assert quad.shape == (4, 2) and np.all(np.isfinite(quad))
@@ -105,7 +105,7 @@ def test_real_photo_cutting_mat_grid_calibration_sanity() -> None:
 
 def test_real_photo_edge_support_flags_occluded_right_side(real_image: np.ndarray, manual_case: dict, tmp_path: Path) -> None:
     """Edges, not just corner clicks, matter: the right side here hides under the S1 connector."""
-    from pcbrebuild.outline import assess_edge_support
+    from suwmairka.outline import assess_edge_support
 
     corners = np.asarray(manual_case["corners_px"], dtype=float)
     edges = assess_edge_support(real_image, corners)

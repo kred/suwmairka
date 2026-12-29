@@ -9,9 +9,9 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from pcbrebuild.plane_project import PlaneProject
-from pcbrebuild.planes import OVERHANG_LIMIT_MM, normalize_plane
-from pcbrebuild.shape import detect_board_polygon, point_in_polygon
+from suwmairka.plane_project import PlaneProject
+from suwmairka.planes import OVERHANG_LIMIT_MM, normalize_plane
+from suwmairka.shape import detect_board_polygon, point_in_polygon
 
 
 def _board_rgb(w_px: int = 1100, h_px: int = 360) -> np.ndarray:
@@ -170,7 +170,7 @@ def test_component_boxes_change_outline_geometry_fill_and_cutout_snap() -> None:
 
 
 def test_bottom_side_connector_projects_to_wall_cutout_and_ports(tmp_path: Path) -> None:
-    from pcbrebuild.plane_project import build_ports_export
+    from suwmairka.plane_project import build_ports_export
 
     proj = PlaneProject(tmp_path / "p", width_mm=55, depth_mm=18, height_mm=12, board_top_z_mm=0.0)
     blank = tmp_path / "blank.png"
@@ -272,7 +272,7 @@ def test_cross_side_mismatched_kind_and_duplicate_plan_views_cluster_into_one_pa
 
 
 def test_bottom_outline_candidate_and_llm_hint_can_select_bottom(tmp_path: Path) -> None:
-    from pcbrebuild.synth import CASES, make_case
+    from suwmairka.synth import CASES, make_case
 
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
     top_img = tmp_path / "top.jpg"
@@ -323,7 +323,7 @@ def test_bottom_outline_candidate_and_llm_hint_can_select_bottom(tmp_path: Path)
 
 
 def test_multiple_photos_per_side_role_and_multiple_plan_views(tmp_path: Path) -> None:
-    from pcbrebuild.synth import CASES, make_case
+    from suwmairka.synth import CASES, make_case
 
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
     top_img = tmp_path / "top.jpg"
@@ -390,7 +390,7 @@ def test_multiple_photos_per_side_role_and_multiple_plan_views(tmp_path: Path) -
 
 
 def test_select_llm_views_defaults_to_clean_plan_images_only(tmp_path: Path) -> None:
-    from pcbrebuild.qtapp.analysis_worker import select_llm_views
+    from suwmairka.qtapp.analysis_worker import select_llm_views
 
     proj = PlaneProject(tmp_path / "p", width_mm=55, depth_mm=18, height_mm=12)
     img = tmp_path / "blank.png"

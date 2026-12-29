@@ -3,7 +3,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from pcbrebuild.shape import (
+from suwmairka.shape import (
     detect_board_polygon,
     normalize_outline_mm,
     point_in_polygon,

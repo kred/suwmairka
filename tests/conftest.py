@@ -10,14 +10,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 
-from pcbrebuild.models import Measurement
-from pcbrebuild.pipeline import load_image_rgb
-from pcbrebuild.synth import CASES, make_case
+from suwmairka.models import Measurement
+from suwmairka.pipeline import load_image_rgb
+from suwmairka.synth import CASES, make_case
 
 
 @pytest.fixture(scope="session")
 def standard_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    out = tmp_path_factory.mktemp("pcbrebuild_synth") / "standard_100x65"
+    out = tmp_path_factory.mktemp("suwmairka_synth") / "standard_100x65"
     make_case(CASES["standard_100x65"], out, write_annotated=False)
     return out
 
@@ -44,7 +44,7 @@ def standard_measurements(standard_truth: dict) -> list[Measurement]:
 def qapp():
     from PySide6.QtWidgets import QApplication
 
-    from pcbrebuild.qtapp.theme import apply_dark_theme
+    from suwmairka.qtapp.theme import apply_dark_theme
 
     app = QApplication.instance() or QApplication(["pytest"])
     apply_dark_theme(app)

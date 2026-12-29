@@ -1,4 +1,4 @@
-"""Reusable Qt widgets for the PCB Rebuild desktop UI."""
+"""Reusable Qt widgets for the Suwmairka desktop UI."""
 
 from __future__ import annotations
 

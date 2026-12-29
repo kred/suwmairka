@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from pcbrebuild.cli import main, parse_measurement_arg
+from suwmairka.cli import main, parse_measurement_arg
 
 
 def test_parse_measurement_arg_variants() -> None:
@@ -83,7 +83,7 @@ def test_cli_guide_writes_overlay_and_endpoints(standard_dir: Path, standard_tru
     for name in ("guide.json", "guide_overlay.jpg", "guide_endpoints.jpg"):
         assert (out / name).is_file(), name
     data = json.loads((out / "guide.json").read_text())
-    assert data["schema"] == "pcbrebuild.measurement_guide.v1"
+    assert data["schema"] == "suwmairka.measurement_guide.v1"
     required = [s for s in data["suggested_spans"] if s["role"] == "required"]
     assert len(required) == 2
     # Manual corners via the CLI flag override auto detection.

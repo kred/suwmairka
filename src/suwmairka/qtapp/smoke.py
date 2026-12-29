@@ -1,6 +1,6 @@
 """End-to-end smoke automation for ProjectWindow (source or frozen bundle).
 
-Run with:  pcbrebuild app --smoke <out_dir>   or   "PCB Rebuild" --smoke <out_dir>
+Run with:  suwmairka app --smoke <out_dir>   or   "Suwmairka" --smoke <out_dir>
 Writes smoke.json plus deterministic widget screenshots to <out_dir>.
 """
 

@@ -11,7 +11,7 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
-from pcbrebuild.qtapp.canvases import (
+from suwmairka.qtapp.canvases import (
     BoardCanvas,
     SHAPE_EDGE_HIT_PX,
     SHAPE_VERTEX_HALF_PX,
@@ -21,9 +21,9 @@ from pcbrebuild.qtapp.canvases import (
     insert_point_on_edge,
     nearest_edge_mm,
 )
-from pcbrebuild.plane_project import PlaneProject
-from pcbrebuild.qtapp.state import HoleDraft
-from pcbrebuild.qtapp.view_state import ViewState
+from suwmairka.plane_project import PlaneProject
+from suwmairka.qtapp.state import HoleDraft
+from suwmairka.qtapp.view_state import ViewState
 
 ROOT = Path(__file__).resolve().parents[1]
 

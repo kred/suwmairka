@@ -12,12 +12,12 @@ import pytest
 import xml.etree.ElementTree as ET
 from PIL import Image, ImageDraw
 
-from pcbrebuild.plane_project import (
+from suwmairka.plane_project import (
     PlaneProject,
     build_ports_export,
     plane_dims,
 )
-from pcbrebuild.synth import CASES, make_case
+from suwmairka.synth import CASES, make_case
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONT = ROOT / "IMG_20261229_110851673_HDR.jpg"
@@ -312,8 +312,8 @@ def test_photos_orientation_is_applied_before_analysis_and_llm_input(tmp_path: P
 
 
 def test_padded_llm_input_keeps_overhang_and_accepts_overhang_hint(tmp_path: Path) -> None:
-    from pcbrebuild.geometry import apply_homography, board_to_image_homography
-    from pcbrebuild.plane_project import plane_dims
+    from suwmairka.geometry import apply_homography, board_to_image_homography
+    from suwmairka.plane_project import plane_dims
 
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=True)
     truth = json.loads((tmp_path / "synth" / "truth.json").read_text())
@@ -402,7 +402,7 @@ def test_manual_side_orientation_survives_auto_role_classification(tmp_path: Pat
 
 
 def test_outline_points_can_extend_into_padded_margin_with_edge_dimensions(tmp_path: Path) -> None:
-    from pcbrebuild.plane_project import measure_outline_mm
+    from suwmairka.plane_project import measure_outline_mm
 
     proj = PlaneProject(tmp_path / "p", width_mm=55, depth_mm=18, height_mm=12)
     blank = tmp_path / "blank.png"

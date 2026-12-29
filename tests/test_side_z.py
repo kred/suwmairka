@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-from pcbrebuild.plane_project import PlaneProject
+from suwmairka.plane_project import PlaneProject
 
 
 def _manual_top_project(out: Path, *, width: float = 100.0, depth: float = 65.0) -> tuple[PlaneProject, Path]:

@@ -1,4 +1,4 @@
-"""Multi-step PCB Rebuild project window.
+"""Multi-step Suwmairka project window.
 
   1 Photos  -> import top/bottom/front/right/left/back photos
   2 Analyze -> cleaned previews, auto/manual plane roles, LLM hints, checklist
@@ -63,13 +63,13 @@ class ProjectWindow(QMainWindow):
 
     def __init__(self, work_root: str | Path, *, auto_llm: bool = True, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("PCB Rebuild")
+        self.setWindowTitle("Suwmairka")
         self.resize(1480, 960)
         self.setMinimumSize(1220, 780)
         self.setAcceptDrops(True)
         self.work_root = Path(work_root)
         self.project = PlaneProject(self.work_root / "project")
-        self.auto_llm = bool(auto_llm) and os.environ.get("PCBREBUILD_DISABLE_AUTO_LLM") != "1"
+        self.auto_llm = bool(auto_llm) and os.environ.get("SUWMAIRKA_DISABLE_AUTO_LLM") != "1"
         self.step = 0
         self._selected_view_id: str | None = None
         self._preview_cleaned = True
@@ -111,7 +111,7 @@ class ProjectWindow(QMainWindow):
         # Header: brand + 5 step pills
         head = QHBoxLayout()
         head.setSpacing(8)
-        head.addWidget(make_label("PCB Rebuild", role="sectionTitle"))
+        head.addWidget(make_label("Suwmairka", role="sectionTitle"))
         head.addSpacing(12)
         self.step_buttons: list[QPushButton] = []
         for i, label in enumerate(STEP_LABELS):

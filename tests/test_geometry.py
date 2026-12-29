@@ -5,7 +5,7 @@ import random
 import numpy as np
 import pytest
 
-from pcbrebuild.geometry import (
+from suwmairka.geometry import (
     CalibrationError,
     apply_homography,
     board_to_image,
@@ -17,7 +17,7 @@ from pcbrebuild.geometry import (
     signed_area,
     solve_board_dimensions,
 )
-from pcbrebuild.models import Measurement
+from suwmairka.models import Measurement
 
 
 def test_order_quad_handles_rotated_and_shuffled_points() -> None:

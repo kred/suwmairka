@@ -11,8 +11,8 @@ from PIL import Image, ImageDraw
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
-from pcbrebuild.qtapp.project_window import ProjectWindow
-from pcbrebuild.synth import CASES, make_case
+from suwmairka.qtapp.project_window import ProjectWindow
+from suwmairka.synth import CASES, make_case
 
 
 def _side_image(path: Path) -> None:
@@ -33,7 +33,7 @@ def _set(edit, text: str) -> None:
 
 
 def test_project_flow_outline_fusion_edit_parts_holes_and_export(qapp, tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    monkeypatch.setenv("SUWMAIRKA_DISABLE_AUTO_LLM", "1")
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
     top_photo = tmp_path / "top.jpg"
     Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top_photo, quality=92)
@@ -43,7 +43,7 @@ def test_project_flow_outline_fusion_edit_parts_holes_and_export(qapp, tmp_path:
     _side_image(side)
 
     win = ProjectWindow(tmp_path / "work", auto_llm=False)
-    assert os.environ.get("PCBREBUILD_DISABLE_AUTO_LLM") == "1"
+    assert os.environ.get("SUWMAIRKA_DISABLE_AUTO_LLM") == "1"
     win.project.width_mm, win.project.depth_mm, win.project.height_mm = 100.0, 65.0, 20.0
     win.show()
     qapp.processEvents()
@@ -194,7 +194,7 @@ def _wait_until_busy_done(qapp, win: ProjectWindow, timeout: float = 120.0) -> N
 def test_photos_step_preview_labels_quality_duplicates_and_remove(qapp, tmp_path: Path, monkeypatch) -> None:
     from PIL import ImageFilter
 
-    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    monkeypatch.setenv("SUWMAIRKA_DISABLE_AUTO_LLM", "1")
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
     src = tmp_path / "synth" / "photo.jpg"
     top = tmp_path / "top.jpg"
@@ -261,7 +261,7 @@ def test_photos_step_preview_labels_quality_duplicates_and_remove(qapp, tmp_path
 def test_analyze_is_non_blocking_with_progress_remove_and_ai_explanation(qapp, tmp_path: Path, monkeypatch) -> None:
     from PySide6.QtCore import Qt
 
-    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    monkeypatch.setenv("SUWMAIRKA_DISABLE_AUTO_LLM", "1")
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
     top = tmp_path / "top.jpg"
     Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
@@ -329,7 +329,7 @@ def test_analyze_is_non_blocking_with_progress_remove_and_ai_explanation(qapp, t
 
 
 def test_parts_can_overhang_pcb_edge_and_canvas_maps_outside_board(qapp, tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    monkeypatch.setenv("SUWMAIRKA_DISABLE_AUTO_LLM", "1")
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
     top = tmp_path / "top.jpg"
     Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
@@ -393,7 +393,7 @@ def test_parts_can_overhang_pcb_edge_and_canvas_maps_outside_board(qapp, tmp_pat
 
 
 def test_3d_scene_uses_slab_thickness_and_2d_overlay_validates_geometry(qapp, tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    monkeypatch.setenv("SUWMAIRKA_DISABLE_AUTO_LLM", "1")
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
     top = tmp_path / "top.jpg"
     Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
@@ -455,7 +455,7 @@ def test_3d_scene_uses_slab_thickness_and_2d_overlay_validates_geometry(qapp, tm
 
 
 def test_progress_status_and_guidance_each_have_one_location(qapp, tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    monkeypatch.setenv("SUWMAIRKA_DISABLE_AUTO_LLM", "1")
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
     top = tmp_path / "top.jpg"
     Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
@@ -497,7 +497,7 @@ def test_progress_status_and_guidance_each_have_one_location(qapp, tmp_path: Pat
 
 
 def test_parts_view_shows_full_padded_photo_without_cutout_clipping(qapp, tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    monkeypatch.setenv("SUWMAIRKA_DISABLE_AUTO_LLM", "1")
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
     top = tmp_path / "top.jpg"
     Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
@@ -540,9 +540,9 @@ def test_parts_view_shows_full_padded_photo_without_cutout_clipping(qapp, tmp_pa
 
 
 def test_llm_hints_manifest_skips_side_views_unless_opted_in_and_outline_tabs_multi_role(qapp, tmp_path: Path, monkeypatch) -> None:
-    import pcbrebuild.qtapp.project_window as pw
+    import suwmairka.qtapp.project_window as pw
 
-    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    monkeypatch.setenv("SUWMAIRKA_DISABLE_AUTO_LLM", "1")
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
     top = tmp_path / "top.jpg"
     Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
@@ -608,7 +608,7 @@ def test_llm_hints_manifest_skips_side_views_unless_opted_in_and_outline_tabs_mu
 
 
 def test_outline_bottom_photo_tab_loads_and_edits_shared_mirrored_outline(qapp, tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    monkeypatch.setenv("SUWMAIRKA_DISABLE_AUTO_LLM", "1")
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
     top = tmp_path / "top.jpg"
     Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
@@ -670,7 +670,7 @@ def test_outline_bottom_photo_tab_loads_and_edits_shared_mirrored_outline(qapp, 
 
 
 def test_parts_list_join_split_and_assign_to_current_view(qapp, tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    monkeypatch.setenv("SUWMAIRKA_DISABLE_AUTO_LLM", "1")
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
     top = tmp_path / "top.jpg"
     Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
@@ -768,8 +768,8 @@ def test_parts_list_join_split_and_assign_to_current_view(qapp, tmp_path: Path, 
 
 
 def test_parts_list_disable_enable_and_remove_redundant_components(qapp, tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
-    from pcbrebuild.plane_project import PlaneProject
+    monkeypatch.setenv("SUWMAIRKA_DISABLE_AUTO_LLM", "1")
+    from suwmairka.plane_project import PlaneProject
 
     win = ProjectWindow(tmp_path / "work", auto_llm=False)
     proj: PlaneProject = win.project

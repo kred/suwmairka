@@ -6,8 +6,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from pcbrebuild.guide import GUIDE_SCHEMA, analyze_guide, write_guide
-from pcbrebuild.pipeline import load_image_rgb
+from suwmairka.guide import GUIDE_SCHEMA, analyze_guide, write_guide
+from suwmairka.pipeline import load_image_rgb
 
 ROOT = Path(__file__).resolve().parents[1]
 

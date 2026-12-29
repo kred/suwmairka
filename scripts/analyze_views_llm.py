@@ -233,7 +233,7 @@ def main() -> int:
         views[name] = hint
         print(f"{name}: role={hint['role']} outline_pts={len(hint['outline_points'])} connectors={len(hint['connectors'])} ignored={len(hint['ignored_elements'])} ({time.time()-t1:.1f}s)", flush=True)
     payload = {
-        "schema": "pcbrebuild.view_hints.v1",
+        "schema": "suwmairka.view_hints.v1",
         "model": args.model,
         "revision": args.revision,
         "load_s": round(load_s, 2),

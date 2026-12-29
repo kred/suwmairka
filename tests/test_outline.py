@@ -6,9 +6,9 @@ import cv2
 import numpy as np
 import pytest
 
-from pcbrebuild.geometry import order_quad
-from pcbrebuild.outline import BoardDetectionError, detect_board_quad, parse_points, refine_quad
-from pcbrebuild.synth import CASES, make_case
+from suwmairka.geometry import order_quad
+from suwmairka.outline import BoardDetectionError, detect_board_quad, parse_points, refine_quad
+from suwmairka.synth import CASES, make_case
 
 
 def test_parse_points_accepts_common_separators() -> None:
@@ -32,7 +32,7 @@ def test_detect_board_quad_on_standard_synthetic_photo(standard_image: np.ndarra
 def test_detect_board_quad_survives_dark_table_and_noise(tmp_path) -> None:
     for name in ("landscape_160x100", "noisy_90x55"):
         truth = make_case(CASES[name], tmp_path / name, write_annotated=False)
-        from pcbrebuild.pipeline import load_image_rgb
+        from suwmairka.pipeline import load_image_rgb
 
         img = load_image_rgb(tmp_path / name / "photo.jpg")
         quad = detect_board_quad(img)
@@ -41,7 +41,7 @@ def test_detect_board_quad_survives_dark_table_and_noise(tmp_path) -> None:
 
 
 def test_edge_support_is_high_for_truth_corners_on_synthetic_photo(standard_image, standard_truth) -> None:
-    from pcbrebuild.outline import assess_edge_support
+    from suwmairka.outline import assess_edge_support
 
     report = assess_edge_support(standard_image, standard_truth["corners_px"])
     assert len(report) == 4
@@ -50,7 +50,7 @@ def test_edge_support_is_high_for_truth_corners_on_synthetic_photo(standard_imag
 
 
 def test_edge_support_flags_wrong_quad_inside_uniform_board(standard_image, standard_truth) -> None:
-    from pcbrebuild.outline import assess_edge_support
+    from suwmairka.outline import assess_edge_support
 
     corners = np.asarray(standard_truth["corners_px"], dtype=float)
     center = corners.mean(axis=0)
@@ -77,8 +77,8 @@ def test_perspective_quad_refit_corrects_keystone_on_chamfered_board() -> None:
     """A minAreaRect parallelogram leaves keystone; four independent side lines fix it."""
     import numpy as np
     from PIL import Image, ImageDraw
-    from pcbrebuild.geometry import apply_homography, homography_4pt
-    from pcbrebuild.outline import detect_board_quad
+    from suwmairka.geometry import apply_homography, homography_4pt
+    from suwmairka.outline import detect_board_quad
 
     rng = np.random.default_rng(0)
     bg = np.full((600, 900, 3), (120, 95, 115), dtype=np.uint8)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pcbrebuild.qtapp.state import HoleDraft, clamp, dist, fmt
+from suwmairka.qtapp.state import HoleDraft, clamp, dist, fmt
 
 
 def test_helpers_and_hole_draft_payload() -> None:

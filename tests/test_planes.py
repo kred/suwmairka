@@ -10,8 +10,8 @@ import cv2
 import numpy as np
 import pytest
 
-from pcbrebuild.export import export_obj
-from pcbrebuild.planes import (
+from suwmairka.export import export_obj
+from suwmairka.planes import (
     detect_planes,
     foreground_hint_mask,
     merge_plane_hints,
@@ -75,7 +75,7 @@ def test_parse_part_hints_salvages_truncated_looping_output_and_clips_boxes() ->
 def test_committed_local_vlm_part_hint_artifacts_are_valid() -> None:
     back = json.loads((ROOT / "fixtures" / "hints" / "plane_hints_back.json").read_text())
     front = json.loads((ROOT / "fixtures" / "hints" / "plane_hints_front.json").read_text())
-    assert back["schema"] == "pcbrebuild.part_hints.v1"
+    assert back["schema"] == "suwmairka.part_hints.v1"
     assert back["used_for_geometry"] is False and back["human_confirmation_required"] is True
     back_hints = parse_part_hints(back["raw_response"], 55.0, 18.0)
     labels = {h["label"].lower() for h in back_hints}
@@ -156,7 +156,7 @@ def test_export_obj_contains_pcb_holes_and_part_boxes_in_y_up_frame(tmp_path: Pa
     }
     path = export_obj(report, tmp_path / "enclosure.obj")
     text = path.read_text()
-    assert text.startswith("# PCB Rebuild enclosure model")
+    assert text.startswith("# Suwmairka enclosure model")
     assert "g PCB" in text and "g HOLES" in text and "g PART_P1" in text
     assert "PART_P2" not in text  # zero-height keepout/plane is not meshed
     verts = []

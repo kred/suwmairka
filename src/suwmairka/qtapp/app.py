@@ -56,9 +56,9 @@ def _parse_args(args: list[str]) -> tuple[str | None, str | None, str | None]:
     return smoke_dir, open_path, photo_path
 
 
-HELP_TEXT = """usage: pcbrebuild-desktop [PHOTO] [--smoke DIR] [--photo PHOTO]
+HELP_TEXT = """usage: suwmairka-desktop [PHOTO] [--smoke DIR] [--photo PHOTO]
 
-Native PySide6 desktop app for PCB Rebuild.
+Native PySide6 desktop app for Suwmairka.
 
 positional arguments:
   PHOTO          optional PCB photo to open on startup
@@ -78,15 +78,15 @@ def main(argv: list[str] | None = None) -> int:
     smoke_dir, open_path, photo_override = _parse_args(args)
 
     app = DesktopApplication([sys.argv[0]])
-    app.setApplicationName("PCB Rebuild")
-    app.setApplicationDisplayName("PCB Rebuild")
-    app.setOrganizationName("PCB Rebuild")
+    app.setApplicationName("Suwmairka")
+    app.setApplicationDisplayName("Suwmairka")
+    app.setOrganizationName("Suwmairka")
     app.setWindowIcon(make_app_icon(256))
     apply_dark_theme(app)
     app.setQuitOnLastWindowClosed(True)
 
     smoke_mode = bool(smoke_dir)
-    save_dir = os.environ.get("PCBREBUILD_SMOKE_SAVE_DIR") if smoke_mode else None
+    save_dir = os.environ.get("SUWMAIRKA_SMOKE_SAVE_DIR") if smoke_mode else None
     work = (Path(save_dir).resolve() if smoke_mode and save_dir else resolve_work_root().parent) / ("project_smoke" if smoke_mode else "projects")
     window = ProjectWindow(work, auto_llm=False if smoke_mode else True)
     app.file_open_requested.connect(lambda path: QTimer.singleShot(0, lambda p=path: window.import_photos([p])))
@@ -101,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     if smoke_dir:
         from .smoke import SmokeRunner
 
-        photo = photo_override or os.environ.get("PCBREBUILD_SMOKE_PHOTO")
+        photo = photo_override or os.environ.get("SUWMAIRKA_SMOKE_PHOTO")
         if not photo:
             candidate = Path.cwd() / "fixtures" / "real" / "IMG_20261225_104626330_HDR.jpg"
             photo = str(candidate)
