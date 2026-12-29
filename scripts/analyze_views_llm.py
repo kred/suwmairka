@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Local-VLM view role and connector hints for the multi-view plane project.
+
+Runs a local MLX VLM (Qwen3-VL-4B by default) once per photo and writes a JSON
+view-hint artifact consumed by ``PlaneProject.apply_llm_hints``.  Raw VLM
+boxes/roles are hints only: roles can be overridden manually, connector boxes
+are merged/snapped onto deterministic CV features and stay unconfirmed until
+the user edits/saves them.
+
+Example:
+  HF_HOME=$PWD/.tmp/tools/hf-cache .tmp/tools/mlx-vlm-env/bin/python \
+    scripts/analyze_views_llm.py --out .tmp/views.json \
+    --photos photos/*.jpg
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+ROLES = {"top", "bottom", "front", "back", "left", "right"}
+PROMPT = (
+    "This is a PREPROCESSED orthographic plane image of a small PCB power-bank assembly for enclosure design: the plane "
+    "is rectified with a margin around the PCB edge (so connectors/USB sockets may protrude outside the green board area); "
+    "include connectors even when they sit outside the PCB outline, and keep the PCB edge as the outline. "
+    "Classify which orthographic plane it is: top = flat green PCB component side; bottom = flat solder/battery side; "
+    "front = connector edge viewed mostly face-on (USB-A and USB-C openings side by side); back = opposite edge; "
+    "left/right = edge-on side views perpendicular to the connector edge showing height/depth. "
+    "Return ONLY one JSON object, no markdown/prose, with keys: "
+    'role (top|bottom|front|back|left|right), rotation_deg (0/90/180/270 to make it upright landscape), '
+    'frame ("plane"), outline_bbox ([x0,y0,x1,y1] normalized 0..1000), '
+    'outline_points (ordered clockwise polygon list of [x,y] normalized 0..1000, up to 40 points, tracing the PCB '
+    'outer edge including clipped/concave cut corners and notches; exclude connector bodies, components, wires and unrelated items from the outline), '
+    'connectors (for top/bottom planes list the visible connector bodies: array of at most 6 objects {label, kind, bbox:[x0,y0,x1,y1]} normalized 0..1000; empty for side planes), '
+    'outline_candidate (top|bottom|both; which side should be trusted most for the PCB outline — use bottom when the top outline is heavily hidden by connectors/components, top when bottom is occluded, or both when they complement each other), '
+    'ignored_elements (short strings naming unrelated elements you ignored, e.g. wires, hands, mat, battery), '
+    'notes (one short sentence). Use coordinates 0..1000, x right, y down. Do not repeat the same connector or point.'
+)
+
+
+def parse_view_hint(text: str) -> dict:
+    clean = re.sub(r"```(?:json)?", "", str(text or "")).strip().strip("` \n")
+    out: dict = {"role": "unknown", "rotation_deg": 0, "frame": "plane", "outline_candidate": "", "outline_bbox_norm": None, "outline_points": [], "connectors": [], "ignored_elements": [], "notes": ""}
+    role_m = re.search(r'"role"\s*:\s*"([a-zA-Z]+)"', clean)
+    if role_m and role_m.group(1).lower() in ROLES:
+        out["role"] = role_m.group(1).lower()
+    rot_m = re.search(r'"rotation_deg"\s*:\s*"?(\d{1,3})"?', clean)
+    if rot_m:
+        try:
+            out["rotation_deg"] = int(rot_m.group(1)) % 360
+        except ValueError:
+            pass
+    cand_m = re.search(r'"outline_candidate"\s*:\s*"(top|bottom|both|combined)"', clean, re.I)
+    if cand_m:
+        out["outline_candidate"] = "combined" if cand_m.group(1).lower() == "combined" else cand_m.group(1).lower()
+    ob_m = re.search(r'"outline_bbox"\s*:\s*\[([^\]]{5,80})\]', clean)
+    if ob_m:
+        try:
+            vals = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?", ob_m.group(1))[:4]]
+            if len(vals) == 4 and 0 <= vals[0] < vals[2] <= 1000 and 0 <= vals[1] < vals[3] <= 1000:
+                out["outline_bbox_norm"] = vals
+        except ValueError:
+            pass
+    # Ordered outline polygon points (up to 60 pairs) after "outline_points".
+    op_m = re.search(r'"outline_points"\s*:\s*\[(.*?)\]\s*,\s*"', clean, re.S)
+    if not op_m:
+        op_m = re.search(r'"outline_points"\s*:\s*\[(.*)\]', clean, re.S)
+    if op_m:
+        body = op_m.group(1)
+        pairs = re.findall(r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]", body)
+        if pairs:
+            flat = [float(v) for pair in pairs for v in pair]
+        else:
+            flat = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?", body)]
+        pts = []
+        for i in range(0, len(flat) - 1, 2):
+            x, y = flat[i], flat[i + 1]
+            if max(abs(x), abs(y)) > 1.5:
+                x, y = x / 1000.0, y / 1000.0
+            if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
+                pts.append([round(x, 4), round(y, 4)])
+        out["outline_points"] = pts[:60]
+    ign_m = re.search(r'"ignored_elements"\s*:\s*\[(.*?)\]', clean, re.S)
+    if ign_m:
+        out["ignored_elements"] = [s[:40] for s in re.findall(r'"([^"]+)"', ign_m.group(1))][:8]
+    note_m = re.search(r'"notes"\s*:\s*"([^"]{0,160})"', clean)
+    if note_m:
+        out["notes"] = note_m.group(1).strip()
+    # Scan connector-like JSON objects tolerantly (truncated/looping outputs).
+    seen: set[tuple] = set()
+    for m in re.finditer(r"\{[^{}]*\}", clean):
+        chunk = m.group(0)
+        if '"bbox"' not in chunk or '"role"' in chunk:
+            continue
+        label_m = re.search(r'"label"\s*:\s*"([^"]+)"', chunk)
+        box_m = re.search(r'"bbox"\s*:\s*\[([^\]]+)\]', chunk)
+        kind_m = re.search(r'"kind"\s*:\s*"([^"]+)"', chunk)
+        if not box_m:
+            continue
+        try:
+            vals = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?", box_m.group(1))[:4]]
+        except ValueError:
+            continue
+        if len(vals) != 4:
+            continue
+        x0, x1 = sorted((max(0.0, min(1000.0, vals[0])), max(0.0, min(1000.0, vals[2]))))
+        y0, y1 = sorted((max(0.0, min(1000.0, vals[1])), max(0.0, min(1000.0, vals[3]))))
+        if x1 - x0 < 15 or y1 - y0 < 15:
+            continue
+        label = (label_m.group(1) if label_m else "Connector")[:40]
+        kind = (kind_m.group(1).lower() if kind_m else "connector")
+        key = (label.lower(), int(x0), int(y0), int(x1), int(y1))
+        if key in seen:
+            continue
+        seen.add(key)
+        out["connectors"].append({"label": label, "kind": kind, "bbox_norm": [x0, y0, x1, y1], "confidence": 0.6})
+        if len(out["connectors"]) >= 8:
+            break
+    return out
+
+
+def map_hint_to_content(hint: dict, content: list[float] | None) -> dict:
+    """Map normalized coordinates from padded canvas to the plane content box."""
+    if not content or len(content) != 4:
+        return hint
+    x0, y0, x1, y1 = (float(v) for v in content)
+    sx, sy = max(1e-6, x1 - x0), max(1e-6, y1 - y0)
+
+    def map01(u: float, v: float) -> tuple[float, float] | None:
+        mx, my = (u - x0) / sx, (v - y0) / sy
+        if -0.02 <= mx <= 1.02 and -0.02 <= my <= 1.02:
+            return max(0.0, min(1.0, mx)), max(0.0, min(1.0, my))
+        return None
+
+    pts = []
+    for p in hint.get("outline_points") or []:
+        q = map01(float(p[0]), float(p[1]))
+        if q is not None:
+            pts.append([round(q[0], 4), round(q[1], 4)])
+    hint["outline_points"] = pts
+    conns = []
+    for c in hint.get("connectors") or []:
+        box = c.get("bbox_norm") or []
+        if len(box) != 4:
+            continue
+        a, b, cc, d = (float(v) / 1000.0 for v in box)
+        # Map four corners by mapping bbox through content transform.
+        q0 = map01(a, b)
+        q1 = map01(cc, d)
+        if q0 is None or q1 is None:
+            continue
+        c["bbox_norm"] = [round(q0[0] * 1000, 1), round(q0[1] * 1000, 1), round(q1[0] * 1000, 1), round(q1[1] * 1000, 1)]
+        conns.append(c)
+    hint["connectors"] = conns
+    ob = hint.get("outline_bbox_norm")
+    if isinstance(ob, list) and len(ob) == 4:
+        q0 = map01(float(ob[0]) / 1000.0, float(ob[1]) / 1000.0)
+        q1 = map01(float(ob[2]) / 1000.0, float(ob[3]) / 1000.0)
+        if q0 is not None and q1 is not None:
+            hint["outline_bbox_norm"] = [round(q0[0] * 1000, 1), round(q0[1] * 1000, 1), round(q1[0] * 1000, 1), round(q1[1] * 1000, 1)]
+    return hint
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--photos", nargs="*", default=[])
+    ap.add_argument("--manifest", default="")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--model", default="mlx-community/Qwen3-VL-4B-Instruct-4bit")
+    ap.add_argument("--revision", default="2fd8dacbdb8f1e54b8c005f081ec5bf79c56376b")
+    ap.add_argument("--max-tokens", type=int, default=420)
+    args = ap.parse_args()
+
+    from mlx_vlm import generate, load
+    from mlx_vlm.prompt_utils import apply_chat_template
+    from mlx_vlm.utils import load_config
+
+    t0 = time.time()
+    model, processor = load(args.model, revision=args.revision)
+    config = load_config(args.model, revision=args.revision)
+    load_s = time.time() - t0
+    prompt = apply_chat_template(processor, config, PROMPT, num_images=1)
+    from PIL import Image, ImageOps
+
+    views: dict = {}
+    raw_log: dict = {}
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    scaled_dir = Path(tempfile.mkdtemp(prefix="pcb_view_llm_", dir=str(out.parent)))
+    items: list[tuple[str, str, list[float] | None]] = []
+    if args.manifest:
+        manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+        raw_views = manifest.get("views") if isinstance(manifest, dict) else {}
+        if isinstance(raw_views, dict):
+            for name, entry in raw_views.items():
+                path = entry.get("path") if isinstance(entry, dict) else str(entry)
+                content = entry.get("content_norm") if isinstance(entry, dict) else None
+                if path:
+                    items.append((str(name), str(path), content))
+    for photo in args.photos:
+        items.append((Path(photo).name, str(photo), None))
+    for name, path, content in items:
+        p = Path(path)
+        t1 = time.time()
+        try:
+            with Image.open(p) as im:
+                im = ImageOps.exif_transpose(im).convert("RGB")
+                im.thumbnail((1280, 1280))
+                safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(name).stem).strip("._") or "view"
+                scaled = scaled_dir / (safe_stem + ".jpg")
+                im.save(scaled, quality=90)
+            gen = generate(model, processor, prompt, image=[str(scaled)], max_tokens=args.max_tokens, temperature=0.0, verbose=False)
+            text = getattr(gen, "text", str(gen))
+        except Exception as exc:  # noqa: BLE001
+            text = ""
+            raw_log[name] = {"error": f"{type(exc).__name__}: {exc}", "generation_s": round(time.time() - t1, 2)}
+            views[name] = {"role": "unknown", "rotation_deg": 0, "connectors": []}
+            continue
+        hint = parse_view_hint(text)
+        if content:
+            hint = map_hint_to_content(hint, content)
+            hint["frame"] = "plane"
+        raw_log[name] = {"raw_response": text, "source_image": str(path), "content_norm": content, "generation_s": round(time.time() - t1, 2)}
+        views[name] = hint
+        print(f"{name}: role={hint['role']} outline_pts={len(hint['outline_points'])} connectors={len(hint['connectors'])} ignored={len(hint['ignored_elements'])} ({time.time()-t1:.1f}s)", flush=True)
+    payload = {
+        "schema": "pcbrebuild.view_hints.v1",
+        "model": args.model,
+        "revision": args.revision,
+        "load_s": round(load_s, 2),
+        "used_for_geometry": False,
+        "human_confirmation_required": True,
+        "views": views,
+        "raw": raw_log,
+    }
+    shutil.rmtree(scaled_dir, ignore_errors=True)
+    out.write_text(json.dumps(payload, indent=2) + "\n")
+    print(json.dumps({"out": str(out), "views": len(views), "load_s": round(load_s, 2)}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

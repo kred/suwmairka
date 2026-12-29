@@ -1,0 +1,408 @@
+{
+  "schema": "pcbrebuild.view_hints.v1",
+  "model": "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+  "revision": "2fd8dacbdb8f1e54b8c005f081ec5bf79c56376b",
+  "load_s": 1.46,
+  "used_for_geometry": false,
+  "human_confirmation_required": true,
+  "views": {
+    "IMG_20261229_110851673_HDR.jpg": {
+      "role": "top",
+      "rotation_deg": 0,
+      "frame": "plane",
+      "outline_bbox_norm": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "outline_points": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          0.0
+        ]
+      ],
+      "connectors": [
+        {
+          "label": "USB-C",
+          "kind": "connector",
+          "bbox_norm": [
+            220.0,
+            0.0,
+            350.0,
+            200.0
+          ],
+          "confidence": 0.6
+        },
+        {
+          "label": "USB-A",
+          "kind": "connector",
+          "bbox_norm": [
+            850.0,
+            0.0,
+            1000.0,
+            200.0
+          ],
+          "confidence": 0.6
+        }
+      ],
+      "ignored_elements": [
+        "burn marks",
+        "solder residue",
+        "LEDs",
+        "capacitors",
+        "resistors"
+      ],
+      "notes": "The PCB is oriented with the top side facing up, showing component layout and connector edges."
+    },
+    "IMG_20261229_110903672_HDR.jpg": {
+      "role": "top",
+      "rotation_deg": 0,
+      "frame": "plane",
+      "outline_bbox_norm": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "outline_points": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          1.0,
+          0.0
+        ],
+        [
+          1.0,
+          1.0
+        ],
+        [
+          0.0,
+          1.0
+        ]
+      ],
+      "connectors": [],
+      "ignored_elements": [],
+      "notes": "The image shows the top side of the PCB with component mounting and trace layout, no connectors visible."
+    },
+    "IMG_20261229_111056886_HDR.jpg": {
+      "role": "front",
+      "rotation_deg": 90,
+      "frame": "plane",
+      "outline_bbox_norm": [
+        600.0,
+        100.0,
+        780.0,
+        800.0
+      ],
+      "outline_points": [
+        [
+          0.6,
+          0.1
+        ],
+        [
+          0.78,
+          0.1
+        ],
+        [
+          0.78,
+          0.8
+        ],
+        [
+          0.6,
+          0.8
+        ]
+      ],
+      "connectors": [
+        {
+          "label": "USB-C",
+          "kind": "connector",
+          "bbox_norm": [
+            600.0,
+            100.0,
+            780.0,
+            300.0
+          ],
+          "confidence": 0.6
+        },
+        {
+          "label": "USB-A",
+          "kind": "connector",
+          "bbox_norm": [
+            600.0,
+            500.0,
+            780.0,
+            700.0
+          ],
+          "confidence": 0.6
+        }
+      ],
+      "ignored_elements": [
+        "mat",
+        "wires",
+        "battery"
+      ],
+      "notes": "The image is rotated 90 degrees to be upright landscape, showing the front connector edge with USB-C and USB-A ports."
+    },
+    "IMG_20261229_111409226_HDR.jpg": {
+      "role": "front",
+      "rotation_deg": 0,
+      "frame": "plane",
+      "outline_bbox_norm": [
+        125.0,
+        462.0,
+        765.0,
+        945.0
+      ],
+      "outline_points": [
+        [
+          0.125,
+          0.462
+        ],
+        [
+          0.765,
+          0.462
+        ],
+        [
+          0.765,
+          0.945
+        ],
+        [
+          0.125,
+          0.945
+        ]
+      ],
+      "connectors": [
+        {
+          "label": "USB-A",
+          "kind": "connector",
+          "bbox_norm": [
+            125.0,
+            580.0,
+            375.0,
+            945.0
+          ],
+          "confidence": 0.6
+        },
+        {
+          "label": "USB-C",
+          "kind": "connector",
+          "bbox_norm": [
+            485.0,
+            580.0,
+            765.0,
+            945.0
+          ],
+          "confidence": 0.6
+        }
+      ],
+      "ignored_elements": [
+        "wires",
+        "red cables",
+        "background"
+      ],
+      "notes": "The image shows a front-facing view of the PCB with USB-A and USB-C connectors clearly visible."
+    },
+    "IMG_20261229_110929992_HDR.jpg": {
+      "role": "front",
+      "rotation_deg": 0,
+      "frame": "plane",
+      "outline_bbox_norm": [
+        68.0,
+        68.0,
+        932.0,
+        932.0
+      ],
+      "outline_points": [
+        [
+          0.068,
+          0.068
+        ],
+        [
+          0.932,
+          0.068
+        ],
+        [
+          0.932,
+          0.932
+        ],
+        [
+          0.068,
+          0.932
+        ]
+      ],
+      "connectors": [
+        {
+          "label": "USB-A",
+          "kind": "connector",
+          "bbox_norm": [
+            150.0,
+            470.0,
+            420.0,
+            620.0
+          ],
+          "confidence": 0.6
+        },
+        {
+          "label": "USB-C",
+          "kind": "connector",
+          "bbox_norm": [
+            600.0,
+            520.0,
+            770.0,
+            670.0
+          ],
+          "confidence": 0.6
+        }
+      ],
+      "ignored_elements": [
+        "mat",
+        "battery",
+        "wires"
+      ],
+      "notes": "The image shows a front-facing view of the power-bank with USB-A and USB-C connectors clearly visible."
+    },
+    "IMG_20261229_110957910_HDR.jpg": {
+      "role": "front",
+      "rotation_deg": 0,
+      "frame": "plane",
+      "outline_bbox_norm": [
+        42.0,
+        42.0,
+        972.0,
+        968.0
+      ],
+      "outline_points": [
+        [
+          0.042,
+          0.042
+        ],
+        [
+          0.972,
+          0.042
+        ],
+        [
+          0.972,
+          0.968
+        ],
+        [
+          0.042,
+          0.968
+        ]
+      ],
+      "connectors": [
+        {
+          "label": "USB-C",
+          "kind": "usb-c",
+          "bbox_norm": [
+            58.0,
+            222.0,
+            292.0,
+            648.0
+          ],
+          "confidence": 0.6
+        },
+        {
+          "label": "USB-A",
+          "kind": "usb-a",
+          "bbox_norm": [
+            520.0,
+            222.0,
+            892.0,
+            788.0
+          ],
+          "confidence": 0.6
+        }
+      ],
+      "ignored_elements": [
+        "red plastic caps",
+        "blue battery",
+        "solder pads",
+        "wires"
+      ],
+      "notes": "The image shows a front-facing orthographic view of the PCB with two connectors, USB-C on the left and USB-A on the right, centered on the board."
+    }
+  },
+  "raw": {
+    "IMG_20261229_110851673_HDR.jpg": {
+      "raw_response": "{\n  \"role\": \"top\",\n  \"rotation_deg\": 0,\n  \"frame\": \"plane\",\n  \"outline_bbox\": [0, 0, 1000, 1000],\n  \"outline_points\": [\n    0, 0,\n    0, 1000,\n    1000, 1000,\n    1000, 0\n  ],\n  \"connectors\": [\n    {\n      \"label\": \"USB-C\",\n      \"kind\": \"connector\",\n      \"bbox\": [220, 0, 350, 200]\n    },\n    {\n      \"label\": \"USB-A\",\n      \"kind\": \"connector\",\n      \"bbox\": [850, 0, 1000, 200]\n    }\n  ],\n  \"ignored_elements\": [\n    \"burn marks\",\n    \"solder residue\",\n    \"LEDs\",\n    \"capacitors\",\n    \"resistors\"\n  ],\n  \"notes\": \"The PCB is oriented with the top side facing up, showing component layout and connector edges.\"\n}",
+      "source_image": "views/V1/llm_input.jpg",
+      "content_norm": [
+        0.0,
+        0.0,
+        1.0,
+        1.0
+      ],
+      "generation_s": 4.26
+    },
+    "IMG_20261229_110903672_HDR.jpg": {
+      "raw_response": "{\n  \"role\": \"top\",\n  \"rotation_deg\": 0,\n  \"frame\": \"plane\",\n  \"outline_bbox\": [0, 0, 1000, 1000],\n  \"outline_points\": [\n    0, 0,\n    1000, 0,\n    1000, 1000,\n    0, 1000\n  ],\n  \"connectors\": [],\n  \"ignored_elements\": \"battery, wires, mat\",\n  \"notes\": \"The image shows the top side of the PCB with component mounting and trace layout, no connectors visible.\"\n}",
+      "source_image": "views/V2/llm_input.jpg",
+      "content_norm": [
+        0.0,
+        0.0,
+        1.0,
+        1.0
+      ],
+      "generation_s": 2.93
+    },
+    "IMG_20261229_111056886_HDR.jpg": {
+      "raw_response": "{\n  \"role\": \"front\",\n  \"rotation_deg\": 90,\n  \"frame\": \"plane\",\n  \"outline_bbox\": [600, 100, 780, 800],\n  \"outline_points\": [\n    600, 100,\n    780, 100,\n    780, 800,\n    600, 800\n  ],\n  \"connectors\": [\n    {\n      \"label\": \"USB-C\",\n      \"kind\": \"connector\",\n      \"bbox\": [600, 100, 780, 300]\n    },\n    {\n      \"label\": \"USB-A\",\n      \"kind\": \"connector\",\n      \"bbox\": [600, 500, 780, 700]\n    }\n  ],\n  \"ignored_elements\": [\n    \"mat\",\n    \"wires\",\n    \"battery\"\n  ],\n  \"notes\": \"The image is rotated 90 degrees to be upright landscape, showing the front connector edge with USB-C and USB-A ports.\"\n}",
+      "source_image": "views/V3/llm_input.jpg",
+      "content_norm": [
+        0.0,
+        0.0,
+        1.0,
+        1.0
+      ],
+      "generation_s": 3.93
+    },
+    "IMG_20261229_111409226_HDR.jpg": {
+      "raw_response": "{\n  \"role\": \"front\",\n  \"rotation_deg\": 0,\n  \"frame\": \"plane\",\n  \"outline_bbox\": [125, 462, 765, 945],\n  \"outline_points\": [\n    125, 462,\n    765, 462,\n    765, 945,\n    125, 945\n  ],\n  \"connectors\": [\n    {\n      \"label\": \"USB-A\",\n      \"kind\": \"connector\",\n      \"bbox\": [125, 580, 375, 945]\n    },\n    {\n      \"label\": \"USB-C\",\n      \"kind\": \"connector\",\n      \"bbox\": [485, 580, 765, 945]\n    }\n  ],\n  \"ignored_elements\": [\n    \"wires\",\n    \"red cables\",\n    \"background\"\n  ],\n  \"notes\": \"The image shows a front-facing view of the PCB with USB-A and USB-C connectors clearly visible.\"\n}",
+      "source_image": "views/V4/llm_input.jpg",
+      "content_norm": [
+        0.0,
+        0.0,
+        1.0,
+        1.0
+      ],
+      "generation_s": 5.18
+    },
+    "IMG_20261229_110929992_HDR.jpg": {
+      "raw_response": "{\n  \"role\": \"front\",\n  \"rotation_deg\": 0,\n  \"frame\": \"plane\",\n  \"outline_bbox\": [68, 68, 932, 932],\n  \"outline_points\": [\n    68, 68,\n    932, 68,\n    932, 932,\n    68, 932\n  ],\n  \"connectors\": [\n    {\n      \"label\": \"USB-A\",\n      \"kind\": \"connector\",\n      \"bbox\": [150, 470, 420, 620]\n    },\n    {\n      \"label\": \"USB-C\",\n      \"kind\": \"connector\",\n      \"bbox\": [600, 520, 770, 670]\n    }\n  ],\n  \"ignored_elements\": [\n    \"mat\",\n    \"battery\",\n    \"wires\"\n  ],\n  \"notes\": \"The image shows a front-facing view of the power-bank with USB-A and USB-C connectors clearly visible.\"\n}",
+      "source_image": "views/V5/llm_input.jpg",
+      "content_norm": [
+        0.0,
+        0.0,
+        1.0,
+        1.0
+      ],
+      "generation_s": 3.83
+    },
+    "IMG_20261229_110957910_HDR.jpg": {
+      "raw_response": "{\n  \"role\": \"front\",\n  \"rotation_deg\": 0,\n  \"frame\": \"plane\",\n  \"outline_bbox\": [42, 42, 972, 968],\n  \"outline_points\": [\n    42, 42,\n    972, 42,\n    972, 968,\n    42, 968\n  ],\n  \"connectors\": [\n    {\n      \"label\": \"USB-C\",\n      \"kind\": \"USB-C\",\n      \"bbox\": [58, 222, 292, 648]\n    },\n    {\n      \"label\": \"USB-A\",\n      \"kind\": \"USB-A\",\n      \"bbox\": [520, 222, 892, 788]\n    }\n  ],\n  \"ignored_elements\": [\n    \"red plastic caps\",\n    \"blue battery\",\n    \"solder pads\",\n    \"wires\"\n  ],\n  \"notes\": \"The image shows a front-facing orthographic view of the PCB with two connectors, USB-C on the left and USB-A on the right, centered on the board.\"\n}",
+      "source_image": "views/V6/llm_input.jpg",
+      "content_norm": [
+        0.0,
+        0.0,
+        1.0,
+        1.0
+      ],
+      "generation_s": 5.42
+    }
+  }
+}

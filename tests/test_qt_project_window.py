@@ -1,0 +1,857 @@
+"""Offscreen tests for the 5-step ProjectWindow."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+from PIL import Image, ImageDraw
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication
+
+from pcbrebuild.qtapp.project_window import ProjectWindow
+from pcbrebuild.synth import CASES, make_case
+
+
+def _side_image(path: Path) -> None:
+    img = Image.new("RGB", (900, 500), (240, 238, 234))
+    dr = ImageDraw.Draw(img)
+    dr.rectangle([30, 20, 870, 480], fill=(232, 230, 226))
+    dr.rectangle([150, 210, 760, 300], fill=(48, 54, 60))
+    dr.rectangle([200, 160, 380, 310], fill=(175, 75, 55))
+    dr.rectangle([470, 190, 660, 270], fill=(145, 145, 150))
+    img.save(path)
+
+
+def _set(edit, text: str) -> None:
+    edit.setFocus()
+    edit.setText(str(text))
+    edit.textEdited.emit(str(text))
+    QApplication.processEvents()
+
+
+def test_project_flow_outline_fusion_edit_parts_holes_and_export(qapp, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
+    top_photo = tmp_path / "top.jpg"
+    Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top_photo, quality=92)
+    bottom_photo = tmp_path / "bottom.jpg"
+    Image.open(top_photo).transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(bottom_photo, quality=92)
+    side = tmp_path / "side.png"
+    _side_image(side)
+
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    assert os.environ.get("PCBREBUILD_DISABLE_AUTO_LLM") == "1"
+    win.project.width_mm, win.project.depth_mm, win.project.height_mm = 100.0, 65.0, 20.0
+    win.show()
+    qapp.processEvents()
+    try:
+        assert win.step == 0
+        win.import_photos([str(top_photo), str(bottom_photo), str(side)])
+        qapp.processEvents()
+        assert len(win.project.views) == 3
+        assert win.photos_list.count() == 3
+        # Analyze automatically classifies top/bottom/front, fuses top+bottom outline and preprocesses.
+        win.analyze_photos(run_llm=False)
+        qapp.processEvents()
+        assert win.step == 1
+        roles = {v["role"]: v for v in win.project.views}
+        assert set(roles) == {"top", "bottom", "front"}
+        top, bottom = roles["top"], roles["bottom"]
+        assert top["outline_source"] == "fused_top_bottom" and bottom["shared_outline"] is True
+        assert top["metrics"].get("outline_fusion", {}).get("partner") == bottom["id"]
+        top_poly = top["outline_mm"]
+        bottom_poly = bottom["outline_mm"]
+        assert len(top_poly) >= 4 and len(bottom_poly) == len(top_poly)
+        # Flipped mirror of top outline equals bottom outline (within rounding/order).
+        mirrored = sorted((round(100.0 - x, 2), round(y, 2)) for x, y in top_poly)
+        assert mirrored == sorted((round(x, 2), round(y, 2)) for x, y in bottom_poly)
+        assert top.get("llm_input") and Path(top["llm_input"]).is_file()
+        # Cleaned LLM input uses the padded rectified photo (overhang margin),
+        # not the board-only crop shown by plane_image.
+        assert top.get("llm_padded") is True
+        assert Image.open(top["llm_input"]).width > Image.open(top["plane_image"]).width
+        assert (top.get("preprocess") or {}).get("cleaned") is True
+        assert win.project.board_thickness_mm == 1.6
+        assert win.analyze_checklist.text()
+        assert "fused top+bottom" in win.analyze_checklist.text().lower()
+        assert win.guidance_label.text()
+
+        # Step 3: outline editing keeps top/bottom shared (mirrored).
+        win.go_step(2)
+        qapp.processEvents()
+        assert win._outline_adapter is not None
+        # The Outline canvas shows the padded rectified photo so USB sockets
+        # overhanging the PCB edge remain visible, not cropped at the board.
+        rect = win.outline_canvas.image_rect_mm
+        assert rect is not None and rect[0] < 0 and rect[1] < 0 and rect[2] > 100 and rect[3] > 65
+        st = win._outline_adapter
+        st.selected_shape_vertex = 0
+        win._refresh_outline_point_fields()
+        qapp.processEvents()
+        lw, lh = st.board_dims()
+        ox, oy = st.shape_draft[0]
+        nx = round(ox - 0.3 if ox > lw - 1 else ox + 0.3, 3)
+        ny = round(oy - 0.3 if oy > lh - 1 else oy + 0.3, 3)
+        _set(win.pt_x, nx)
+        _set(win.pt_y, ny)
+        win._on_outline_point_edited()
+        qapp.processEvents()
+        top_after = win.project.top_view()["outline_mm"]
+        bottom_after = next(v for v in win.project.views if v["role"] == "bottom")["outline_mm"]
+        assert any(abs(x - nx) < 1e-3 and abs(y - ny) < 1e-3 for x, y in top_after)
+        mirrored_after = sorted((round(100.0 - x, 2), round(y, 2)) for x, y in top_after)
+        assert mirrored_after == sorted((round(x, 2), round(y, 2)) for x, y in bottom_after)
+        # PCB thickness edit + FR4 preset
+        _set(win.thickness_edit, "1.2")
+        win.apply_dimensions()
+        qapp.processEvents()
+        assert abs(win.project.board_thickness_mm - 1.2) < 1e-6
+        # Applying board size reports and enforces the final outline extents.
+        board_meas = win.project.top_view()["outline_measurements"]
+        assert board_meas["width_mm"] == pytest.approx(100.0)
+        assert board_meas["height_mm"] == pytest.approx(65.0)
+        assert "outline 100.00 × 65.00 mm" in win.status_label.text()
+        win.fr4_btn.click()
+        win.apply_dimensions()
+        qapp.processEvents()
+        assert abs(win.project.board_thickness_mm - 1.6) < 1e-6
+
+        # Step 4: parts (add/edit connector) + holes (edit/delete existing).
+        win.go_step(3)
+        qapp.processEvents()
+        win.set_edit_scope("parts")
+        qapp.processEvents()
+        assert win._edit_adapter is not None
+        before_feats = len(win.project.top_view()["features"])
+        win.edit_add_btn.click()  # add part
+        qapp.processEvents()
+        assert len(win.project.top_view()["features"]) == before_feats + 1
+        _set(win.f_label, "USB-A")
+        _set(win.f_x, "30.0")
+        _set(win.f_y, "0.0")
+        _set(win.f_w, "14.0")
+        _set(win.f_h, "6.0")
+        _set(win.f_height, "12.0")
+        win._on_part_edited()
+        qapp.processEvents()
+        feat = next(f for f in win.project.top_view()["features"] if f["label"] == "USB-A")
+        assert feat["source"] == "manual" and feat["confirmed"] is True and abs(feat["x_mm"] - 30.0) < 1e-6
+
+        win.set_edit_scope("holes")
+        qapp.processEvents()
+        hst = win._edit_adapter
+        assert hst is not None and len(hst.hole_draft) >= 1
+        h0 = hst.hole_draft[0]
+        hst.selected_hole_id = h0.id
+        win._refresh_edit_inspector()
+        qapp.processEvents()
+        nhx = round(min(lw - 1.0, max(1.0, h0.x_mm + 0.5)), 3)
+        nhd = 3.0
+        _set(win.h_x, nhx)
+        _set(win.h_d, nhd)
+        win._on_hole_edited()
+        qapp.processEvents()
+        holes_now = (win.project.top_view().get("board") or {}).get("holes") or []
+        assert any(abs(float(h["x_mm"]) - nhx) < 1e-3 and abs(float(h["diameter_mm"]) - 3.0) < 1e-3 for h in holes_now)
+        n_holes = len(holes_now)
+        win.delete_edit_selection()
+        qapp.processEvents()
+        holes_after = (win.project.top_view().get("board") or {}).get("holes") or []
+        assert len(holes_after) == n_holes - 1
+
+        # Step 5: review/export all vector files; top connectors/projection in ports.json.
+        win.go_step(4)
+        qapp.processEvents()
+        assert win.export_checks.text() and "Top connectors" in win.export_checks.text()
+        files = win.export_to(tmp_path / "export")
+        assert files and set(files["planes"]) == {"top", "bottom", "front"}
+        ports = json.loads(Path(files["ports"]).read_text())
+        usb = [p for p in ports["ports"] if p["label"] == "USB-A"]
+        assert usb and usb[0]["top_rect_mm"][:2] == [30.0, 0.0] and usb[0]["width_mm"] == 14.0
+        assert Path(files["planes"]["top"]["svg"]).is_file() and Path(files["planes"]["top"]["dxf"]).is_file()
+        assert Path(files["obj"]).is_file() and Path(files["project_json"]).is_file()
+        assert Path(files["ports"]).is_file()
+        assert (tmp_path / "export" / "planes" / f"top_{top['id']}.svg").exists()
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def _wait_until_busy_done(qapp, win: ProjectWindow, timeout: float = 120.0) -> None:
+    import time
+
+    t0 = time.time()
+    while win._busy and time.time() - t0 < timeout:
+        qapp.processEvents()
+        time.sleep(0.02)
+    qapp.processEvents()
+    assert not win._busy, "background analysis did not finish in time"
+
+
+def test_photos_step_preview_labels_quality_duplicates_and_remove(qapp, tmp_path: Path, monkeypatch) -> None:
+    from PIL import ImageFilter
+
+    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
+    src = tmp_path / "synth" / "photo.jpg"
+    top = tmp_path / "top.jpg"
+    Image.open(src).convert("RGB").save(top, quality=92)
+    dup = tmp_path / "top-copy.jpg"
+    Image.open(top).save(dup, quality=92)
+    soft = tmp_path / "soft.jpg"
+    Image.open(top).filter(ImageFilter.GaussianBlur(5)).save(soft, quality=80)
+    side = tmp_path / "side.png"
+    _side_image(side)
+
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    win.show()
+    qapp.processEvents()
+    try:
+        win.import_photos([str(top), str(dup), str(side), str(soft)])
+        qapp.processEvents()
+        assert win.photos_list.count() == 4
+        assert win.photos_preview.has_content()
+        views = {v["name"]: v for v in win.project.views}
+        assert views["top-copy.jpg"]["duplicate_of"] == views["top.jpg"]["id"]
+        assert float(views["soft.jpg"]["photo_quality"]["sharpness"]) < float(views["top.jpg"]["photo_quality"]["sharpness"])
+        # Select the duplicate and verify the preview/info warns and can label/remove it.
+        for row in range(win.photos_list.count()):
+            item = win.photos_list.item(row)
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == views["top-copy.jpg"]["id"]:
+                win.photos_list.setCurrentRow(row)
+                break
+        qapp.processEvents()
+        info = win.photos_quality_label.text()
+        assert "Resolution" in info and "sharpness" in info
+        assert "duplicate" in info.lower()
+        # Rotate/flip in Photos tab before Analyze (persisted and previewed upright).
+        win.photos_rotate_combo.setCurrentIndex(win.photos_rotate_combo.findData(90))
+        qapp.processEvents()
+        dup_view = win.project.view(views["top-copy.jpg"]["id"])
+        assert dup_view["rotation_deg"] == 90 and dup_view["orientation_source"] == "manual"
+        assert win.photos_preview.has_content()
+        assert "90°" in win.photos_preview_title.text()
+        assert Path(win.photos_preview.source_path or "").is_file()
+        landed = Image.open(win.photos_preview.source_path)
+        original_size = Image.open(top).size
+        assert landed.size == (original_size[1], original_size[0])
+        win.photos_flip_check.setChecked(True)
+        qapp.processEvents()
+        assert win.project.view(views["top-copy.jpg"]["id"])["flip_h"] is True
+        # Assign a plane label at import stage.
+        win.photos_role_combo.setCurrentIndex(win.photos_role_combo.findData("bottom"))
+        qapp.processEvents()
+        assert win.project.view(views["top-copy.jpg"]["id"])["role"] == "bottom"
+        assert win.project.view(views["top-copy.jpg"]["id"])["role_source"] == "manual"
+        # Remove the duplicate from the list.
+        win.remove_photo_btn.click()
+        qapp.processEvents()
+        assert len(win.project.views) == 3
+        assert all(v["name"] != "top-copy.jpg" for v in win.project.views)
+        assert win.photos_list.count() == 3
+        assert win.photos_summary.text()
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_analyze_is_non_blocking_with_progress_remove_and_ai_explanation(qapp, tmp_path: Path, monkeypatch) -> None:
+    from PySide6.QtCore import Qt
+
+    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
+    top = tmp_path / "top.jpg"
+    Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
+    bottom = tmp_path / "bottom.jpg"
+    Image.open(top).transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(bottom, quality=92)
+    side = tmp_path / "side.png"
+    _side_image(side)
+
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    win.show()
+    qapp.processEvents()
+    try:
+        win.import_photos([str(top), str(bottom), str(side)])
+        qapp.processEvents()
+        assert win.step == 0
+        win.next_btn.click()
+        qapp.processEvents()
+        # Switched immediately to Analyze with a visible spinner/progress panel.
+        assert win.step == 1
+        assert win._busy and win._worker is not None
+        assert win.analysis_panel.isVisible()
+        assert win.analysis_progress_label.text()
+        assert win._spinner_timer.isActive()
+        assert "top/bottom" in win.ai_hint_note.text().lower() or "available" in win.ai_hint_note.text().lower()
+        assert not win.next_btn.isEnabled()
+        _wait_until_busy_done(qapp, win)
+        assert win.step == 1
+        assert not win.analysis_panel.isVisible()
+        roles = {v["role"] for v in win.project.views}
+        assert {"top", "bottom", "front"} <= roles
+        top_v = win.project.top_view()
+        assert top_v is not None and top_v["outline_source"] == "fused_top_bottom"
+        assert len(top_v["outline_mm"]) >= 4
+        assert win.next_btn.isEnabled()
+        # Original preview shows the same EXIF/rotation-oriented photo that processing uses.
+        win.original_btn.click()
+        qapp.processEvents()
+        assert Path(win.analyze_preview.source_path or "").resolve() == Path(win.project.oriented_photo_path(top_v["id"])).resolve()
+        win.cleaned_btn.click()
+        qapp.processEvents()
+
+        # Remove a photo from the Analyze list.
+        target_id = next(v["id"] for v in win.project.views if v["role"] == "front")
+        for row in range(win.analyze_list.count()):
+            item = win.analyze_list.item(row)
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == target_id:
+                win.analyze_list.setCurrentRow(row)
+                break
+        win.analyze_remove_btn.click()
+        qapp.processEvents()
+        assert len(win.project.views) == 2
+        assert all(v["id"] != target_id for v in win.project.views)
+        assert win.analyze_list.count() == 2
+
+        # Without the local helper the optional AI button explains itself
+        # instead of blocking or failing silently.
+        monkeypatch.setattr(win, "_local_llm_available", lambda: False)
+        win.run_llm_btn.click()
+        qapp.processEvents()
+        assert "Import hints" in win.status_label.text()
+        assert not win._busy
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_parts_can_overhang_pcb_edge_and_canvas_maps_outside_board(qapp, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
+    top = tmp_path / "top.jpg"
+    Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    win.project.width_mm, win.project.depth_mm, win.project.height_mm = 100.0, 65.0, 20.0
+    win.show()
+    qapp.processEvents()
+    try:
+        win.import_photos([str(top)])
+        win.analyze_photos(run_llm=False)
+        qapp.processEvents()
+        win.go_step(3)
+        win.set_edit_scope("parts")
+        qapp.processEvents()
+        st = win._edit_adapter
+        assert st is not None
+        # Canvas supports a viewpad so negative/overhanging coordinates are visible.
+        canvas = win.edit_canvas
+        assert canvas.view_pad_mm > 0
+        p_neg = canvas.to_widget(-3.0, -2.0)
+        p_zero = canvas.to_widget(0.0, 0.0)
+        assert p_neg.x() < p_zero.x() and p_neg.y() < p_zero.y()
+        back = canvas.to_content(p_neg)
+        assert abs(back[0] + 3.0) < 1e-3 and abs(back[1] + 2.0) < 1e-3
+
+        win.edit_add_btn.click()
+        qapp.processEvents()
+        _set(win.f_label, "USB-A overhang")
+        _set(win.f_x, "-3.0")
+        _set(win.f_y, "-2.0")
+        _set(win.f_w, "16.0")
+        _set(win.f_h, "8.0")
+        _set(win.f_height, "12.0")
+        win._on_part_edited()
+        qapp.processEvents()
+        assert not win.edit_error.isVisible()
+        feat = next(f for f in win.project.top_view()["features"] if f["label"] == "USB-A overhang")
+        assert feat["x_mm"] == -3.0 and feat["y_mm"] == -2.0 and feat["source"] == "manual"
+        # Also allow overhang beyond the far board edges.
+        _set(win.f_x, "95.0")
+        _set(win.f_y, "60.0")
+        win._on_part_edited()
+        qapp.processEvents()
+        feat = next(f for f in win.project.top_view()["features"] if f["label"] == "USB-A overhang")
+        assert feat["x_mm"] == 95.0 and feat["y_mm"] == 60.0 and feat["x_mm"] + feat["w_mm"] > 100.0
+        # Insane coordinates outside the sanity bound are rejected with a clear message.
+        _set(win.f_x, "200.0")
+        win._on_part_edited()
+        qapp.processEvents()
+        assert win.edit_error.isVisible() and "overhang" in win.edit_error.text().lower()
+        # Export includes the overhanging connector rectangle.
+        win.go_step(4)
+        qapp.processEvents()
+        files = win.export_to(tmp_path / "export")
+        ports = json.loads(Path(files["ports"]).read_text())
+        port = next(p for p in ports["ports"] if p["label"] == "USB-A overhang")
+        assert port["top_rect_mm"][0] == 95.0 and port["top_rect_mm"][2] == 16.0
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_3d_scene_uses_slab_thickness_and_2d_overlay_validates_geometry(qapp, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
+    top = tmp_path / "top.jpg"
+    Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
+    bottom = tmp_path / "bottom.jpg"
+    Image.open(top).transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(bottom, quality=92)
+    side = tmp_path / "side.png"
+    _side_image(side)
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    win.project.width_mm, win.project.depth_mm, win.project.height_mm = 100.0, 65.0, 20.0
+    win.show()
+    qapp.processEvents()
+    try:
+        win.import_photos([str(top), str(bottom), str(side)])
+        win.analyze_photos(run_llm=False)
+        qapp.processEvents()
+        win.go_step(4)
+        qapp.processEvents()
+        scene = win.export_3d.project_scene
+        assert scene is not None
+        assert abs(scene["board_thickness_mm"] - 1.6) < 1e-9
+        assert scene["board_top_z_mm"] == 0.0
+        assert scene["parts"], "3D scene should include all identified parts"
+        sides = {p.get("side") for p in scene["parts"]}
+        assert sides <= {"top", "bottom"}
+        # Slab z levels are separated by PCB thickness in the widget's fit.
+        assert abs(win.export_3d.thickness_mm - 1.6) < 1e-9
+        # 3D view presets + enclosure toggle + actual rendering.
+        win.view_bottom_btn.click()
+        qapp.processEvents()
+        assert win.export_3d.elev_deg < 0
+        win.enclosure_check.setChecked(True)
+        qapp.processEvents()
+        assert win.export_3d.show_enclosure is True
+        pm3 = win.export_3d.grab()
+        assert not pm3.isNull() and pm3.width() > 100
+        # 2D is an overlay of outline + parts + holes on the photo, not a raw photo viewer.
+        win.preview_2d_btn.click()
+        qapp.processEvents()
+        assert win._export_preview_mode == "2d"
+        assert win.export_2d.project_scene is not None
+        assert win.export_2d_plane_combo.count() >= 3
+        view_ids = [win.export_2d_plane_combo.itemData(i) for i in range(win.export_2d_plane_combo.count())]
+        roles = {win.project.view(str(vid))["role"] for vid in view_ids}
+        assert "top" in roles and "bottom" in roles and "front" in roles
+        top_scene = win._scene_data()
+        assert top_scene["outline_mm"] and top_scene["views"]
+        pm2 = win.export_2d.grab()
+        assert not pm2.isNull() and pm2.width() > 100
+        # Switch to bottom plane overlay and render (selected by view id so duplicate roles work).
+        bottom_id = next(v["id"] for v in win.project.views if v["role"] == "bottom")
+        win.export_2d_plane_combo.setCurrentIndex(win.export_2d_plane_combo.findData(bottom_id))
+        qapp.processEvents()
+        assert win.export_2d.role == "bottom"
+        pm2b = win.export_2d.grab()
+        assert not pm2b.isNull()
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_progress_status_and_guidance_each_have_one_location(qapp, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
+    top = tmp_path / "top.jpg"
+    Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
+    bottom = tmp_path / "bottom.jpg"
+    Image.open(top).transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(bottom, quality=92)
+    side = tmp_path / "side.png"
+    _side_image(side)
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    win.show()
+    qapp.processEvents()
+    try:
+        win.import_photos([str(top), str(bottom), str(side)])
+        qapp.processEvents()
+        assert win.start_analysis(run_llm=False)
+        qapp.processEvents()
+        # Progress appears once (Analyze panel); no duplicated top-right header
+        # or bottom status text while busy.
+        assert not hasattr(win, "header_status")
+        assert win.analysis_progress_label.text()
+        assert win.status_label.text() == ""
+        _wait_until_busy_done(qapp, win)
+        assert win.status_label.text()
+        assert win.guidance_label.isVisible()
+        # Review & export: guidance lives in the panel checklist, bottom strip hidden.
+        win.go_step(4)
+        qapp.processEvents()
+        assert win.guidance_label.isHidden()
+        checks = win.export_checks.text()
+        assert "Top connectors" in checks
+        # The same guidance messages are not shown twice at the bottom.
+        assert win.status_label.text() == ""
+        win.export_to(tmp_path / "export")
+        qapp.processEvents()
+        assert win.export_status.text()
+        assert win.status_label.text() == ""
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_parts_view_shows_full_padded_photo_without_cutout_clipping(qapp, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
+    top = tmp_path / "top.jpg"
+    Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    win.project.width_mm, win.project.depth_mm, win.project.height_mm = 100.0, 65.0, 20.0
+    win.show()
+    qapp.processEvents()
+    try:
+        win.import_photos([str(top)])
+        win.analyze_photos(run_llm=False)
+        qapp.processEvents()
+        win.go_step(3)
+        win.set_edit_scope("parts")
+        qapp.processEvents()
+        top_v = win.project.top_view()
+        assert top_v.get("padded_plane_image") and Path(top_v["padded_plane_image"]).is_file()
+        assert len(top_v.get("padded_origin_mm") or []) == 2 and top_v["padded_origin_mm"][0] < 0
+        assert win.edit_uncut_check.isChecked()
+        assert win.edit_canvas.show_uncut_reference is True
+        assert win.edit_canvas.view_pad_mm >= 12.0
+        rect = win.edit_canvas.image_rect_mm
+        assert rect is not None and rect[0] < 0 and rect[1] < 0 and rect[2] > win.project.width_mm and rect[3] > win.project.depth_mm
+        qapp.processEvents()
+        img_on = win.edit_canvas.grab().toImage()
+        assert not img_on.isNull()
+        # Toggle to clipped outline view and confirm the canvas rendering changes.
+        win.edit_uncut_check.setChecked(False)
+        qapp.processEvents()
+        assert win.edit_canvas.show_uncut_reference is False
+        img_off = win.edit_canvas.grab().toImage()
+        assert bytes(img_on.constBits()) != bytes(img_off.constBits())
+        # Holes scope uses clipped board view again.
+        win.set_edit_scope("holes")
+        qapp.processEvents()
+        assert win.edit_canvas.show_uncut_reference is False
+        assert win.edit_canvas.view_pad_mm == 0.0
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_llm_hints_manifest_skips_side_views_unless_opted_in_and_outline_tabs_multi_role(qapp, tmp_path: Path, monkeypatch) -> None:
+    import pcbrebuild.qtapp.project_window as pw
+
+    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
+    top = tmp_path / "top.jpg"
+    Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
+    bottom = tmp_path / "bottom.jpg"
+    Image.open(top).transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(bottom, quality=92)
+    sides = []
+    for i in range(3):
+        p = tmp_path / f"front{i}.png"
+        _side_image(p)
+        sides.append(p)
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    win.show()
+    qapp.processEvents()
+    try:
+        win.import_photos([str(top), str(bottom)] + [str(p) for p in sides])
+        # Label top/bottom and assign all three side photos to the same Front plane.
+        for v in win.project.views:
+            if v["name"] == "top.jpg":
+                win.project.set_photo_role(v["id"], "top")
+            elif v["name"] == "bottom.jpg":
+                win.project.set_photo_role(v["id"], "bottom")
+            else:
+                win.project.set_photo_role(v["id"], "front")
+        keys = [k for k, _v in win._outline_views()]
+        assert "top" in keys and "bottom" in keys
+        assert sum(1 for k in keys if k.startswith("front")) == 3
+        assert len(win._role_views()) == 5
+        assert win.llm_include_side_check.isChecked() is False
+        assert "top/bottom" in win.ai_hint_note.text().lower() or "available" in win.ai_hint_note.text().lower()
+
+        win.analyze_photos(run_llm=False)
+        qapp.processEvents()
+        captured: list[list[str]] = []
+        win._local_llm_available = lambda: True  # type: ignore[method-assign]
+        win._llm_script = tmp_path / "dummy.py"
+        win._llm_py = tmp_path / "dummy-python"
+        win._llm_root = tmp_path
+
+        def fake_run(cmd, **_kw):
+            manifest_path = Path(cmd[cmd.index("--manifest") + 1])
+            out_path = Path(cmd[cmd.index("--out") + 1])
+            manifest = json.loads(manifest_path.read_text())
+            captured.append(sorted(manifest["views"].keys()))
+            out_path.write_text(json.dumps({"views": {}}))
+            class R:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+            return R()
+
+        monkeypatch.setattr(pw.subprocess, "run", fake_run)
+        win.run_local_llm(apply=False, refresh=False)
+        assert len(captured) == 1
+        plan_names = sorted(v["name"] for v in win.project.views if v["role"] in ("top", "bottom"))
+        assert captured[0] == plan_names
+        assert all("front" not in n for n in captured[0])
+        win.run_local_llm(apply=False, refresh=False, include_side=True)
+        assert len(captured) == 2
+        assert len(captured[1]) == len(win.project.views)
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_outline_bottom_photo_tab_loads_and_edits_shared_mirrored_outline(qapp, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
+    top = tmp_path / "top.jpg"
+    Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
+    bottom = tmp_path / "bottom.jpg"
+    Image.open(top).transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(bottom, quality=92)
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    win.project.width_mm, win.project.depth_mm, win.project.height_mm = 100.0, 65.0, 20.0
+    win.show()
+    qapp.processEvents()
+    try:
+        win.import_photos([str(top), str(bottom)])
+        win.analyze_photos(run_llm=False)
+        qapp.processEvents()
+        win.go_step(2)
+        qapp.processEvents()
+        keys = [k for k, _v in win._outline_views()]
+        assert "top" in keys and "bottom" in keys
+        bottom_v = next(v for v in win.project.views if v["role"] == "bottom")
+        win.select_outline_view(bottom_v["id"])
+        qapp.processEvents()
+        assert win._outline_adapter is not None
+        assert win._outline_adapter.view["role"] == "bottom"
+        assert "BOTTOM" in win.outline_title.text()
+        assert "shared" in win.top_bottom_note.text().lower()
+        # Edit a vertex in the bottom view's local frame; the top outline must mirror it.
+        st = win._outline_adapter
+        st.selected_shape_vertex = 0
+        win._refresh_outline_point_fields()
+        ox, oy = st.shape_draft[0]
+        lw, lh = st.board_dims()
+        nx = round(ox + 0.2 if ox < lw / 2 else ox - 0.2, 3)
+        ny = round(oy + 0.2 if oy < lh / 2 else oy - 0.2, 3)
+        _set(win.pt_x, nx)
+        _set(win.pt_y, ny)
+        win._on_outline_point_edited()
+        qapp.processEvents()
+        bottom_after = bottom_v["outline_mm"]
+        top_after = win.project.top_view()["outline_mm"]
+        assert any(abs(float(x) - nx) < 0.02 and abs(float(y) - ny) < 0.02 for x, y in bottom_after)
+        assert any(abs(float(x) - (100.0 - nx)) < 0.02 and abs(float(y) - ny) < 0.02 for x, y in top_after)
+        # Outline points can move outside the initially analysed PCB edge into the padded margin.
+        bounds = st.outline_edit_bounds()
+        assert bounds[0] < 0 and bounds[1] < 0 and bounds[2] > 100 and bounds[3] > 65
+        st.selected_shape_vertex = 0
+        win._refresh_outline_point_fields()
+        _set(win.pt_x, "-3.0")
+        _set(win.pt_y, "-2.0")
+        win._on_outline_point_edited()
+        qapp.processEvents()
+        assert any(abs(float(x) + 3.0) < 0.02 and abs(float(y) + 2.0) < 0.02 for x, y in bottom_v["outline_mm"])
+        assert any(abs(float(x) - 103.0) < 0.02 and abs(float(y) + 2.0) < 0.02 for x, y in win.project.top_view()["outline_mm"])
+        # Calculated edge dimensions are shown in the panel and point inspector.
+        assert "Outline extents:" in win.outline_measure_label.text()
+        assert "All edges (mm):" in win.outline_edges_label.text()
+        assert "V1→V2" in win.outline_selected_edges.text() and "mm" in win.outline_selected_edges.text()
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_parts_list_join_split_and_assign_to_current_view(qapp, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
+    top = tmp_path / "top.jpg"
+    Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
+    bottom = tmp_path / "bottom.jpg"
+    Image.open(top).transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(bottom, quality=92)
+    side = tmp_path / "side.png"
+    _side_image(side)
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    win.project.width_mm, win.project.depth_mm, win.project.height_mm = 100.0, 65.0, 20.0
+    win.show()
+    qapp.processEvents()
+    try:
+        win.import_photos([str(top), str(bottom), str(side)])
+        win.analyze_photos(run_llm=False)
+        qapp.processEvents()
+        win.go_step(3)
+        win.set_edit_scope("parts")
+        qapp.processEvents()
+        assert win.parts_list.count() == len(win.project.joint_parts()) >= 2
+        assert win.parts_join_btn is not None and win.parts_assign_btn is not None
+        # Select two detected components and join them manually.
+        win.parts_list.clearSelection()
+        first = win.parts_list.item(0)
+        second = win.parts_list.item(1)
+        first.setSelected(True)
+        second.setSelected(True)
+        qapp.processEvents()
+        before = win.parts_list.count()
+        win.join_selected_parts()
+        qapp.processEvents()
+        assert win.project.manual_joins
+        assert win.parts_list.count() == before - 1
+        # Split the manually joined component back into its members.
+        joined_row = next(
+            win.parts_list.item(i) for i in range(win.parts_list.count())
+            if (win.parts_list.item(i).data(Qt.ItemDataRole.UserRole) or {}).get("member_keys")
+            and len((win.parts_list.item(i).data(Qt.ItemDataRole.UserRole) or {}).get("member_keys")) >= 2
+            and "manual" in win.parts_list.item(i).text()
+        )
+        win.parts_list.clearSelection()
+        joined_row.setSelected(True)
+        qapp.processEvents()
+        win.split_selected_part()
+        qapp.processEvents()
+        assert win.project.manual_splits
+        assert win.parts_list.count() > before - 1
+
+        # Assign the first top/bottom component into the currently displayed view.
+        bottom_v = next(v for v in win.project.views if v["role"] == "bottom")
+        win._edit_view_id = bottom_v["id"]
+        win._refresh_parts_page()
+        qapp.processEvents()
+        win.parts_list.clearSelection()
+        target_row = None
+        for i in range(win.parts_list.count()):
+            item = win.parts_list.item(i)
+            data = item.data(Qt.ItemDataRole.UserRole) or {}
+            if any(str(k).startswith("V1:") for k in data.get("member_keys") or []):
+                target_row = item
+                break
+        assert target_row is not None
+        target_row.setSelected(True)
+        qapp.processEvents()
+        win.assign_selected_to_current_view()
+        qapp.processEvents()
+        assigned = [f for f in bottom_v["features"] if str(f.get("source")) == "assigned"]
+        assert assigned and str(assigned[0].get("assigned_from", "")).startswith("V1:")
+        assert any("TOP+BOTTOM" in win.parts_list.item(i).text() for i in range(win.parts_list.count()))
+
+        # Assign the same component to the side view and override its wall.
+        side_v = next(v for v in win.project.views if v["role"] in ("front", "right", "back", "left"))
+        win._edit_view_id = side_v["id"]
+        win._refresh_parts_page()
+        qapp.processEvents()
+        win.parts_list.clearSelection()
+        for i in range(win.parts_list.count()):
+            item = win.parts_list.item(i)
+            data = item.data(Qt.ItemDataRole.UserRole) or {}
+            if any(str(k).startswith("V1:") for k in data.get("member_keys") or []):
+                item.setSelected(True)
+                break
+        qapp.processEvents()
+        win.assign_selected_to_current_view()
+        qapp.processEvents()
+        side_assigned = [f for f in side_v["features"] if str(f.get("source")) == "assigned"]
+        assert side_assigned and side_assigned[0].get("wall") == side_v["role"]
+        win.parts_wall_combo.setCurrentIndex(win.parts_wall_combo.findData("right"))
+        win.set_selected_part_wall()
+        qapp.processEvents()
+        assert any(v == "right" for v in win.project.part_walls.values())
+        assert win.status_label.text()
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_parts_list_disable_enable_and_remove_redundant_components(qapp, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PCBREBUILD_DISABLE_AUTO_LLM", "1")
+    from pcbrebuild.plane_project import PlaneProject
+
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    proj: PlaneProject = win.project
+    proj.width_mm, proj.depth_mm, proj.height_mm = 55.0, 18.0, 12.0
+    blank = tmp_path / "blank.png"
+    Image.new("RGB", (440, 144), (230, 230, 225)).save(blank)
+    top = proj.add_photo(blank, role="top")
+    bottom = proj.add_photo(blank, role="bottom")
+    front = proj.add_photo(blank, role="front")
+    top.update({
+        "processed": True, "outline_mm": [[0, 0], [55, 0], [55, 18], [0, 18]],
+        "metrics": {"outline_fusion": {"fused": True, "alignment": "flipx", "partner": bottom["id"]}},
+    })
+    bottom.update({"processed": True, "outline_mm": [[0, 0], [55, 0], [55, 18], [0, 18]], "plan_alignment": "flipx"})
+    front.update({"processed": True, "outline_mm": [[0, 0], [55, 0], [55, 12], [0, 12]], "features": []})
+    top["features"] = proj._retag_features(top, [
+        {"id": "C1", "kind": "connector", "label": "USB-C", "x_mm": 10.0, "y_mm": 0.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.2, "source": "cv"},
+        {"id": "C2", "kind": "component", "label": "Redundant blob", "x_mm": 30.0, "y_mm": 8.0, "w_mm": 4.0, "h_mm": 4.0, "height_mm": 1.5, "source": "cv"},
+    ])
+    bottom["features"] = proj._retag_features(bottom, [
+        {"id": "B1", "kind": "connector", "label": "USB-C / micro-USB", "x_mm": 33.0, "y_mm": 0.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.2, "source": "cv"},
+    ])
+    proj.project_cutouts()
+    proj.save()
+    win.show()
+    qapp.processEvents()
+    try:
+        win.go_step(3)
+        win.set_edit_scope("parts")
+        qapp.processEvents()
+        assert win.parts_list.count() == 2
+        assert not win.parts_toggle_btn.isEnabled()
+        assert win.parts_toggle_btn.text() == "Disable"
+
+        def select_label(fragment: str) -> None:
+            win.parts_list.clearSelection()
+            for i in range(win.parts_list.count()):
+                item = win.parts_list.item(i)
+                data = item.data(Qt.ItemDataRole.UserRole) or {}
+                if fragment in str(data.get("label", "")):
+                    item.setSelected(True)
+                    return
+            raise AssertionError(f"row not found: {fragment}")
+
+        # Disable the redundant component: row stays listed but inactive in geometry/exports.
+        select_label("Redundant blob")
+        qapp.processEvents()
+        assert win.parts_toggle_btn.isEnabled() and win.parts_remove_btn.isEnabled()
+        win.parts_toggle_btn.click()
+        qapp.processEvents()
+        assert win.parts_toggle_btn.text() == "Enable"
+        assert win.parts_list.count() == 2
+        assert any("DISABLED" in win.parts_list.item(i).text() for i in range(win.parts_list.count()))
+        assert [p["label"] for p in proj.joint_parts()] == ["USB-C / micro-USB"]
+        select_label("Redundant blob")
+        qapp.processEvents()
+        assert win.parts_toggle_btn.text() == "Enable"
+        # Re-enable it.
+        win.parts_toggle_btn.click()
+        qapp.processEvents()
+        assert win.parts_toggle_btn.text() == "Disable"
+        assert len(proj.joint_parts()) == 2
+
+        # Disable the stale top/bottom USB-C once to prove linked state, then remove the redundant blob.
+        select_label("Redundant blob")
+        qapp.processEvents()
+        win.parts_remove_btn.click()
+        qapp.processEvents()
+        assert win.parts_list.count() == 1
+        assert not any(f["id"] == "C2" for f in top["features"])
+        assert [p["label"] for p in proj.joint_parts()] == ["USB-C / micro-USB"]
+        # Remove the remaining paired top+bottom component: both plan members disappear.
+        item = win.parts_list.item(0)
+        win.parts_list.clearSelection()
+        item.setSelected(True)
+        qapp.processEvents()
+        win.parts_remove_btn.click()
+        qapp.processEvents()
+        assert win.parts_list.count() == 0
+        assert not top["features"] and not bottom["features"]
+        assert proj.joint_parts() == []
+        assert win.status_label.text()
+    finally:
+        win.close()
+        win.deleteLater()

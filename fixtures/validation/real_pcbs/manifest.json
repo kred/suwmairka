@@ -1,0 +1,441 @@
+{
+  "name": "pcbrebuild real PCB validation set",
+  "created": "2026-12-25",
+  "source": "Wikimedia Commons (see ATTRIBUTION.md for per-file authors and licenses)",
+  "notes": [
+    "Committed images are Public Domain, CC0 or CC BY 2.0 only. CC BY-SA images are not committed and are listed with committed=false for optional local runs.",
+    "Only CM4 has an independent physical geometry/hole ground-truth validation in this set; other images validate outline visibility/perspective/loading or act as hard negatives.",
+    "No real-board image here replaces caliper measurements on the target board."
+  ],
+  "entries": [
+    {
+      "id": "cm4_compute_module_4_top",
+      "file": "fixtures/validation/real_pcbs/CM_4_TOP_DOWN_ON_WHITE_cropped_.jpg",
+      "committed": true,
+      "title": "File:CM 4 TOP DOWN ON WHITE (cropped).jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:CM_4_TOP_DOWN_ON_WHITE_(cropped).jpg",
+      "artist": "SparkFun",
+      "license": "CC BY 2.0",
+      "license_url": "https://creativecommons.org/licenses/by/2.0",
+      "sha256": "7e88e7fc147ae60d3b90999b9dfcd143b9a715702fcb719ff445dfe5c85a6597",
+      "physical_mm": [
+        55.0,
+        40.0
+      ],
+      "physical_basis": "Raspberry Pi Compute Module 4 datasheet: 55 x 40 mm, four M2.5 mounting holes inset 3.5 mm from each edge",
+      "validation_task": "manual_rectangle_and_hole_pitch",
+      "geometry_validation": {
+        "method": "Known CM4 dimensions: nominal outer rectangle 55 x 40 mm; four M2.5 mounting holes inset 3.5 mm from each edge, so adjacent hole-centre pitches are 48 mm (horizontal) and 33 mm (vertical). Outer corner pixels below are the true physical rectangle corners (tangent intersection of straight board edges, not auto-rounded-corner intersections). Hole centres are gold-ring colour-mask centroids.",
+        "true_rectangle_corners_px": [
+          [
+            9.0,
+            9.0
+          ],
+          [
+            522.0,
+            9.0
+          ],
+          [
+            522.0,
+            384.0
+          ],
+          [
+            9.0,
+            384.0
+          ]
+        ],
+        "hole_centres_px": {
+          "TL": [
+            41.36,
+            42.29
+          ],
+          "TR": [
+            490.08,
+            42.45
+          ],
+          "BR": [
+            490.61,
+            353.03
+          ],
+          "BL": [
+            40.88,
+            352.05
+          ]
+        },
+        "measurements": [
+          {
+            "label": "hole pitch horizontal 48 mm",
+            "p1": [
+              41.36,
+              42.29
+            ],
+            "p2": [
+              490.08,
+              42.45
+            ],
+            "length_mm": 48.0
+          },
+          {
+            "label": "hole pitch vertical 33 mm",
+            "p1": [
+              41.36,
+              42.29
+            ],
+            "p2": [
+              40.88,
+              352.05
+            ],
+            "length_mm": 33.0
+          }
+        ],
+        "expected_board_mm": [
+          55.0,
+          40.0
+        ],
+        "expected_holes_mm": [
+          {
+            "id": "TL",
+            "x_mm": 3.5,
+            "y_mm": 3.5,
+            "diameter_mm": 2.5
+          },
+          {
+            "id": "TR",
+            "x_mm": 51.5,
+            "y_mm": 3.5,
+            "diameter_mm": 2.5
+          },
+          {
+            "id": "BR",
+            "x_mm": 51.5,
+            "y_mm": 36.5,
+            "diameter_mm": 2.5
+          },
+          {
+            "id": "BL",
+            "x_mm": 3.5,
+            "y_mm": 36.5,
+            "diameter_mm": 2.5
+          }
+        ],
+        "auto_detection_observation": "Auto quad pulls top-right/top-left corners inward on the rounded PCB corners (auto top-right x ~508.9 vs true edge x ~522), so auto-corner calibration using hole pitch gives W ~53.7 mm (-2.3%): rounded corners need manual/edge-extrapolated rectangle for calibration."
+      }
+    },
+    {
+      "id": "rpi2_model_b_top",
+      "file": "fixtures/validation/real_pcbs/Raspberry-Pi-2-Bare-FL.jpg",
+      "committed": true,
+      "title": "File:Raspberry-Pi-2-Bare-FL.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Raspberry-Pi-2-Bare-FL.jpg",
+      "artist": "Evan-Amos",
+      "license": "Public domain",
+      "license_url": "",
+      "sha256": "9038ef7146d6634c04f9c455181e6b557738fec08b120931e88733965bc26d6e",
+      "physical_mm": [
+        85.0,
+        56.0
+      ],
+      "physical_basis": "Raspberry Pi 2 Model B official board dimensions 85 x 56 mm (Raspberry Pi documentation)",
+      "validation_task": "qualitative_clean_board"
+    },
+    {
+      "id": "arduino_mega_top",
+      "file": "fixtures/validation/real_pcbs/Arduino_Mega.jpg",
+      "committed": true,
+      "title": "File:Arduino Mega.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Arduino_Mega.jpg",
+      "artist": "David Mellis",
+      "license": "CC BY 2.0",
+      "license_url": "https://creativecommons.org/licenses/by/2.0",
+      "sha256": "867110e9146771d8aa1b8569c65e2007f57af89b69549afee5488246f47e111b",
+      "physical_mm": [
+        101.5,
+        53.3
+      ],
+      "physical_basis": "Arduino Mega 2560 official dimensions ~101.5 x 53.3 mm (Arduino store/datasheet; board envelope excluding overhanging USB/barrel connectors)",
+      "validation_task": "qualitative_connector_overhang"
+    },
+    {
+      "id": "arduino_uno_r3_perspective",
+      "file": "fixtures/validation/real_pcbs/Arduino_Uno_-_R3.jpg",
+      "committed": true,
+      "title": "File:Arduino Uno - R3.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Arduino_Uno_-_R3.jpg",
+      "artist": "SparkFun Electronics from Boulder, USA",
+      "license": "CC BY 2.0",
+      "license_url": "https://creativecommons.org/licenses/by/2.0",
+      "sha256": "8a799b15d7816961912f4ef37fe5606bc19cb2e0cbadaf220ebe4289a5846fb6",
+      "physical_mm": [
+        68.6,
+        53.4
+      ],
+      "physical_basis": "Arduino Uno R3 official dimensions 68.6 x 53.4 mm",
+      "validation_task": "qualitative_perspective"
+    },
+    {
+      "id": "esp32_sh1106_power_meter",
+      "file": "fixtures/validation/real_pcbs/ESP32_SH1106_Power-Meter_01.jpg",
+      "committed": true,
+      "title": "File:ESP32 SH1106 Power-Meter 01.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:ESP32_SH1106_Power-Meter_01.jpg",
+      "artist": "King of Pwnt",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "sha256": "9b965b34cda69d55389b6eae2281e8e7e694c4952f6fc7f7703bd298a1d230c8",
+      "physical_mm": null,
+      "physical_basis": "Custom build; no manufacturer dimensions",
+      "validation_task": "negative_cluttered_enclosure"
+    },
+    {
+      "id": "microbit_v2_box",
+      "file": "fixtures/validation/real_pcbs/Micro-bit_v2.JPG",
+      "committed": true,
+      "title": "File:Micro-bit v2.JPG",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Micro-bit_v2.JPG",
+      "artist": "Crash48 at English Wikipedia",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "sha256": "2120d34f75c265c1c20f3b5f7e1e53a056bae973533243492c3c51587e9bbe52",
+      "physical_mm": [
+        51.6,
+        42.0
+      ],
+      "physical_basis": "micro:bit v2 official dimensions 51.6 x 42.0 mm (micro:bit support/mechanical drawing)",
+      "validation_task": "qualitative_packaging"
+    },
+    {
+      "id": "microbit_v1_v2",
+      "file": "fixtures/validation/real_pcbs/Micro-bit_v1_v2.JPG",
+      "committed": true,
+      "title": "File:Micro-bit v1 & v2.JPG",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Micro-bit_v1_&_v2.JPG",
+      "artist": "",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "sha256": "11e0442e08a108359cb3582d1aba7447ba7b419d903453d114f6efba2275b0aa",
+      "physical_mm": [
+        51.6,
+        42.0
+      ],
+      "physical_basis": "micro:bit official dimensions 51.6 x 42.0 mm; two boards shown",
+      "validation_task": "negative_multiple_boards"
+    },
+    {
+      "id": "esp01_small",
+      "file": "fixtures/validation/real_pcbs/ESP-01.jpg",
+      "committed": true,
+      "title": "File:ESP-01.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:ESP-01.jpg",
+      "artist": "Sparkfun Electronics",
+      "license": "CC BY 2.0",
+      "license_url": "https://creativecommons.org/licenses/by/2.0",
+      "sha256": "a38410cdd480dab78fe7744a168051fe08a20761d438f89b4c207e90a744ce1e",
+      "physical_mm": null,
+      "physical_basis": "ESP-01 module; no dimensional validation basis used",
+      "validation_task": "qualitative_small_board"
+    },
+    {
+      "id": "sparkfun_13231",
+      "file": "fixtures/validation/real_pcbs/SparkFun_13231-01.jpg",
+      "committed": true,
+      "title": "File:SparkFun 13231-01.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:SparkFun_13231-01.jpg",
+      "artist": "SparkFun Electronics",
+      "license": "CC BY 2.0",
+      "license_url": "https://creativecommons.org/licenses/by/2.0",
+      "sha256": "f65390e8b9be97780fbb26bb1388a1b840765b726be672fd934094fd342c65dd",
+      "physical_mm": null,
+      "physical_basis": "SparkFun product photo; dimensions not independently verified",
+      "validation_task": "qualitative_perspective"
+    },
+    {
+      "id": "sparkfun_thing_plus_esp32",
+      "file": "fixtures/validation/real_pcbs/15663-SparkFun_Thing_Plus_-_ESP32_WROOM-01.jpg",
+      "committed": true,
+      "title": "File:15663-SparkFun Thing Plus - ESP32 WROOM-01.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:15663-SparkFun_Thing_Plus_-_ESP32_WROOM-01.jpg",
+      "artist": "SparkFun Electronics",
+      "license": "CC BY 2.0",
+      "license_url": "https://creativecommons.org/licenses/by/2.0",
+      "sha256": "c24402a3d1db873967d0ab636bcdbd01ca599054fac28b169b9396e9c7f7826d",
+      "physical_mm": null,
+      "physical_basis": "SparkFun product photo; dimensions not independently verified",
+      "validation_task": "qualitative_perspective"
+    },
+    {
+      "id": "arduino_uno_r3_topdown",
+      "file": "Arduino_Uno_006.jpg",
+      "committed": false,
+      "title": "File:Arduino Uno 006.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Arduino_Uno_006.jpg",
+      "artist": "oomlout",
+      "license": "CC BY-SA 2.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/2.0",
+      "sha256": "56cbaf7557ee4b6fca94d3b8007a1ad3b18f2e543728e1972e2ccd5558a3b68d",
+      "physical_mm": [
+        68.6,
+        53.4
+      ],
+      "physical_basis": "Arduino Uno R3 official dimensions 68.6 x 53.4 mm",
+      "validation_task": "qualitative_clean_board"
+    },
+    {
+      "id": "rpi4_model_b_top_cropped",
+      "file": "Raspberry_Pi_4_Model_B_-_Top.jpg",
+      "committed": false,
+      "title": "File:Raspberry Pi 4 Model B - Top.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Raspberry_Pi_4_Model_B_-_Top.jpg",
+      "artist": "Laserlicht",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0",
+      "sha256": "3ba07804494f7c609f07e52d24811a1d8bab765daabbe2c20c98356b1997f403",
+      "physical_mm": [
+        85.0,
+        56.0
+      ],
+      "physical_basis": "Raspberry Pi 4 Model B official dimensions 85 x 56 mm",
+      "validation_task": "negative_connectors_cropped"
+    },
+    {
+      "id": "arduino_nano_every_top",
+      "file": "Arduino_Nano_Every.png",
+      "committed": false,
+      "title": "File:Arduino Nano Every.png",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Arduino_Nano_Every.png",
+      "artist": "Enirstad",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0",
+      "sha256": "d95d2e7b5ce35ced6ffdeed44eebe7f8fe7b2e95b1f437cbd5262baef5426c14",
+      "physical_mm": [
+        45.0,
+        18.0
+      ],
+      "physical_basis": "Arduino Nano Every official dimensions 45 x 18 mm",
+      "validation_task": "qualitative_clean_board"
+    },
+    {
+      "id": "blue_pill_top",
+      "file": "Blue_Pill.jpg",
+      "committed": false,
+      "title": "File:Blue Pill.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Blue_Pill.jpg",
+      "artist": "Avandalen",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0",
+      "sha256": "de59fee7edef1e39683a9e3eed52fee6adccb5c28a24c9332db9827ad3e2bf93",
+      "physical_mm": [
+        53.3,
+        22.86
+      ],
+      "physical_basis": "STM32 Blue Pill commonly cited board dimensions ~53.3 x 22.86 mm (not manufacturer-verified)",
+      "validation_task": "qualitative_clean_board"
+    },
+    {
+      "id": "beaglebone_black",
+      "file": "Beaglebone_Black.jpg",
+      "committed": false,
+      "title": "File:Beaglebone Black.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Beaglebone_Black.jpg",
+      "artist": "BeagleBoard.org Foundation",
+      "license": "CC BY-SA 3.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/3.0",
+      "sha256": "6567d053c37bd8561280747c3d4e83a22615b42395e8138e76147d89de70be2c",
+      "physical_mm": [
+        86.36,
+        53.34
+      ],
+      "physical_basis": "BeagleBone Black official dimensions 86.36 x 53.34 mm",
+      "validation_task": "qualitative_low_resolution"
+    },
+    {
+      "id": "nodemcu_devkit",
+      "file": "NodeMCU_DEVKIT_1.0.jpg",
+      "committed": false,
+      "title": "File:NodeMCU DEVKIT 1.0.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:NodeMCU_DEVKIT_1.0.jpg",
+      "artist": "Vowstar",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0",
+      "sha256": "5963bebaa19f625a385d7b78dac1a81a20e3b7df7e4f17757f00f296073b2748",
+      "physical_mm": null,
+      "physical_basis": "NodeMCU devkit dimensions vary by clone",
+      "validation_task": "qualitative_perspective"
+    },
+    {
+      "id": "esp32_c3_nodemcu",
+      "file": "ESP32-C3_RISC-V_NodeMCU_board.jpg",
+      "committed": false,
+      "title": "File:ESP32-C3 RISC-V NodeMCU board.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:ESP32-C3_RISC-V_NodeMCU_board.jpg",
+      "artist": "Popolon",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0",
+      "sha256": "c6dedf0e950469b2575f4544cdfc43fa4191cd6e3bb88c8c74e3077baf386eda",
+      "physical_mm": null,
+      "physical_basis": "Board dimensions not verified",
+      "validation_task": "qualitative_clean_board"
+    },
+    {
+      "id": "arduino_due_board",
+      "file": "Arduino_Due_Circuit_Board.jpg",
+      "committed": false,
+      "title": "File:Arduino Due Circuit Board.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Arduino_Due_Circuit_Board.jpg",
+      "artist": "SimonWaldherr",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0",
+      "sha256": "99267bee2913826c11dee5c53f98a77e71b8fed4896bb704b048609e9c5ba2e1",
+      "physical_mm": [
+        101.52,
+        53.3
+      ],
+      "physical_basis": "Arduino Due official dimensions ~101.5 x 53.3 mm (same form factor as Mega)",
+      "validation_task": "qualitative_perspective"
+    },
+    {
+      "id": "arduino_leonardo",
+      "file": "Arduino_Leonardo.jpg",
+      "committed": false,
+      "title": "File:Arduino Leonardo.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Arduino_Leonardo.jpg",
+      "artist": "Jeremy Blum",
+      "license": "CC BY-SA 2.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/2.0",
+      "sha256": "97358bc42630a8d7645998bdeed320ca72d922014bec4ad81c46406dd53adea6",
+      "physical_mm": [
+        68.6,
+        53.4
+      ],
+      "physical_basis": "Arduino Leonardo official dimensions 68.6 x 53.4 mm",
+      "validation_task": "qualitative_perspective"
+    },
+    {
+      "id": "sd_card_breakout",
+      "file": "SD_Card_Breakout_Board.jpg",
+      "committed": false,
+      "title": "File:SD Card Breakout Board.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:SD_Card_Breakout_Board.jpg",
+      "artist": "oomlout",
+      "license": "CC BY-SA 2.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/2.0",
+      "sha256": "487ed67f41d71f1be0a1b4742b02fdfb964604c5a1514c047656ccf8e23072cc",
+      "physical_mm": null,
+      "physical_basis": "SparkFun breakout; dimensions not used",
+      "validation_task": "qualitative_perspective"
+    },
+    {
+      "id": "mos6581_closeup",
+      "file": "MOS6581_chtaube061229.jpg",
+      "committed": false,
+      "title": "File:MOS6581 chtaube061229.jpg",
+      "source_page": "https://commons.wikimedia.org/wiki/File:MOS6581_chtaube061229.jpg",
+      "artist": "Christian Taube",
+      "license": "CC BY-SA 2.5",
+      "license_url": "https://creativecommons.org/licenses/by-sa/2.5",
+      "sha256": "cdec7c88f1729e45468b21152002317428d18adff090e849de8726c8377abc64",
+      "physical_mm": null,
+      "physical_basis": "Close-up board detail, not a full-board outline",
+      "validation_task": "negative_closeup"
+    }
+  ]
+}

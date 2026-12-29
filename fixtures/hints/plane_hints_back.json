@@ -1,0 +1,90 @@
+{
+  "schema": "pcbrebuild.part_hints.v1",
+  "model": "mlx-community/Qwen3-VL-4B-Instruct-4bit",
+  "revision": "2fd8dacbdb8f1e54b8c005f081ec5bf79c56376b",
+  "image": "fixtures/hints/rectified_enhanced.png",
+  "report": "fixtures/hints/report.json",
+  "board_mm": [
+    55.000000000000014,
+    17.999999999999996
+  ],
+  "generation_s": 3.18,
+  "load_s": 0.47,
+  "hints": [
+    {
+      "label": "USB-A",
+      "kind": "connector",
+      "bbox_norm": [
+        228.0,
+        0.0,
+        435.0,
+        280.0
+      ],
+      "bbox_mm": [
+        12.54,
+        0.0,
+        23.925,
+        5.04
+      ],
+      "confidence": 0.95,
+      "source": "vlm_hint"
+    },
+    {
+      "label": "USB-C",
+      "kind": "connector",
+      "bbox_norm": [
+        622.0,
+        0.0,
+        782.0,
+        240.0
+      ],
+      "bbox_mm": [
+        34.21,
+        0.0,
+        43.01,
+        4.32
+      ],
+      "confidence": 0.92,
+      "source": "vlm_hint"
+    },
+    {
+      "label": "inductor",
+      "kind": "shielded",
+      "bbox_norm": [
+        238.0,
+        280.0,
+        435.0,
+        997.0
+      ],
+      "bbox_mm": [
+        13.09,
+        5.04,
+        23.925,
+        17.946
+      ],
+      "confidence": 0.98,
+      "source": "vlm_hint"
+    },
+    {
+      "label": "IC",
+      "kind": "ic",
+      "bbox_norm": [
+        522.0,
+        340.0,
+        622.0,
+        640.0
+      ],
+      "bbox_mm": [
+        28.71,
+        6.12,
+        34.21,
+        11.52
+      ],
+      "confidence": 0.96,
+      "source": "vlm_hint"
+    }
+  ],
+  "raw_response": "[{\"label\": \"USB-A\", \"kind\": \"connector\", \"bbox\": [228, 0, 435, 280], \"confidence\": 0.95}, {\"label\": \"USB-C\", \"kind\": \"connector\", \"bbox\": [622, 0, 782, 240], \"confidence\": 0.92}, {\"label\": \"inductor\", \"kind\": \"shielded\", \"bbox\": [238, 280, 435, 997], \"confidence\": 0.98}, {\"label\": \"IC\", \"kind\": \"ic\", \"bbox\": [522, 340, 622, 640], \"confidence\": 0.96}]",
+  "used_for_geometry": false,
+  "human_confirmation_required": true
+}

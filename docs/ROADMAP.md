@@ -1,0 +1,20 @@
+# Roadmap
+
+## Shipped
+
+- Synthetic benchmark harness with ground-truth cases and fixed acceptance gates.
+- Calibrated single-photo reconstruction: perspective correction, outline tracing, hole detection, part boxes, SVG/DXF/OBJ/JSON export.
+- Capture-quality guide with suggested caliper spans and endpoint crops.
+- Native PySide6 desktop application with a five-step project workflow, multi-view plane model, linked part editing, 3D/2D previews, and bundle packaging.
+- Optional local vision-language model helpers for semantic hints, kept separate from geometry generation.
+- Validation fixtures and regression tests covering synthetic, real-photo, and multi-view cases.
+
+## Next
+
+- Broader real-board validation across phones, lighting, backgrounds, and bare vs populated boards.
+- Lens-distortion estimation and optional calibration-grid correction.
+- More robust populated-board hole ranking and outline segmentation on cluttered backgrounds.
+- Improved side-photo height calibration and full polygon boolean cut-outs.
+- Undo/redo history in the desktop editor.
+- Platform-native installers and notarization for macOS/Windows/Linux.
+- Richer CAD layers for pads, fiducials, silkscreen, and connector courtyards.

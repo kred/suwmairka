@@ -1,0 +1,4230 @@
+"""Multi-view orthographic plane project (top/bottom/front/back/left/right).
+
+Planes are the orthographic faces of the board assembly gathered from
+separate photos (top PCB view, bottom PCB view, front/edge view, right/edge
+view, ...). This module handles:
+
+- importing photos and auto/manual role assignment,
+- deterministic per-view processing:
+  * top/bottom plan views: calibrated board rectification + outline + part /
+    connector boxes + mounting holes (reusing the main pipeline),
+  * side views: paper-background silhouette segmentation + normalized polygon
+    outline (editable in the UI),
+- projecting top-view connector footprints onto front/back/left/right side
+  planes as enclosure wall cutouts (exact horizontal position from the top
+  plane; height / vertical alignment editable),
+- optional local-VLM hints (view role + coarse connector boxes / bboxes) that
+  are validated/snapped and never become raw final geometry,
+- per-view SVG/DXF export (outline + connector/feature layers) and project
+  JSON/OBJ/ports export for CAD.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any, Sequence
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+
+from .geometry import image_to_board, image_to_board_homography, solve_board_dimensions
+from .imaging import enhance_board_image
+from .models import Measurement
+from .outline import BoardDetectionError, detect_board_quad
+from .pipeline import load_image_rgb, reconstruct
+from .planes import KIND_COLORS, OVERHANG_LIMIT_MM, detect_planes, merge_plane_hints, validate_plane_layout
+from .shape import (
+    PLAN_TRANSFORMS,
+    _align_partner_mask,
+    _solder_mask,
+    detect_board_polygon,
+    normalize_outline_mm,
+    polygon_is_simple,
+    polygon_signed_area,
+    transform_plan_boxes,
+    transform_plan_mask,
+    transform_plan_points,
+)
+
+SCHEMA = "pcbrebuild.plane_project.v1"
+PLANE_PAD_MM = 20.0
+OUTLINE_EDIT_MARGIN_MM = PLANE_PAD_MM
+ROLES = ("top", "bottom", "front", "back", "left", "right")
+PLAN_ROLES = ("top", "bottom")
+SIDE_ROLES = ("front", "back", "left", "right")
+ROLE_COLORS = {
+    "top": "#22c55e",
+    "bottom": "#16a34a",
+    "front": "#38bdf8",
+    "back": "#0ea5e9",
+    "left": "#a78bfa",
+    "right": "#f472b6",
+}
+
+
+def _dhash64(gray: np.ndarray) -> int:
+    """64-bit difference hash for near-duplicate photo warnings."""
+    small = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA).astype(np.int16)
+    bits = (small[:, 1:] > small[:, :-1]).reshape(-1)
+    value = 0
+    for i, bit in enumerate(bits[:64]):
+        if bit:
+            value |= 1 << i
+    return value
+
+
+def photo_quality(path: str | Path) -> dict[str, Any]:
+    """Quick deterministic quality fingerprint (no LLM) used in the Photos step."""
+    try:
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            rgb = np.asarray(im, dtype=np.uint8)
+    except Exception:  # noqa: BLE001
+        return {"width": 0, "height": 0, "sharpness": 0.0, "dhash": "", "ok": False}
+    h, w = rgb.shape[:2]
+    scale = min(1.0, 900.0 / float(max(h, w)))
+    sm = cv2.resize(rgb, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA) if scale < 1.0 else rgb
+    gray = cv2.cvtColor(sm, cv2.COLOR_RGB2GRAY)
+    sharp = float(cv2.Laplacian(gray.astype(np.float32), cv2.CV_32F).var()) if gray.size else 0.0
+    size = float(getattr(path, "stat")().st_size) if isinstance(path, Path) else 0.0
+    return {
+        "width": int(w),
+        "height": int(h),
+        "sharpness": round(sharp, 1),
+        "dhash": f"{_dhash64(gray):016x}",
+        "bytes": size,
+        "ok": True,
+    }
+
+
+def _hamming_hex(a: str, b: str) -> int:
+    try:
+        return bin(int(a, 16) ^ int(b, 16)).count("1")
+    except (TypeError, ValueError):
+        return 999
+
+
+def plane_dims(role: str, width_mm: float, depth_mm: float, height_mm: float) -> tuple[float, float]:
+    role = role if role in ROLES else "top"
+    if role in PLAN_ROLES:
+        return float(width_mm), float(depth_mm)
+    if role in ("front", "back"):
+        return float(width_mm), float(height_mm)
+    return float(depth_mm), float(height_mm)
+
+
+def rectangle_outline(w: float, h: float) -> list[list[float]]:
+    return [[0.0, 0.0], [round(w, 4), 0.0], [round(w, 4), round(h, 4)], [0.0, round(h, 4)]]
+
+
+def normalize_polygon_mm(
+    points: Sequence[Sequence[float]], w: float, h: float, *, margin_mm: float = 0.0,
+) -> list[list[float]]:
+    arr = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    margin = max(0.0, float(margin_mm))
+    arr[:, 0] = np.clip(arr[:, 0], -margin, w + margin)
+    arr[:, 1] = np.clip(arr[:, 1], -margin, h + margin)
+    if len(arr) >= 3:
+        x, y = arr[:, 0], arr[:, 1]
+        area = 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+        if abs(area) < 0.02 * w * h:
+            return rectangle_outline(w, h)
+        if area < 0:
+            arr = arr[::-1]
+    else:
+        return rectangle_outline(w, h)
+    return [[round(float(x), 3), round(float(y), 3)] for x, y in arr]
+
+
+def fit_outline_to_board(
+    points: Sequence[Sequence[float]], width_mm: float, height_mm: float,
+) -> list[list[float]]:
+    """Scale/translate a polygon so its extents match the board size exactly."""
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if len(p) < 3:
+        return rectangle_outline(width_mm, height_mm)
+    xmin, ymin = p[:, 0].min(), p[:, 1].min()
+    xmax, ymax = p[:, 0].max(), p[:, 1].max()
+    span_x, span_y = float(xmax - xmin), float(ymax - ymin)
+    w, h = float(width_mm), float(height_mm)
+    sx = w / span_x if span_x > 1e-6 else 1.0
+    sy = h / span_y if span_y > 1e-6 else 1.0
+    fitted = np.column_stack([(p[:, 0] - xmin) * sx, (p[:, 1] - ymin) * sy])
+    fitted[:, 0] = np.clip(fitted[:, 0], 0.0, w)
+    fitted[:, 1] = np.clip(fitted[:, 1], 0.0, h)
+    return [[round(float(x), 4), round(float(y), 4)] for x, y in fitted]
+
+
+def measure_outline_mm(points: Sequence[Sequence[float]]) -> dict[str, Any]:
+    """Calculated edge lengths / bounds of an outline in plane millimetres."""
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if len(p) < 2:
+        return {
+            "edges_mm": [], "perimeter_mm": 0.0, "width_mm": 0.0,
+            "height_mm": 0.0, "area_mm2": 0.0, "x_min_mm": 0.0,
+            "y_min_mm": 0.0, "x_max_mm": 0.0, "y_max_mm": 0.0,
+        }
+    edges = []
+    for i in range(len(p)):
+        a, b = p[i], p[(i + 1) % len(p)]
+        edges.append(round(float(np.hypot(b[0] - a[0], b[1] - a[1])), 3))
+    area = abs(0.5 * float(np.dot(p[:, 0], np.roll(p[:, 1], -1)) - np.dot(p[:, 1], np.roll(p[:, 0], -1))))
+    xmin, ymin = float(p[:, 0].min()), float(p[:, 1].min())
+    xmax, ymax = float(p[:, 0].max()), float(p[:, 1].max())
+    return {
+        "edges_mm": edges,
+        "perimeter_mm": round(float(sum(edges)), 3),
+        "width_mm": round(xmax - xmin, 3),
+        "height_mm": round(ymax - ymin, 3),
+        "area_mm2": round(area, 3),
+        "x_min_mm": round(xmin, 3), "y_min_mm": round(ymin, 3),
+        "x_max_mm": round(xmax, 3), "y_max_mm": round(ymax, 3),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Deterministic side-view segmentation
+# ---------------------------------------------------------------------------
+
+
+def _paper_segmentation(image_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return (foreground mask, object bbox x0,y0,x1,y1) on paper-backed views."""
+    rgb = np.asarray(image_rgb, dtype=np.uint8)[..., :3]
+    h, w = rgb.shape[:2]
+    scale = min(1.0, 900.0 / float(max(h, w)))
+    sm = cv2.resize(rgb, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else rgb
+    sh, sw = sm.shape[:2]
+    hsv = cv2.cvtColor(sm, cv2.COLOR_RGB2HSV)
+    v, s = hsv[..., 2], hsv[..., 1]
+    bright = ((v > 160) & (s < 105)).astype(np.uint8) * 255
+    k_open = max(5, int(min(sh, sw) * 0.012) | 1)
+    paper = cv2.morphologyEx(bright, cv2.MORPH_OPEN, np.ones((k_open, k_open), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(paper)
+    if n <= 1:
+        return None
+    img_area = float(sh * sw)
+    comps = [i for i in range(1, n) if stats[i, 4] >= 0.015 * img_area]
+    if not comps:
+        return None
+    # Largest bright component(s) should be a real paper sheet, not thin grid lines.
+    largest = max(float(stats[i, 4]) for i in comps) / img_area
+    if largest < 0.035:
+        return None
+    paper_mask = np.isin(lab, comps).astype(np.uint8) * 255
+    ys, xs = np.where(paper_mask > 0)
+    hull = cv2.convexHull(np.column_stack([xs, ys]).astype(np.int32))
+    hull_mask = np.zeros((sh, sw), dtype=np.uint8)
+    cv2.fillPoly(hull_mask, [hull], 255)
+    k_edge = max(5, int(min(sh, sw) * 0.018) | 1)
+    hull_mask = cv2.erode(hull_mask, np.ones((k_edge, k_edge), np.uint8))
+    cols = sm[paper_mask > 0]
+    med = np.median(cols, axis=0)
+    dist = np.linalg.norm(sm.astype(np.int16) - med.astype(np.int16), axis=2)
+    paper_like = (dist < 42.0) | ((v > 165) & (s < 105))
+    fg = ((~paper_like) & (hull_mask > 0)).astype(np.uint8) * 255
+    k = max(3, int(min(sh, sw) * 0.004) | 1)
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((k * 3, k * 3), np.uint8))
+    n2, lab2, st2, _ = cv2.connectedComponentsWithStats(fg)
+    if n2 <= 1:
+        return None
+    paper_area = float(max(1, len(xs)))
+    keep = [i for i in range(1, n2) if st2[i, 4] >= 0.006 * paper_area]
+    if not keep:
+        return None
+    mask = np.isin(lab2, keep).astype(np.uint8) * 255
+    ys2, xs2 = np.where(mask > 0)
+    if len(xs2) < 20:
+        return None
+    bbox = (int(xs2.min()), int(ys2.min()), int(xs2.max()), int(ys2.max()))
+    if bbox[2] - bbox[0] < 10 or bbox[3] - bbox[1] < 10:
+        return None
+    # Reject foreground that is nearly the whole paper sheet (threshold failure).
+    if (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]) > 0.92 * sw * sh:
+        return None
+    if scale < 1.0:
+        mask_full = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
+        sx = w / float(sw)
+        sy = h / float(sh)
+        bbox = (int(bbox[0] * sx), int(bbox[1] * sy), int(bbox[2] * sx), int(bbox[3] * sy))
+        return mask_full, np.asarray(bbox)
+    return mask, np.asarray(bbox)
+
+
+def _grabcut_fallback(image_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Fallback for unpapered cutting-mat scenes (e.g. desktop side views)."""
+    rgb = np.asarray(image_rgb, dtype=np.uint8)[..., :3]
+    h, w = rgb.shape[:2]
+    scale = min(1.0, 700.0 / float(max(h, w)))
+    sm = cv2.resize(rgb, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else rgb
+    sh, sw = sm.shape[:2]
+    mask = np.zeros((sh, sw), np.uint8)
+    bgd = np.zeros((1, 65), np.float64)
+    fgd = np.zeros((1, 65), np.float64)
+    # Center band rectangle containing typical side-view assembly.
+    rect = (int(sw * 0.12), int(sh * 0.22), int(sw * 0.76), int(sh * 0.55))
+    try:
+        cv2.grabCut(cv2.cvtColor(sm, cv2.COLOR_RGB2BGR), mask, rect, bgd, fgd, 3, cv2.GC_INIT_WITH_RECT)
+    except cv2.error:
+        return None
+    fg = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(fg)
+    if n <= 1:
+        return None
+    idx = 1 + int(np.argmax(stats[1:, 4]))
+    if stats[idx, 4] < 0.02 * sh * sw:
+        return None
+    comp = (lab == idx).astype(np.uint8) * 255
+    ys, xs = np.where(comp > 0)
+    bbox = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
+    if scale < 1.0:
+        comp = cv2.resize(comp, (w, h), interpolation=cv2.INTER_NEAREST)
+        sx, sy = w / float(sw), h / float(sh)
+        bbox = (int(bbox[0] * sx), int(bbox[1] * sy), int(bbox[2] * sx), int(bbox[3] * sy))
+    return comp, np.asarray(bbox)
+
+
+def _side_object_mask(image_rgb: np.ndarray) -> dict[str, Any] | None:
+    """Foreground mask for edge-on side photos (PCB edge + connectors).
+
+    Side photos are usually shot on white paper over a green cutting mat.  The
+    generic paper segmentation can include the white sheet or mat shadows as
+    part of the silhouette, which ruins both the side outline and z-axis
+    calibration.  Here the bright low-saturation paper and the green mat/grid
+    are treated as background; dark/metal/coloured board and connectors stay.
+    """
+    rgb = np.asarray(image_rgb, dtype=np.uint8)[..., :3]
+    h, w = rgb.shape[:2]
+    if h < 20 or w < 20:
+        return None
+    scale = min(1.0, 1400.0 / float(max(h, w)))
+    sm = cv2.resize(rgb, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA) if scale < 1.0 else rgb
+    sh, sw = sm.shape[:2]
+    hsv = cv2.cvtColor(sm, cv2.COLOR_RGB2HSV)
+    H = hsv[..., 0].astype(np.int16)
+    S = hsv[..., 1].astype(np.int16)
+    V = hsv[..., 2].astype(np.int16)
+    # White paper/grid and the teal cutting mat are background.  Keep the
+    # mat saturation bounded so the higher-saturation green PCB edge is kept.
+    white = ((V > 135) & (S < 62)) | ((V > 95) & (S < 38))
+    mat = (H >= 66) & (H <= 98) & (S >= 25) & (S <= 108) & (V >= 60) & (V <= 200)
+    bg_candidate = (white | mat).astype(np.uint8)
+    nb, lb, sb, _ = cv2.connectedComponentsWithStats(bg_candidate)
+    if nb > 1:
+        big_bg = [i for i in range(1, nb) if int(sb[i, cv2.CC_STAT_AREA]) >= 0.012 * sh * sw]
+        if big_bg:
+            bg_candidate = np.isin(lb, big_bg).astype(np.uint8)
+    fg = (1 - bg_candidate).astype(np.uint8)
+    k = max(3, int(round(min(sh, sw) * 0.004)) | 1)
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k * 3, k * 3)))
+    n, lab, stats, _cent = cv2.connectedComponentsWithStats(fg)
+    if n <= 1:
+        return None
+    min_area = max(40, int(0.0012 * sh * sw))
+    comps: list[tuple[int, int]] = []
+    for i in range(1, n):
+        x0, y0 = int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP])
+        x1 = x0 + int(stats[i, cv2.CC_STAT_WIDTH])
+        y1 = y0 + int(stats[i, cv2.CC_STAT_HEIGHT])
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area < min_area:
+            continue
+        # Matte/table edges and dark monitor bars touching several image
+        # borders are not part of the PCB assembly.
+        border_touches = int(x0 <= 2) + int(y0 <= 2) + int(x1 >= sw - 2) + int(y1 >= sh - 2)
+        if border_touches >= 2:
+            continue
+        comps.append((i, area))
+    if not comps:
+        return None
+    # Keep the main connected assembly (largest component) plus sizeable
+    # fragments close to it (a connector shell can be separated by 1-2 px).
+    main_idx, main_area = max(comps, key=lambda item: item[1])
+    if main_area < 0.002 * sh * sw:
+        return None
+    mx0, my0 = int(stats[main_idx, cv2.CC_STAT_LEFT]), int(stats[main_idx, cv2.CC_STAT_TOP])
+    mx1 = mx0 + int(stats[main_idx, cv2.CC_STAT_WIDTH])
+    my1 = my0 + int(stats[main_idx, cv2.CC_STAT_HEIGHT])
+    margin_x = max(12, int(0.06 * (mx1 - mx0)))
+    margin_y = max(12, int(0.30 * (my1 - my0)))
+    keep = [main_idx]
+    for i, area in comps:
+        if i == main_idx or area > main_area * 1.5:
+            continue
+        x0, y0 = int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP])
+        x1 = x0 + int(stats[i, cv2.CC_STAT_WIDTH])
+        y1 = y0 + int(stats[i, cv2.CC_STAT_HEIGHT])
+        if x1 >= mx0 - margin_x and x0 <= mx1 + margin_x and y1 >= my0 - margin_y and y0 <= my1 + margin_y:
+            keep.append(i)
+    mask_sm = np.isin(lab, keep).astype(np.uint8) * 255
+    ys, xs = np.where(mask_sm > 0)
+    if len(xs) < 20:
+        return None
+    bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+    if scale < 1.0:
+        mask_full = cv2.resize(mask_sm, (w, h), interpolation=cv2.INTER_NEAREST)
+        sx, sy = w / float(sw), h / float(sh)
+        bbox = [int(bbox[0] * sx), int(bbox[1] * sy), int(bbox[2] * sx), int(bbox[3] * sy)]
+        return {"mask": mask_full, "bbox": bbox, "scale": 1.0}
+    return {"mask": mask_sm, "bbox": bbox, "scale": 1.0}
+
+
+def segment_profile(image_rgb: np.ndarray) -> dict[str, Any]:
+    """Extract an envelope polygon from a side/edge photo with optional fallback."""
+    rgb = np.asarray(image_rgb, dtype=np.uint8)[..., :3]
+    h, w = rgb.shape[:2]
+    result = _paper_segmentation(rgb)
+    method = "paper_foreground"
+    if result is None:
+        result = _grabcut_fallback(rgb)
+        method = "grabcut_foreground"
+    if result is None:
+        return {
+            "method": "rectangle_fallback",
+            "mask": np.zeros((h, w), dtype=np.uint8),
+            "bbox": [0, 0, w - 1, h - 1],
+            "confidence": 0.2,
+        }
+    mask, bbox = result
+    return {"method": method, "mask": mask, "bbox": [int(v) for v in bbox], "confidence": 0.7 if method == "paper_foreground" else 0.45}
+
+
+def _rotate_norm_bbox(box: Sequence[float], k: int, flip_h: bool = False) -> list[float]:
+    x0, y0, x1, y1 = (float(v) for v in box)
+    k %= 4
+    pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    if flip_h:
+        pts = [(1.0 - u, v) for u, v in pts]
+    if k == 1:  # np.rot90 CCW: (u,v) -> (v, 1-u)
+        pts = [(v, 1.0 - u) for u, v in pts]
+    elif k == 2:
+        pts = [(1.0 - u, 1.0 - v) for u, v in pts]
+    elif k == 3:
+        pts = [(1.0 - v, u) for u, v in pts]
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    return [max(0.0, min(xs)), max(0.0, min(ys)), min(1.0, max(xs)), min(1.0, max(ys))]
+
+
+def _process_side_view(
+    image_rgb: np.ndarray,
+    role: str,
+    W: float,
+    D: float,
+    H: float,
+    out_dir: Path,
+    rotation_deg: int = 0,
+    outline_bbox_norm: Sequence[float] | None = None,
+    flip_h: bool = False,
+) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    img = np.asarray(image_rgb, dtype=np.uint8)[..., :3]
+    if rotation_deg % 360:
+        img = np.ascontiguousarray(np.rot90(img, k=(rotation_deg // 90)))
+    seg = segment_profile(img)
+    side_seg = _side_object_mask(img)
+    if side_seg is not None:
+        seg = {**seg, "mask": side_seg["mask"], "bbox": side_seg["bbox"]}
+    Himg, Wimg = img.shape[:2]
+    bbox = seg["bbox"]
+    used_llm_bbox = False
+    if seg["method"] == "rectangle_fallback" and outline_bbox_norm and len(outline_bbox_norm) == 4:
+        # Deterministic silhouette failed (unusual background).  Use the
+        # validated LLM bbox hint only as a starting crop; the polygon stays a
+        # deterministic axis-aligned starting outline the user can edit.
+        try:
+            box_rot = _rotate_norm_bbox(outline_bbox_norm, int(rotation_deg // 90), flip_h)
+            hx0, hy0, hx1, hy1 = (int(round(v * s)) for v, s in zip(box_rot, (Wimg, Himg, Wimg, Himg)))
+            if hx1 - hx0 >= 20 and hy1 - hy0 >= 20:
+                bbox = [max(0, hx0), max(0, hy0), min(Wimg - 1, hx1), min(Himg - 1, hy1)]
+                seg = {**seg, "method": "llm_bbox_fallback", "confidence": 0.35}
+                used_llm_bbox = True
+        except (TypeError, ValueError):
+            pass
+    x0, y0, x1, y1 = bbox
+    bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+    local_w, local_h = plane_dims(role, W, D, H)
+    mask = seg["mask"]
+    # Build a polygon from the significant foreground pixels (convex envelope +
+    # simplified contour so manual vertex edits make sense).
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    poly_px: list[tuple[float, float]] = []
+    if contours:
+        pts = np.vstack([c.reshape(-1, 2) for c in contours if cv2.contourArea(c) >= 0.004 * bw * bh])
+        if len(pts) >= 3:
+            hull = cv2.convexHull(pts.astype(np.float32)).reshape(-1, 2)
+            peri = float(cv2.arcLength(hull.reshape(-1, 1, 2), True))
+            eps = max(1.5, 0.012 * peri)
+            approx = cv2.approxPolyDP(hull.reshape(-1, 1, 2), eps, True).reshape(-1, 2)
+            if 3 <= len(approx) <= 40:
+                poly_px = [(float(px), float(py)) for px, py in approx]
+    if not poly_px:
+        poly_px = [(0.0, 0.0), (float(Wimg), 0.0), (float(Wimg), float(Himg)), (0.0, float(Himg))]
+    # Crop a padded bbox so the outline has some margin and the canvas image
+    # matches local plane mm coordinates (independently normalized x/y).
+    pad_x = max(2.0, 0.04 * bw)
+    pad_y = max(2.0, 0.04 * bh)
+    cx0, cy0 = max(0.0, x0 - pad_x), max(0.0, y0 - pad_y)
+    cx1, cy1 = min(float(Wimg), x1 + pad_x), min(float(Himg), y1 + pad_y)
+    cw, ch = max(1.0, cx1 - cx0), max(1.0, cy1 - cy0)
+    # Preserve the camera image aspect ratio: fit the crop uniformly into the
+    # side plane frame instead of stretching x/y independently (a wrong
+    # quarter-turn or a tall side photo must not become a flattened mess).
+    # The silhouette is bottom-aligned to the wall base.
+    target_w = 1100
+    target_h = max(120, int(round(target_w * local_h / max(1e-6, local_w))))
+    fit_scale = min(target_w / cw, target_h / ch)
+    draw_w = max(1, min(target_w, int(round(cw * fit_scale))))
+    draw_h = max(1, min(target_h, int(round(ch * fit_scale))))
+    offset_x = (target_w - draw_w) // 2
+    offset_y = target_h - draw_h
+    mm_per_src_x = (draw_w / cw) * local_w / target_w
+    mm_per_src_y = (draw_h / ch) * local_h / target_h
+    poly_mm = [
+        [offset_x * local_w / target_w + (px - cx0) * mm_per_src_x,
+         offset_y * local_h / target_h + (py - cy0) * mm_per_src_y]
+        for px, py in poly_px
+    ]
+    outline = normalize_polygon_mm(poly_mm, local_w, local_h)
+    # Save a cleaned view crop uniformly fitted into the local plane frame.
+    crop = img[int(round(cy0)):int(round(cy1)), int(round(cx0)):int(round(cx1))]
+    crop_resized = cv2.resize(crop, (draw_w, draw_h), interpolation=cv2.INTER_AREA)
+    plane_img = np.full((target_h, target_w, 3), (238, 238, 234), dtype=np.uint8)
+    plane_img[offset_y:offset_y + draw_h, offset_x:offset_x + draw_w] = crop_resized
+    plane_path = out_dir / "plane.png"
+    Image.fromarray(plane_img).save(plane_path)
+    return {
+        "method": seg["method"],
+        "confidence": seg["confidence"],
+        "rotation_deg": int(rotation_deg % 360),
+        "outline_mm": outline,
+        "plane_image": str(plane_path),
+        "image_px": [target_w, target_h],
+        "source_bbox_px": [int(cx0), int(cy0), int(cx1), int(cy1)],
+        "plane_content_rect_px": [int(offset_x), int(offset_y), int(offset_x + draw_w), int(offset_y + draw_h)],
+        "llm_bbox_used": used_llm_bbox,
+        "scale_note": "side silhouette uniformly fitted (aspect preserved, bottom aligned) to the wall envelope; horizontal scale follows role envelope dimension, vertical height is the editable project height",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Project store / processing
+# ---------------------------------------------------------------------------
+
+
+def _write_padded_plane_photo(
+    plan_img: np.ndarray,
+    quad: np.ndarray,
+    width_mm: float,
+    depth_mm: float,
+    ppm: tuple[float, float],
+    out_dir: Path,
+    *,
+    pad_mm: float = PLANE_PAD_MM,
+) -> dict[str, Any]:
+    """Warp the original plan photo into a padded board-mm frame.
+
+    The regular rectified plane image stops at the board envelope, so pixels
+    outside the PCB edge (connector overhangs, shadows, surrounding table) are
+    cropped away.  Parts editing needs those pixels to align connectors that
+    stick out of the board.  Uses the same calibration homography, extended by
+    ``pad_mm`` on every side.
+    """
+    try:
+        px_x, px_y = float(ppm[0]), float(ppm[1])
+        if px_x <= 0 or px_y <= 0:
+            px_x, px_y = 20.0, 20.0
+        pad_px_x = max(1, int(round(pad_mm * px_x)))
+        pad_px_y = max(1, int(round(pad_mm * px_y)))
+        H_img_to_board = image_to_board_homography(np.asarray(quad, dtype=np.float64), width_mm, depth_mm)
+        S = np.array([
+            [px_x, 0.0, pad_px_x],
+            [0.0, px_y, pad_px_y],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        M = S @ H_img_to_board
+        out_w = int(round(width_mm * px_x)) + 2 * pad_px_x
+        out_h = int(round(depth_mm * px_y)) + 2 * pad_px_y
+        padded = cv2.warpPerspective(
+            np.asarray(plan_img, dtype=np.uint8),
+            M,
+            (out_w, out_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(238, 238, 234),
+        )
+        try:
+            enhanced, _ = enhance_board_image(padded)
+            if enhanced is not None and enhanced.shape[:2] == padded.shape[:2]:
+                padded = enhanced
+        except Exception:
+            pass
+        path = out_dir / "plane_padded.png"
+        Image.fromarray(padded).save(path)
+        return {
+            "padded_plane_image": str(path),
+            "padded_origin_mm": [round(-pad_mm, 3), round(-pad_mm, 3)],
+            "padded_size_mm": [round(width_mm + 2 * pad_mm, 3), round(depth_mm + 2 * pad_mm, 3)],
+            "padded_px_per_mm": [px_x, px_y],
+        }
+    except Exception:
+        return {}
+
+
+def _view_outline_quality(plane_img: str | Path, outline: Sequence[Sequence[float]], features: Sequence[dict[str, Any]], width_mm: float, depth_mm: float) -> dict[str, Any]:
+    """Deterministic quality score for a plan-view outline candidate."""
+    try:
+        img = np.asarray(Image.open(plane_img).convert("RGB"), dtype=np.uint8)
+    except OSError:
+        return {"overall": 0.0, "board_fill": 0.0, "green_fraction": 0.0, "sharpness": 0.0}
+    h, w = img.shape[:2]
+    if h < 4 or w < 4:
+        return {"overall": 0.0, "board_fill": 0.0, "green_fraction": 0.0, "sharpness": 0.0}
+    green = _solder_mask(img) > 0
+    poly = [[float(x) / max(1e-6, width_mm) * w, float(y) / max(1e-6, depth_mm) * h] for x, y in (outline or [])]
+    poly_mask = np.zeros((h, w), dtype=np.uint8)
+    if len(poly) >= 3:
+        cv2.fillPoly(poly_mask, [np.round(np.asarray(poly)).astype(np.int32)], 255)
+    pm = poly_mask > 0
+    board_fill = float((green & pm).sum()) / max(1.0, float(pm.sum())) if pm.any() else 0.0
+    green_fraction = float(green.mean())
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    sharp_raw = float(cv2.Laplacian(gray, cv2.CV_32F).var()) if gray.size else 0.0
+    sharp_norm = float(min(1.0, math.log1p(max(0.0, sharp_raw)) / math.log1p(2000.0)))
+    # Non-green pixels inside the board are component occlusions/solder/metal;
+    # fill ratio rewards a clean, well-visible board side.
+    overall = 0.55 * board_fill + 0.25 * sharp_norm + 0.20 * green_fraction
+    return {
+        "overall": round(float(overall), 4),
+        "board_fill": round(float(board_fill), 4),
+        "green_fraction": round(float(green_fraction), 4),
+        "sharpness": round(sharp_raw, 1),
+        "features": len(features or []),
+    }
+
+
+class PlaneProject:
+    """Editable multi-view plane project stored in memory + project.json."""
+
+    def __init__(
+        self,
+        work_dir: str | Path,
+        *,
+        width_mm: float = 55.0,
+        depth_mm: float = 18.0,
+        height_mm: float = 12.0,
+        board_top_z_mm: float = 0.0,
+        board_thickness_mm: float = 1.6,
+    ) -> None:
+        self.dir = Path(work_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.id = uuid.uuid4().hex[:12]
+        self.width_mm = float(width_mm)
+        self.depth_mm = float(depth_mm)
+        self.height_mm = float(height_mm)
+        self.board_top_z_mm = float(board_top_z_mm)
+        self.board_thickness_mm = float(board_thickness_mm)
+        self.guidance: list[dict[str, Any]] = []
+        self.views: list[dict[str, Any]] = []
+        self.next_view_id = 1
+        self.next_feature_id = 1
+        self.hints: dict[str, Any] = {}
+        self.llm_log: list[dict[str, Any]] = []
+        # Manual cross-view component identity overrides.  Keys are
+        # "<view_id>:<feature_id>" so they survive reloads and manual adds.
+        self.manual_joins: list[list[str]] = []
+        self.manual_splits: list[list[str]] = []
+        self.part_walls: dict[str, str] = {}
+        self.side_measurements: list[dict[str, Any]] = []
+        self.thickness_measured_mm: float | None = None
+
+    # -- serialization -------------------------------------------------------
+
+    def _relative_paths(self, value: Any) -> Any:
+        base = str(self.dir.resolve())
+        if isinstance(value, dict):
+            return {k: self._relative_paths(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._relative_paths(v) for v in value]
+        if isinstance(value, str) and value.startswith(base + os.sep):
+            return Path(os.path.relpath(value, base)).as_posix()
+        return value
+
+    def to_dict(self) -> dict[str, Any]:
+        data = {
+            "schema": SCHEMA,
+            "id": self.id,
+            "width_mm": self.width_mm,
+            "depth_mm": self.depth_mm,
+            "height_mm": self.height_mm,
+            "board_top_z_mm": self.board_top_z_mm,
+            "board_thickness_mm": self.board_thickness_mm,
+            "thickness_source": "FR4 default 1.6 mm (editable)" if abs(self.board_thickness_mm - 1.6) < 1e-6 else "user/caliper",
+            "views": self.views,
+            "joint_parts": self.joint_parts(),
+            "manual_joins": self.manual_joins,
+            "manual_splits": self.manual_splits,
+            "part_walls": self.part_walls,
+            "side_measurements": self.side_measurements,
+            "thickness_measured_mm": self.thickness_measured_mm,
+            "guidance": self.guidance,
+            "hints": self.hints,
+            "llm_log": self.llm_log,
+        }
+        return self._relative_paths(data)
+
+    def save(self) -> Path:
+        path = self.dir / "project.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return path
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], work_dir: str | Path) -> "PlaneProject":
+        obj = cls(
+            work_dir,
+            width_mm=float(data.get("width_mm", 55.0)),
+            depth_mm=float(data.get("depth_mm", 18.0)),
+            height_mm=float(data.get("height_mm", 12.0)),
+            board_top_z_mm=float(data.get("board_top_z_mm", 0.0)),
+            board_thickness_mm=float(data.get("board_thickness_mm", 1.6)),
+        )
+        obj.id = str(data.get("id") or obj.id)
+        obj.views = [dict(v) for v in data.get("views", [])]
+        base = Path(work_dir)
+        path_keys = ("photo", "plane_image", "padded_plane_image", "llm_input", "clean_image", "oriented_photo", "source_image")
+        for v in obj.views:
+            for key in path_keys:
+                val = v.get(key)
+                if isinstance(val, str) and val and not os.path.isabs(val) and "://" not in val:
+                    candidate = (base / val).resolve()
+                    if candidate.is_file() or candidate.parent.exists():
+                        v[key] = str(candidate)
+        obj.hints = dict(data.get("hints") or {})
+        obj.llm_log = list(data.get("llm_log") or [])
+        obj.guidance = list(data.get("guidance") or [])
+        obj.manual_joins = [[str(k) for k in group] for group in (data.get("manual_joins") or []) if isinstance(group, list)]
+        obj.manual_splits = [[str(k) for k in pair] for pair in (data.get("manual_splits") or []) if isinstance(pair, list) and len(pair) >= 2]
+        obj.part_walls = {str(k): str(v) for k, v in (data.get("part_walls") or {}).items() if str(v) in SIDE_ROLES}
+        obj.side_measurements = [dict(m) for m in (data.get("side_measurements") or []) if isinstance(m, dict)]
+        tm = data.get("thickness_measured_mm")
+        obj.thickness_measured_mm = float(tm) if isinstance(tm, (int, float)) else None
+        ids = [int(v.get("n", 0)) for v in obj.views if str(v.get("id", "")).startswith("V")]
+        obj.next_view_id = max(ids + [0]) + 1
+        fid = 1
+        for v in obj.views:
+            for f in v.get("features") or []:
+                fid = max(fid, int(f.get("n", 0)) + 1)
+        obj.next_feature_id = fid
+        for v in obj.views:
+            if v.get("role") in PLAN_ROLES:
+                v["processed"] = bool(v.get("processed"))
+        return obj
+
+    # -- view management -----------------------------------------------------
+
+    def add_photo(self, path: str | Path, *, role: str | None = None) -> dict[str, Any]:
+        src = Path(path).expanduser()
+        if not src.is_file():
+            raise FileNotFoundError(src)
+        vid = f"V{self.next_view_id}"
+        self.next_view_id += 1
+        vdir = self.dir / "views" / vid
+        vdir.mkdir(parents=True, exist_ok=True)
+        imported = vdir / ("source" + (src.suffix.lower() or ".img"))
+        if imported.resolve() != src.resolve():
+            shutil.copy2(src, imported)
+        image = load_image_rgb(imported)
+        h, w = image.shape[:2]
+        view = {
+            "id": vid,
+            "n": int(vid[1:]),
+            "photo": str(imported),
+            "name": src.name,
+            "image_size_px": [int(w), int(h)],
+            "role": role if role in ROLES else "unknown",
+            "role_source": "manual" if role in ROLES else "auto",
+            "rotation_deg": 0,
+            "flip_h": False,
+            "orientation_source": "auto",
+            "offset_mm": [0.0, 0.0],
+            "scale_fix": 1.0,
+            "processed": False,
+            "status": "pending",
+            "method": "",
+            "outline_mm": [],
+            "outline_source": "auto",
+            "shared_outline": False,
+            "llm_input": "",
+            "clean_image": "",
+            "plane_image": "",
+            "image_px": [int(w), int(h)],
+            "features": [],
+            "board": None,
+            "preprocess": {},
+            "metrics": {},
+        }
+        view["photo_quality"] = photo_quality(imported)
+        view["duplicate_of"] = None
+        self.views.append(view)
+        self.refresh_photo_checks()
+        return view
+
+    def view(self, view_id: str) -> dict[str, Any]:
+        for v in self.views:
+            if v["id"] == view_id:
+                return v
+        raise KeyError(view_id)
+
+    def refresh_photo_checks(self) -> None:
+        """Recompute duplicate/quality links between imported photos."""
+        for v in self.views:
+            if not isinstance(v.get("photo_quality"), dict) or not v["photo_quality"].get("dhash"):
+                v["photo_quality"] = photo_quality(v.get("photo", ""))
+            v["duplicate_of"] = None
+        for i, a in enumerate(self.views):
+            qa = a.get("photo_quality") or {}
+            if not qa.get("dhash"):
+                continue
+            for b in self.views[:i]:
+                qb = b.get("photo_quality") or {}
+                if not qb.get("dhash"):
+                    continue
+                # Close perceptual hash and compatible aspect ratio -> likely duplicate.
+                ar_a = qa["width"] / max(1.0, qa["height"])
+                ar_b = qb["width"] / max(1.0, qb["height"])
+                if _hamming_hex(qa["dhash"], qb["dhash"]) <= 4 and abs(ar_a - ar_b) < 0.08:
+                    a["duplicate_of"] = b["id"]
+                    break
+
+    def set_photo_role(self, view_id: str, role: str) -> None:
+        """Assign/clear the plane label of an imported photo before analysis."""
+        v = self.view(view_id)
+        role = str(role or "unknown").lower()
+        if role in ("auto", "unknown", ""):
+            new_role, source = "unknown", "auto"
+        elif role in ROLES:
+            new_role, source = role, "manual"
+        else:
+            raise ValueError(f"role must be one of {ROLES}")
+        changed = new_role != v.get("role")
+        v["role"] = new_role
+        v["role_source"] = source
+        if changed and v.get("processed"):
+            v.update({
+                "processed": False,
+                "status": "pending",
+                "outline_mm": [],
+                "features": [],
+                "board": None,
+                "plane_image": "",
+                "padded_plane_image": "",
+                "llm_input": "",
+                "clean_image": "",
+                "shared_outline": False,
+                "outline_source": "auto",
+            })
+        self.save()
+
+    def oriented_photo_path(self, view_id: str, *, max_side: int = 1600) -> str:
+        """Return a photo preview file with this view's rotation/flip applied.
+
+        Photos-tab orientation edits are persisted on the view and reused by
+        Analyze (deterministic preprocessing + cleaned LLM input).  This helper
+        gives the Photos preview the same upright orientation before analysis.
+        """
+        v = self.view(view_id)
+        key = f"{int(v.get('rotation_deg') or 0) % 360}:{bool(v.get('flip_h'))}:{int(max_side)}"
+        path = self.dir / "views" / v["id"] / "photo_oriented.jpg"
+        if v.get("oriented_photo_key") != key or not path.is_file():
+            img = load_image_rgb(v["photo"])
+            img = self._side_transform_image(img, int(v.get("rotation_deg") or 0), bool(v.get("flip_h")))
+            h, w = img.shape[:2]
+            scale = min(1.0, float(max_side) / max(1.0, float(max(h, w))))
+            if scale < 1.0:
+                img = np.asarray(
+                    Image.fromarray(img).resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.LANCZOS),
+                    dtype=np.uint8,
+                )
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(img).save(path, quality=92)
+            v["oriented_photo"] = str(path)
+            v["oriented_photo_key"] = key
+        return str(path)
+
+    def set_photo_orientation(
+        self, view_id: str, *, rotation_deg: int | None = None, flip_h: bool | None = None,
+    ) -> dict[str, Any]:
+        """Set manual photo rotation/flip from the Photos step.
+
+        Before analysis this only stores the orientation (Analyze later rotates
+        the source before calibration and before building cleaned LLM inputs).
+        If the view was already analyzed, reprocess it immediately with the new
+        orientation so rectified images, LLM input and linked geometry stay
+        consistent.  Manual orientation is never overwritten by auto role
+        classification.
+        """
+        v = self.view(view_id)
+        new_rot = int(v.get("rotation_deg") or 0) % 360 if rotation_deg is None else int(rotation_deg) % 360
+        new_flip = bool(v.get("flip_h")) if flip_h is None else bool(flip_h)
+        changed = new_rot != int(v.get("rotation_deg") or 0) % 360 or new_flip != bool(v.get("flip_h"))
+        v["rotation_deg"] = new_rot
+        v["flip_h"] = new_flip
+        v["orientation_source"] = "manual"
+        if changed and v.get("processed"):
+            self.set_transform(view_id, rotation_deg=new_rot, flip_h=new_flip)
+        else:
+            self.oriented_photo_path(view_id)
+            self.save()
+        return v
+
+    def remove_view(self, view_id: str) -> None:
+        removed = next((v for v in self.views if v["id"] == view_id), None)
+        self.views = [v for v in self.views if v["id"] != view_id]
+        shutil.rmtree(self.dir / "views" / view_id, ignore_errors=True)
+        self.refresh_photo_checks()
+        if removed is not None and removed.get("role") in PLAN_ROLES:
+            valid_plan = [v for v in self.plan_views() if v.get("plane_image") and Path(v["plane_image"]).is_file()]
+            if valid_plan:
+                self._fuse_plan_outlines()
+            else:
+                for v in self.plan_views():
+                    v["shared_outline"] = False
+                    v["metrics"] = {**(v.get("metrics") or {}), "outline_fusion": {}}
+        self.project_cutouts()
+        self.compute_guidance()
+
+    def _next_feature_num(self) -> int:
+        n = self.next_feature_id
+        self.next_feature_id += 1
+        return n
+
+    def _retag_features(self, view: dict[str, Any], features: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        local_w, local_h = plane_dims(view["role"], self.width_mm, self.depth_mm, self.height_mm)
+        out = []
+        for item in features:
+            f = dict(item)
+            n = int(f.get("n") or self._next_feature_num())
+            f["n"] = n
+            f.setdefault("id", f"F{n}")
+            if str(f.get("id", "")).startswith("P") or not f.get("id"):
+                f["id"] = f"F{n}"
+            for key, val in (("x_mm", 0.0), ("y_mm", 0.0), ("w_mm", 1.0), ("h_mm", 1.0)):
+                f[key] = round(float(f.get(key, val)), 4)
+            f["w_mm"] = max(0.2, f["w_mm"])
+            f["h_mm"] = max(0.2, f["h_mm"])
+            # Parts/connectors may overhang the PCB edge or the calibration
+            # envelope (USB-A/header shells); keep a generous sanity bound
+            # instead of clamping them into the board rectangle.
+            lim = OVERHANG_LIMIT_MM
+            f["x_mm"] = max(-lim, min(local_w + lim - 0.2, f["x_mm"]))
+            f["y_mm"] = max(-lim, min(local_h + lim - 0.2, f["y_mm"]))
+            f["w_mm"] = max(0.2, min(f["w_mm"], local_w + 2 * lim))
+            f["h_mm"] = max(0.2, min(f["h_mm"], local_h + 2 * lim))
+            kind = str(f.get("kind") or "component")
+            f["kind"] = kind
+            f["label"] = str(f.get("label") or kind.title())[:40]
+            f["height_mm"] = float(f.get("height_mm", 2.0) or 0.0)
+            f["z_mm"] = float(f.get("z_mm", 0.0) or 0.0)
+            f["confidence"] = float(f.get("confidence", 0.5) or 0.5)
+            f["source"] = str(f.get("source") or "cv")
+            f["confirmed"] = bool(f.get("confirmed", False))
+            f["color"] = str(f.get("color") or KIND_COLORS.get(kind, "#a78bfa"))
+            out.append(f)
+        return out
+
+    # -- role inference / processing ----------------------------------------
+
+    def classify_roles(self) -> None:
+        """Assign missing roles from plan-vs-side content and geometry."""
+        plan_views: list[dict[str, Any]] = []
+        side_views: list[dict[str, Any]] = []
+        for v in self.views:
+            if v["role"] in ROLES:
+                continue
+            img = self._side_transform_image(
+                load_image_rgb(v["photo"]), int(v.get("rotation_deg") or 0), bool(v.get("flip_h")),
+            )
+            try:
+                detect_board_quad(img)
+                v["_plan_candidate"] = True
+                plan_views.append(v)
+            except BoardDetectionError:
+                v["_plan_candidate"] = False
+                side_views.append(v)
+        # Existing explicit top/bottom reduce remaining plan slots.
+        used = {v["role"] for v in self.views if v["role"] in ROLES}
+        for v in plan_views:
+            role = "top" if "top" not in used else ("bottom" if "bottom" not in used else "top")
+            used.add(role)
+            v["role"] = role
+            v["role_source"] = "auto"
+        # Side views: choose landscape orientation, then fill unused roles in
+        # typical order front, right, back, left.
+        order = [r for r in ("front", "right", "back", "left") if r not in used]
+        for idx, v in enumerate(side_views):
+            role = order[idx % len(order)] if order else "front"
+            used.add(role)
+            v["role"] = role
+            v["role_source"] = "auto"
+            img = self._side_transform_image(
+                load_image_rgb(v["photo"]), int(v.get("rotation_deg") or 0), bool(v.get("flip_h")),
+            )
+            side_seg = _side_object_mask(img)
+            if side_seg is not None:
+                x0, y0, x1, y1 = side_seg["bbox"]
+            else:
+                seg = segment_profile(img)
+                x0, y0, x1, y1 = seg["bbox"]
+            if (y1 - y0) > (x1 - x0) * 1.15 and str(v.get("orientation_source") or "") != "manual":
+                v["rotation_deg"] = (int(v.get("rotation_deg") or 0) + 90) % 360
+
+    # -- side-view content role/orientation + z-axis calibration -------------
+
+    @staticmethod
+    def _side_transform_image(img: np.ndarray, rotation_deg: int, flip_h: bool) -> np.ndarray:
+        out = np.ascontiguousarray(img[:, ::-1]) if flip_h else img
+        if int(rotation_deg) % 360:
+            out = np.ascontiguousarray(np.rot90(out, k=(int(rotation_deg) % 360) // 90))
+        return np.ascontiguousarray(out)
+
+    @staticmethod
+    def _wall_interval_for_box(f: dict[str, Any], wall: str, W: float, D: float) -> tuple[float, float, float]:
+        x, y = float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0))
+        w, h = float(f.get("w_mm", 0.0)), float(f.get("h_mm", 0.0))
+        if wall == "front":
+            return x, x + w, W
+        if wall == "back":
+            return W - (x + w), W - x, W
+        if wall == "right":
+            return y, y + h, D
+        return D - (y + h), D - y, D  # left
+
+    def _side_vertical_rect(self, height_mm: float, side: str, local_h: float) -> tuple[float, float]:
+        """Return (y_mm, h_mm) on a side plane for a component height/side."""
+        ch = max(0.2, min(float(local_h), float(height_mm or 2.0)))
+        if str(side) == "bottom":
+            return max(0.0, float(local_h) - ch), ch
+        z_ref = max(0.0, min(float(local_h), float(self.board_top_z_mm)))
+        ch = max(0.2, min(ch, max(0.2, float(local_h) - z_ref)))
+        cy = max(0.0, float(local_h) - (z_ref + ch))
+        return cy, ch
+
+    def _side_profile_metrics(self, img: np.ndarray) -> dict[str, Any] | None:
+        seg = _side_object_mask(img)
+        if seg is None:
+            return None
+        h, w = img.shape[:2]
+        m = seg["mask"] > 0
+        ys, xs = np.where(m)
+        if len(xs) < 20:
+            return None
+        x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+        bw, bh = max(1, x1 - x0 + 1), max(1, y1 - y0 + 1)
+        # Vertical silhouette extent per column (normalized profile used for
+        # matching side photos to a wall's projected connector positions).
+        ext = np.zeros(bw, dtype=np.float32)
+        ext_above = np.zeros(bw, dtype=np.float32)
+        row_ext = np.zeros(bh, dtype=np.float32)
+        min_x = np.zeros(bh, dtype=np.float32)
+        max_x = np.zeros(bh, dtype=np.float32)
+        for yy_i, y in enumerate(range(y0, y1 + 1)):
+            xx = np.where(m[y])[0]
+            if len(xx):
+                row_ext[yy_i] = float(xx.max() - xx.min() + 1)
+                min_x[yy_i], max_x[yy_i] = float(xx.min()), float(xx.max())
+        max_row_ext = float(row_ext.max()) if row_ext.size else 0.0
+        peak_i = int(np.argmax(row_ext)) if row_ext.size else 0
+        slab_probe_top, slab_probe_bottom = y0, y1
+        if max_row_ext > 0:
+            idx_band = np.where(row_ext >= 0.93 * max_row_ext)[0]
+            for run in np.split(idx_band, np.where(np.diff(idx_band) > 1)[0] + 1) if len(idx_band) else []:
+                if run[0] <= peak_i <= run[-1]:
+                    slab_probe_top = int(run[0] + y0)
+                    slab_probe_bottom = int(run[-1] + y0)
+                    break
+        for j, x in enumerate(range(x0, x1 + 1)):
+            yy = np.where(m[:, x])[0]
+            if len(yy):
+                ext[j] = float(yy.max() - yy.min() + 1)
+                # Connector protrusion above the PCB slab line only; backside
+                # batteries/wires/shadows below the board do not influence the
+                # wall-position template.
+                ext_above[j] = float(max(0, slab_probe_top - int(yy.min())))
+        k = max(3, int(round(bw * 0.012)) | 1)
+        if bw > k:
+            ext = np.convolve(ext, np.ones(k) / k, mode="same").astype(np.float32)
+            ext_above = np.convolve(ext_above, np.ones(k) / k, mode="same").astype(np.float32)
+        p95 = float(np.percentile(ext, 95)) if ext.size else 0.0
+        p95_above = float(np.percentile(ext_above, 95)) if ext_above.size else 0.0
+        prof = ext / max(1.0, p95)
+        prof_above = ext_above / max(1.0, p95_above)
+        return {
+            "mask": seg["mask"], "bbox": (x0, y0, x1, y1), "bw": bw, "bh": bh,
+            "aspect": bw / float(bh), "profile": prof, "upper_profile": prof_above,
+            "slab_probe_rows": (slab_probe_top, slab_probe_bottom),
+            "row_extent": row_ext, "max_extent": float(ext.max()) if ext.size else 0.0,
+        }
+
+    def _score_side_role(
+        self, profile: np.ndarray, role: str, connectors: list[dict[str, Any]], *, all_projected: bool = False
+    ) -> tuple[float, list[tuple[float, float]]]:
+        W, D = self.width_mm, self.depth_mm
+        ivs: list[tuple[float, float]] = []
+        lw = W if role in ("front", "back") else D
+        for c in connectors:
+            if not all_projected:
+                try:
+                    wall = self._wall_for_part(c)
+                except Exception:
+                    wall = _wall_for_connector(c, W, D)
+                if wall != role:
+                    continue
+            a, b, _lw = self._wall_interval_for_box(c, role, W, D)
+            ivs.append((max(0.0, a), min(lw, b)))
+        if not ivs or len(profile) < 10:
+            return -1.0, ivs
+        n = len(profile)
+        expected = np.zeros(n, dtype=np.float32)
+        for a, b in ivs:
+            ia = max(0, int(round(a / max(1e-6, lw) * n)))
+            ib = min(n, int(round(b / max(1e-6, lw) * n)))
+            if ib > ia:
+                expected[ia:ib] = 1.0
+        if not np.any(expected > 0):
+            return -1.0, ivs
+        inside = float(profile[expected > 0].mean())
+        outside_mask = expected <= 0
+        outside = float(profile[outside_mask].mean()) if np.any(outside_mask) else 0.0
+        aa = profile - float(profile.mean())
+        bb = expected - float(expected.mean())
+        denom = float(np.linalg.norm(aa) * np.linalg.norm(bb))
+        corr = float(np.dot(aa, bb) / denom) if denom > 1e-9 else 0.0
+        hi = profile > 0.35
+        coverage = float(((hi) & (expected > 0)).sum() / max(1, hi.sum()))
+        # Width-height consistency: wider plan connectors should map onto the
+        # taller silhouette lobes in the correct orientation.
+        weighted_height = 0.0
+        total_width = 0.0
+        for a, b in ivs:
+            ia = max(0, int(round(a / max(1e-6, lw) * n)))
+            ib = min(n, int(round(b / max(1e-6, lw) * n)))
+            if ib <= ia:
+                continue
+            width_mm = max(0.1, b - a)
+            weighted_height += float(profile[ia:ib].mean()) * width_mm
+            total_width += width_mm
+        size_term = weighted_height / total_width if total_width > 0 else 0.0
+        score = 0.40 * corr + 0.45 * (inside - 0.7 * outside) + 0.30 * coverage + 0.35 * size_term
+        return float(score), ivs
+
+    def classify_side_roles(self) -> dict[str, dict[str, Any]]:
+        """Reassign auto side views to front/back/left/right from content.
+
+        Side roles are matched from image content rather than photo order: a
+        front-face photo can repeat (e.g. three photos of the same front wall)
+        and a rotated close-up is oriented to landscape before matching. The wall
+        whose projected connector intervals best explain the silhouette column
+        profile wins; manual role overrides are never changed.
+        """
+        plan = self.joint_parts()
+        connectors = [c for c in plan if self._is_connector_feature(c)]
+        report: dict[str, dict[str, Any]] = {}
+        for v in self.views:
+            if v.get("role") not in SIDE_ROLES:
+                continue
+            if str(v.get("role_source") or "") == "manual":
+                continue
+            img = load_image_rgb(v["photo"])
+            manual_orient = str(v.get("orientation_source") or "") == "manual"
+            if manual_orient:
+                cur_rot = int(v.get("rotation_deg") or 0) % 360
+                cur_flip = bool(v.get("flip_h"))
+                oriented = self._side_transform_image(img, cur_rot, cur_flip)
+                seg0 = _side_object_mask(oriented)
+                if seg0 is None:
+                    continue
+                prof = self._side_profile_metrics(oriented)
+                candidates = (
+                    [{"rot": cur_rot, "flip": cur_flip, "profile": prof}] if prof is not None else []
+                )
+            else:
+                seg0 = _side_object_mask(img)
+                if seg0 is None:
+                    continue
+                x0, y0, x1, y1 = seg0["bbox"]
+                tall = (y1 - y0) > (x1 - x0) * 1.15
+                rotations = (90, 270) if tall else (0,)
+                candidates = []
+                for rot in rotations:
+                    for flip in (False, True):
+                        oriented = self._side_transform_image(img, rot, flip)
+                        prof = self._side_profile_metrics(oriented)
+                        if prof is None:
+                            continue
+                        candidates.append({"rot": rot, "flip": flip, "profile": prof})
+            if not candidates:
+                continue
+            # Landscape assembly aspect separates long face walls (front/back:
+            # 55 mm wide edge with 2 ports, aspect ~3+) from short depth walls
+            # (left/right: 18 mm edge, aspect ~2 or less).
+            best_cand = max(candidates, key=lambda c: c["profile"]["aspect"])
+            face_like = best_cand["profile"]["aspect"] >= 2.85
+            role_pool = ("front", "back") if face_like else ("right", "left")
+            best: dict[str, Any] | None = None
+            role_scores: dict[str, float] = {}
+            for role in role_pool:
+                lw_role = self.width_mm if role in ("front", "back") else self.depth_mm
+                primary_width = 0.0
+                for c in connectors:
+                    try:
+                        wall_c = self._wall_for_part(c)
+                    except Exception:
+                        wall_c = _wall_for_connector(c, self.width_mm, self.depth_mm)
+                    if wall_c == role:
+                        a_c, b_c, _lw = self._wall_interval_for_box(c, role, self.width_mm, self.depth_mm)
+                        primary_width += max(0.0, b_c - a_c)
+                role_prior = 0.35 * min(1.0, primary_width / max(1e-6, lw_role))
+                for cand in candidates:
+                    score, ivs = self._score_side_role(
+                        cand["profile"]["upper_profile"], role, connectors, all_projected=not face_like
+                    )
+                    score = float(score) + role_prior if score > -0.5 else float(score)
+                    role_scores[role] = max(role_scores.get(role, -1.0), score)
+                    # Tie-break: prefer direct (unflipped) orientation and,
+                    # for ambiguous left/right depth edges, default to right.
+                    role_bonus = 0.04 if (not face_like and role == "right") else 0.0
+                    key = (score + role_bonus, 1 if not cand["flip"] else 0, cand["profile"]["aspect"])
+                    if best is None or key > (best["key"]):
+                        best = {**cand, "role": role, "score": score + role_bonus, "raw_score": score,
+                                "aspect": cand["profile"]["aspect"], "ivs": ivs, "key": key}
+            if best is None or float(best.get("score", -1.0)) < 0.0:
+                # No projected connectors on either candidate wall: keep the
+                # current role but at least orient the silhouette landscape.
+                chosen = best_cand
+                role = v["role"]
+                score = 0.0
+                ivs = []
+            else:
+                chosen = best
+                role = best["role"]
+                score = float(best["score"])
+                ivs = best["ivs"]
+            v["role"] = role
+            v["role_source"] = "auto_content"
+            if not manual_orient:
+                v["rotation_deg"] = int(chosen["rot"])
+                v["flip_h"] = bool(chosen["flip"])
+            report[v["id"]] = {
+                "role": role, "score": round(float(score), 3), "raw_score": round(float(chosen.get("raw_score", score)), 3),
+                "rotation_deg": int(v.get("rotation_deg") or 0) % 360, "flip_h": bool(v.get("flip_h")),
+                "aspect": round(float(chosen["profile"]["aspect"]), 2),
+                "mode": "content_wall_match" if score > 0 else "aspect_fallback",
+            }
+        return report
+
+    def process_all(self, *, force: bool = False) -> None:
+        if any(v["role"] not in ROLES for v in self.views):
+            self.classify_roles()
+        # Plan views first so side photos can be oriented/matched against the
+        # real connector layout and then used for z-axis heights.
+        for v in self.views:
+            if v["role"] in PLAN_ROLES and (force or not v.get("processed")):
+                self.process_view(v["id"], force=True)
+        self._fuse_plan_outlines()
+        self.classify_side_roles()
+        for v in self.views:
+            if v["role"] in SIDE_ROLES and (force or not v.get("processed")):
+                self.process_view(v["id"], force=True)
+        self.analyze_side_views()
+        self._fuse_plan_outlines()
+        self.project_cutouts()
+        self._build_llm_inputs()
+        self.refresh_photo_checks()
+        self.compute_guidance()
+        self.save()
+
+    def process_view(self, view_id: str, *, force: bool = True) -> None:
+        v = self.view(view_id)
+        if v["role"] not in ROLES:
+            self.classify_roles()
+        role = v["role"]
+        out_dir = self.dir / "views" / v["id"]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        img = load_image_rgb(v["photo"])
+        if v.get("flip_h"):
+            img = np.ascontiguousarray(img[:, ::-1])
+        local_w, local_h = plane_dims(role, self.width_mm, self.depth_mm, self.height_mm)
+        if role in PLAN_ROLES:
+            try:
+                plan_img = img
+                rot_plan = int(v.get("rotation_deg") or 0) % 360
+                if rot_plan:
+                    plan_img = np.ascontiguousarray(np.rot90(img, k=(rot_plan // 90)))
+                quad = detect_board_quad(plan_img)
+                # Use width for TL->TR (local x) and depth for TL->BL (local y).
+                w_dim, h_dim = self.width_mm, self.depth_mm
+                ms = [
+                    Measurement("width", tuple(quad[0]), tuple(quad[1]), w_dim),
+                    Measurement("depth", tuple(quad[0]), tuple(quad[3]), h_dim),
+                ]
+                work = out_dir / "plan"
+                rec = reconstruct(plan_img, ms, corners=quad, out_dir=work, write_debug=True)
+                report = rec.to_report()
+                board = report["board"]
+                outline = board.get("outline_mm") if board.get("outline_kind") == "polygon" else rectangle_outline(local_w, local_h)
+                outline = normalize_polygon_mm(outline or rectangle_outline(local_w, local_h), local_w, local_h)
+                features = self._retag_features(v, report.get("planes") or [])
+                plane_img = work / "rectified_enhanced.png"
+                ppm = tuple(float(x) for x in (board.get("rectified_px_per_mm") or [20.0, 20.0]))
+                quality = _view_outline_quality(plane_img, outline, features, local_w, local_h)
+                padded = _write_padded_plane_photo(plan_img, np.asarray(quad, dtype=np.float64), w_dim, h_dim, ppm, out_dir)
+                v.update(
+                    {
+                        "processed": True,
+                        "status": "ok",
+                        "method": "calibrated_plan",
+                        "outline_mm": outline,
+                        "plane_image": str(plane_img),
+                        "image_px": [int(Image.open(plane_img).width), int(Image.open(plane_img).height)],
+                        "features": features,
+                        **padded,
+                        "board": {
+                            "corners_px": [[float(x), float(y)] for x, y in board.get("corners_px") or []],
+                            "width_mm": float(board.get("width_mm", self.width_mm)),
+                            "height_mm": float(board.get("height_mm", self.depth_mm)),
+                            "outline_kind": board.get("outline_kind"),
+                            "outline_area_ratio": board.get("outline_area_ratio"),
+                            "holes": report.get("holes") or [],
+                            "hole_candidates": report.get("hole_candidates") or [],
+                            "edge_support": board.get("edge_support") or [],
+                            "rectified_px_per_mm": board.get("rectified_px_per_mm") or [20.0, 20.0],
+                        },
+                        "outline_source": "auto",
+                        "shared_outline": False,
+                        "metrics": {
+                            "holes": len(report.get("holes") or []),
+                            "candidate_count": len(report.get("hole_candidates") or []),
+                            "planes": len(features),
+                            "connectors": sum(1 for f in features if f["kind"] == "connector"),
+                            "outline_method": (report.get("image_processing") or {}).get("shape", {}).get("method"),
+                            "outline_vertices": len(outline),
+                            "outline_concave": (report.get("image_processing") or {}).get("shape", {}).get("concave_count"),
+                            "view_quality": quality,
+                        },
+                    }
+                )
+                self._store_outline_measurements(v, outline)
+                return
+            except (BoardDetectionError, ValueError) as exc:
+                # Keep a failed top/bottom view explicit instead of silently
+                # writing a side-silhouette outline under a plan role.
+                v.update({
+                    "processed": False,
+                    "status": f"plan_not_detected: {exc}",
+                    "method": "plan_not_detected",
+                    "outline_mm": [],
+                    "plane_image": "",
+                    "padded_plane_image": "",
+                    "features": [],
+                    "board": None,
+                })
+                self._store_outline_measurements(v, [])
+                return
+        # Side/profile processing.
+        rot = int(v.get("rotation_deg") or 0) % 360
+        result = _process_side_view(
+            img, role, self.width_mm, self.depth_mm, self.height_mm, out_dir,
+            rotation_deg=rot, outline_bbox_norm=v.get("_llm_outline_bbox_norm"),
+            flip_h=bool(v.get("flip_h")),
+        )
+        preserved_side = [
+            f for f in (v.get("features") or [])
+            if str(f.get("source") or "") in ("manual", "assigned") or bool(f.get("confirmed"))
+        ]
+        feats = self._retag_features(v, preserved_side)
+        v.update(
+            {
+                "processed": True,
+                "status": "ok" if result["method"] != "rectangle_fallback" else "review_outline",
+                "method": result["method"],
+                "outline_mm": result["outline_mm"],
+                "outline_source": "auto",
+                "shared_outline": False,
+                "plane_image": result["plane_image"],
+                "image_px": result["image_px"],
+                "features": feats,
+                "source_bbox_px": result["source_bbox_px"],
+                "metrics": {"confidence": result["confidence"], "method": result["method"], "llm_bbox_used": result.get("llm_bbox_used", False)},
+            }
+        )
+        self._store_outline_measurements(v, result["outline_mm"])
+
+    def analyze_side_views(self) -> list[dict[str, Any]]:
+        """Measure connector z heights from calibrated edge-on side photos.
+
+        Each side view is matched to the wall frame: the foreground silhouette
+        bbox spans the wall length (width for front/back, depth for left/right),
+        giving px/mm scale.  At each plan connector's projected wall interval we
+        measure its vertical silhouette extent, and compare it with the exposed
+        PCB slab row (gap columns between connectors) to estimate the height
+        above the board top surface.  Multiple photos of the same wall are
+        combined by weighted median.  Manual/confirmed heights always win.
+        """
+        # Restore any previous automatic side measurement before recomputing.
+        for v in self.views:
+            if v.get("role") not in PLAN_ROLES:
+                continue
+            for f in v.get("features") or []:
+                if str(f.get("height_source") or "") == "side_view":
+                    preset = f.get("height_preset_mm")
+                    if preset is not None:
+                        f["height_mm"] = float(preset)
+                    f.pop("height_source", None)
+                    f.pop("height_confidence", None)
+                    f.pop("height_measured_mm", None)
+                    f.pop("height_above_top_mm", None)
+                    f.pop("height_measured_in_views", None)
+        parts = self.joint_parts()
+        connectors = [c for c in parts if self._is_connector_feature(c)]
+        per_feature: dict[str, list[dict[str, Any]]] = {}
+        fused: list[dict[str, Any]] = []
+        thickness_values: list[dict[str, Any]] = []
+        for v in self.views:
+            role = v.get("role")
+            if role not in SIDE_ROLES or not v.get("processed"):
+                continue
+            img = load_image_rgb(v["photo"])
+            img = self._side_transform_image(img, int(v.get("rotation_deg") or 0), bool(v.get("flip_h")))
+            prof = self._side_profile_metrics(img)
+            if prof is None:
+                v["side_analysis"] = {"role": role, "status": "no_foreground"}
+                continue
+            x0, y0, x1, y1 = prof["bbox"]
+            bw, bh = prof["bw"], prof["bh"]
+            lw, lh = plane_dims(role, self.width_mm, self.depth_mm, self.height_mm)
+            scale = float(bw) / max(1e-6, lw)
+            wall_conns = [c for c in connectors if self._wall_for_part(c) == role]
+            all_intervals = [self._wall_interval_for_box(c, role, self.width_mm, self.depth_mm)[:2] for c in connectors]
+            # Choose direct vs mirrored wall coordinate direction by template match.
+            direct_score, _ = self._score_side_role(prof["upper_profile"], role, connectors)
+            flipped_profile = prof["upper_profile"][::-1]
+            mirrored_score, _ = self._score_side_role(flipped_profile, role, connectors)
+            mirrored = bool(mirrored_score > direct_score + 1e-6)
+
+            def u_to_px(u_mm: float) -> float:
+                t = (lw - float(u_mm)) / max(1e-6, lw) if mirrored else float(u_mm) / max(1e-6, lw)
+                return x0 + t * bw
+
+            mask = prof["mask"] > 0
+            col_rows: dict[int, tuple[int, int]] = {}
+            for x in range(x0, x1 + 1):
+                yy = np.where(mask[:, x])[0]
+                if len(yy):
+                    col_rows[x] = (int(yy.min()), int(yy.max()))
+            # Detect the exposed PCB edge slab row band from the horizontal
+            # silhouette width profile.  Rows crossing the board edge span the
+            # whole wall length; above/below them only connectors/components
+            # cover parts of the width.  Pick the contiguous band around the
+            # widest row whose thickness best matches the expected PCB slab.
+            slab_top = slab_bottom = None
+            slab_t_px = 0.0
+            row_ext = prof["row_extent"]
+            if row_ext.size:
+                max_row_ext = float(row_ext.max())
+                if max_row_ext > 0:
+                    peak_i = int(np.argmax(row_ext))
+                    expected_t_px = max(2.0, float(self.board_thickness_mm) * max(scale, 1e-6))
+                    best_band: tuple[float, int, int, int] | None = None
+                    for th in (0.84, 0.88, 0.90, 0.92, 0.94, 0.96, 0.98):
+                        idx_band = np.where(row_ext >= th * max_row_ext)[0]
+                        for run in np.split(idx_band, np.where(np.diff(idx_band) > 1)[0] + 1) if len(idx_band) else []:
+                            if not (run[0] <= peak_i <= run[-1]):
+                                continue
+                            length = int(run[-1] - run[0] + 1)
+                            if length < 2:
+                                continue
+                            # Prefer a band close to expected slab thickness; if
+                            # none is close, the widest-band fallback still yields
+                            # a baseline from the thickest consistent run.
+                            score = abs(float(length) - expected_t_px)
+                            if best_band is None or score < best_band[0]:
+                                best_band = (score, int(run[0] + y0), int(run[-1] + y0), length)
+                    if best_band is not None:
+                        _, slab_top, slab_bottom, length = best_band
+                        slab_t_px = float(length)
+
+            scale_bbox = scale
+            scale_consistency = 1.0
+            # Refine scale from the measured slab thickness when it lies in a
+            # plausible ratio to the nominal PCB thickness (reduces error from
+            # silhouette bbox endpoints, which can miss reflective connector ends).
+            if slab_t_px > 0 and self.board_thickness_mm > 0:
+                refined = slab_t_px / float(self.board_thickness_mm)
+                if 0.55 * scale <= refined <= 1.6 * scale:
+                    scale = float(refined)
+                    scale_consistency = scale / max(1e-6, scale_bbox)
+                    if not (0.85 <= scale_consistency <= 1.15):
+                        scale_consistency = 0.0
+
+            segments: list[dict[str, Any]] = []
+            for c in wall_conns:
+                a, b, _ = self._wall_interval_for_box(c, role, self.width_mm, self.depth_mm)
+                pa, pb = sorted((u_to_px(a), u_to_px(b)))
+                ia = max(x0, int(round(pa)))
+                ib = min(x1, int(round(pb)))
+                if ib <= ia:
+                    continue
+                tops: list[float] = []
+                bots: list[float] = []
+                for x in range(ia, ib + 1):
+                    if x in col_rows:
+                        t_y, b_y = col_rows[x]
+                        tops.append(float(t_y))
+                        bots.append(float(b_y))
+                if len(tops) < 4:
+                    continue
+                top_px = float(np.percentile(tops, 10))
+                bot_px = float(np.percentile(bots, 90))
+                height_px = max(0.0, bot_px - top_px)
+                if height_px < 3.0:
+                    continue
+                total_h = height_px / max(1e-6, scale)
+                conn_side = str(c.get("side", "top"))
+                height_use = None
+                above_top = None
+                if slab_top is not None and slab_bottom is not None:
+                    if conn_side == "bottom":
+                        below_px = max(0.0, bot_px - float(slab_bottom))
+                        if below_px >= 2.0:
+                            height_use = below_px / max(1e-6, scale)
+                            above_top = -float(height_use)
+                    else:
+                        above_px = max(0.0, float(slab_top) - top_px)
+                        if above_px >= 2.0:
+                            height_use = above_px / max(1e-6, scale)
+                            above_top = float(height_use)
+                if height_use is None:
+                    # Without a visible slab baseline the raw column span includes
+                    # board/backside components; do not apply an uncalibrated height.
+                    continue
+                col_coverage = len(tops) / max(1, ib - ia + 1)
+                clutter = float(mask.sum()) / max(1.0, float(mask.shape[0] * mask.shape[1]))
+                conf = float(max(0.25, min(1.0, 0.35 + 0.55 * col_coverage)))
+                if slab_t_px <= 0:
+                    conf *= 0.5
+                # Cluttered views (large blue battery/paper blobs) or views whose
+                # silhouette/slab scales disagree get lower weight when fusing
+                # measurements across repeated photos of the same wall.
+                conf *= float(max(0.25, min(1.0, 1.0 - 4.0 * clutter)))
+                if not (0.85 <= scale_consistency <= 1.15):
+                    conf *= 0.45
+                height_use = float(max(0.2, min(max(0.2, self.height_mm), height_use)))
+                seg = {
+                    "label": str(c.get("label", "Connector")),
+                    "kind": str(c.get("kind", "connector")),
+                    "wall": role,
+                    "side": conn_side,
+                    "u0_mm": round(a, 3), "u1_mm": round(b, 3),
+                    "px0": int(ia), "px1": int(ib),
+                    "top_px": round(top_px, 1), "bottom_px": round(bot_px, 1),
+                    "height_px": round(height_px, 1),
+                    "height_mm": round(height_use, 3),
+                    "total_height_mm": round(total_h, 3),
+                    "above_board_top_mm": round(float(above_top if above_top is not None else height_use), 3),
+                    "confidence": round(conf, 3),
+                    "member_keys": [str(k) for k in (c.get("member_keys") or [])],
+                    "source_part_id": str(c.get("id", "")),
+                }
+                segments.append(seg)
+                for key in seg["member_keys"]:
+                    per_feature.setdefault(key, []).append({**seg, "view_id": v["id"]})
+            slab_thickness_mm = (slab_t_px / scale_bbox) if slab_t_px > 0 and scale_bbox > 0 else None
+            if slab_thickness_mm is not None and 0.2 <= slab_thickness_mm <= 5.0:
+                thickness_values.append({"view_id": v["id"], "wall": role, "thickness_mm": round(slab_thickness_mm, 3), "confidence": 0.5})
+            analysis = {
+                "role": role,
+                "status": "ok" if segments else "no_matching_connectors",
+                "bbox_px": [int(x0), int(y0), int(x1), int(y1)],
+                "wall_mm": round(lw, 3),
+                "px_per_mm": round(scale, 3),
+                "scale_source": "silhouette_bbox",
+                "u_mirrored": mirrored,
+                "slab_rows_px": [round(float(slab_top), 1), round(float(slab_bottom), 1)] if slab_top is not None else None,
+                "slab_thickness_mm": round(slab_thickness_mm, 3) if slab_thickness_mm is not None else None,
+                "segments": segments,
+                "score_direct": round(float(direct_score), 3),
+                "score_mirrored": round(float(mirrored_score), 3),
+            }
+            v["side_analysis"] = analysis
+            v["metrics"] = {**(v.get("metrics") or {}), "side_calibration": analysis}
+            fused.append({"view_id": v["id"], **analysis})
+        # Fuse per-feature measurements across all side photos by weighted median.
+        plan_views = {v["id"]: v for v in self.views if v.get("role") in PLAN_ROLES}
+        for key, measures in per_feature.items():
+            if ":" not in key:
+                continue
+            vid, fid = key.split(":", 1)
+            view = plan_views.get(vid)
+            if view is None:
+                continue
+            feat = next((f for f in (view.get("features") or []) if str(f.get("id")) == fid), None)
+            if feat is None:
+                continue
+            if feat.get("confirmed") or str(feat.get("height_source") or "") == "manual":
+                continue
+            max_conf = max(max(0.05, float(m.get("confidence", 0.5))) for m in measures)
+            kept_measures = [m for m in measures if float(m.get("confidence", 0.0)) >= 0.82 * max_conf]
+            if not kept_measures:
+                kept_measures = measures
+            weighted = sorted(
+                ((float(m.get("height_mm", 0.0)), max(0.05, float(m.get("confidence", 0.5)))) for m in kept_measures),
+                key=lambda item: item[0],
+            )
+            if not weighted:
+                continue
+            total_w = sum(w for _v, w in weighted)
+            acc = 0.0
+            median_h = weighted[-1][0]
+            for val, w in weighted:
+                acc += w
+                if acc >= total_w * 0.5:
+                    median_h = val
+                    break
+            preset = feat.get("height_preset_mm", feat.get("height_mm", 2.0))
+            feat["height_preset_mm"] = float(preset)
+            feat["height_mm"] = round(max(0.2, min(max(0.2, float(self.height_mm)), float(median_h))), 3)
+            feat["height_source"] = "side_view"
+            feat["height_confidence"] = round(max(float(m.get("confidence", 0.5)) for m in measures), 3)
+            feat["height_measured_mm"] = round(
+                sum(
+                    float(m.get("total_height_mm", median_h)) * max(0.05, float(m.get("confidence", 0.5)))
+                    for m in kept_measures
+                ) / max(1e-9, total_w),
+                3,
+            )
+            feat["height_above_top_mm"] = round(float(median_h), 3)
+            feat["height_measured_in_views"] = sorted({str(m.get("view_id")) for m in kept_measures})
+        self.side_measurements = fused
+        if thickness_values:
+            vals = sorted(float(t["thickness_mm"]) for t in thickness_values)
+            self.thickness_measured_mm = round(vals[len(vals) // 2], 3)
+        else:
+            self.thickness_measured_mm = None
+        return fused
+
+    def set_role(self, view_id: str, role: str) -> None:
+        if role not in ROLES:
+            raise ValueError(f"role must be one of {ROLES}")
+        v = self.view(view_id)
+        v["role"] = role
+        v["role_source"] = "manual"
+        if role not in PLAN_ROLES:
+            v["features"] = [f for f in (v.get("features") or []) if f.get("source") != "projected"]
+        self.process_view(view_id, force=True)
+        self._fuse_plan_outlines()
+        if role in PLAN_ROLES:
+            self.classify_side_roles()
+            for sv in self.views:
+                if sv.get("role") in SIDE_ROLES and sv.get("role_source") == "auto_content":
+                    self.process_view(sv["id"], force=True)
+        self.analyze_side_views()
+        self.project_cutouts()
+        self._build_llm_inputs()
+        self.compute_guidance()
+        self.save()
+
+    def apply_view_role_transform(self, view_id: str, role: str, rotation_deg: int, flip_h: bool) -> None:
+        """Atomically set manual role + orientation and reprocess once."""
+        if role not in ROLES:
+            raise ValueError(f"role must be one of {ROLES}")
+        v = self.view(view_id)
+        v["role"] = role
+        v["role_source"] = "manual"
+        v["rotation_deg"] = int(rotation_deg) % 360
+        v["flip_h"] = bool(flip_h)
+        v["orientation_source"] = "manual"
+        if role not in PLAN_ROLES:
+            v["features"] = [f for f in (v.get("features") or []) if f.get("source") != "projected"]
+        self.process_view(view_id, force=True)
+        self._fuse_plan_outlines()
+        if role in PLAN_ROLES:
+            self.classify_side_roles()
+            for sv in self.views:
+                if sv.get("role") in SIDE_ROLES and sv.get("role_source") == "auto_content":
+                    self.process_view(sv["id"], force=True)
+        self.analyze_side_views()
+        self.project_cutouts()
+        self._build_llm_inputs()
+        self.compute_guidance()
+        self.save()
+
+    def set_transform(self, view_id: str, *, rotation_deg: int | None = None, flip_h: bool | None = None, offset_mm: list[float] | None = None, scale_fix: float | None = None) -> None:
+        v = self.view(view_id)
+        if rotation_deg is not None:
+            v["rotation_deg"] = int(rotation_deg) % 360
+        if flip_h is not None:
+            v["flip_h"] = bool(flip_h)
+        if rotation_deg is not None or flip_h is not None:
+            v["orientation_source"] = "manual"
+        if offset_mm is not None:
+            v["offset_mm"] = [round(float(offset_mm[0]), 3), round(float(offset_mm[1]), 3)]
+        if scale_fix is not None:
+            v["scale_fix"] = max(0.2, min(5.0, float(scale_fix)))
+        if v["role"] in SIDE_ROLES:
+            self.process_view(view_id, force=True)
+        else:
+            self.process_view(view_id, force=True)
+        self._fuse_plan_outlines()
+        self.analyze_side_views()
+        self.project_cutouts()
+        self._build_llm_inputs()
+        self.compute_guidance()
+        self.save()
+
+    def top_view(self) -> dict[str, Any] | None:
+        return self._best_plan_view("top")
+
+    # -- editing (called from UI / tests) -----------------------------------
+
+    @staticmethod
+    def _store_outline_measurements(view: dict[str, Any], poly: Sequence[Sequence[float]]) -> dict[str, Any]:
+        meas = measure_outline_mm(poly)
+        view["outline_measurements"] = meas
+        return meas
+
+    def update_outline(self, view_id: str, outline_mm: Sequence[Sequence[float]]) -> None:
+        v = self.view(view_id)
+        local_w, local_h = plane_dims(v["role"], self.width_mm, self.depth_mm, self.height_mm)
+        poly = normalize_polygon_mm(outline_mm, local_w, local_h, margin_mm=OUTLINE_EDIT_MARGIN_MM)
+        if not polygon_is_simple(poly):
+            raise ValueError("outline edges cross; adjust the shape points")
+        v["outline_mm"] = poly
+        self._store_outline_measurements(v, poly)
+        v["outline_source"] = "manual_edit"
+        v["status"] = "manual_outline"
+        # Top and bottom plan views share one physical PCB outline (mirrored);
+        # synchronize every plan view unless the user detached shared editing.
+        if v["role"] in PLAN_ROLES and v.get("shared_outline", True):
+            mode = self.plan_alignment()
+            top_exists = bool([x for x in self.views_for_role("top") if x.get("plane_image") and Path(x["plane_image"]).is_file()])
+            canonical = transform_plan_points(poly, mode, local_w, local_h) if (v["role"] == "bottom" and top_exists) else poly
+            self._sync_plan_outline_to_all(
+                canonical, source="manual_edit", mode=mode, top_exists=top_exists,
+                primary_view_id=v["id"],
+                res={"concave_count": (v.get("metrics") or {}).get("outline_concave"),
+                     "area_ratio": (v.get("metrics") or {}).get("outline_area_ratio"),
+                     "method": (v.get("metrics") or {}).get("outline_method")},
+            )
+            v["outline_source"] = "manual_edit"
+            v["status"] = "manual_outline"
+        if v["role"] in PLAN_ROLES:
+            self._build_llm_inputs()
+        self.compute_guidance()
+        self.save()
+
+    def update_features(self, view_id: str, features: Sequence[dict[str, Any]], *, sync: bool = True) -> None:
+        """Replace one view's features and propagate geometry edits to linked views.
+
+        A physical component can be detected in top and bottom plan photos and
+        projected/assigned onto side-wall views.  Dragging/resizing it in one
+        view must move every linked member: plan members are mapped through the
+        measured top/bottom alignment, while side-wall members use the wall
+        projection (front/back follow top x/width, right/left follow y/depth,
+        and the vertical axis uses the component height).
+        """
+        v = self.view(view_id)
+        local_w, local_h = plane_dims(v["role"], self.width_mm, self.depth_mm, self.height_mm)
+        lim = OVERHANG_LIMIT_MM
+        out = []
+        for raw in features:
+            f = dict(raw)
+            for key, default in (("x_mm", 0.0), ("y_mm", 0.0), ("w_mm", 1.0), ("h_mm", 1.0)):
+                val = float(f.get(key, default))
+                if not math.isfinite(val):
+                    raise ValueError(f"{key} must be a finite number")
+                f[key] = val
+            if f["w_mm"] < 0.2 or f["h_mm"] < 0.2:
+                raise ValueError("width and height must be at least 0.2 mm")
+            if (
+                f["x_mm"] < -lim - 1e-6
+                or f["y_mm"] < -lim - 1e-6
+                or f["x_mm"] + f["w_mm"] > local_w + lim + 1e-6
+                or f["y_mm"] + f["h_mm"] > local_h + lim + 1e-6
+            ):
+                raise ValueError(f"part is more than {lim:g} mm outside the {local_w:g} x {local_h:g} mm plane")
+            out.append(f)
+        old_by_id = {
+            str(f.get("id")): f
+            for f in (v.get("features") or [])
+            if isinstance(f, dict)
+        }
+        changed: list[tuple[dict[str, Any], dict[str, Any], bool, bool]] = []
+        for new_f in out:
+            old_f = old_by_id.get(str(new_f.get("id")))
+            if old_f is None:
+                continue
+            if v["role"] in SIDE_ROLES:
+                old_h = float(old_f.get("h_mm", 0.0))
+                new_h = float(new_f.get("h_mm", 0.0))
+                old_height = float(old_f.get("height_mm", 0.0))
+                new_height = float(new_f.get("height_mm", 0.0))
+                if abs(new_h - old_h) <= 1e-6 and abs(new_height - old_height) > 1e-6:
+                    new_f["h_mm"] = round(new_height, 4)
+                    new_h = new_height
+                elif abs(new_h - old_h) > 1e-6:
+                    new_f["height_mm"] = round(new_h, 4)
+            moved = any(
+                abs(float(new_f.get(k, 0.0)) - float(old_f.get(k, 0.0))) > 1e-6
+                for k in ("x_mm", "y_mm", "w_mm", "h_mm")
+            )
+            height_changed = abs(float(new_f.get("height_mm", 0.0)) - float(old_f.get("height_mm", 0.0))) > 1e-6
+            if v["role"] in SIDE_ROLES and abs(float(new_f.get("h_mm", 0.0)) - float(old_f.get("h_mm", 0.0))) > 1e-6:
+                height_changed = True
+            # A pure vertical move in a side view changes only that wall's
+            # vertical (z) placement; it must never feed back into the plan
+            # x/y footprint (which would make components overlap in top view).
+            vertical_only = (
+                v["role"] in SIDE_ROLES
+                and abs(float(new_f.get("y_mm", 0.0)) - float(old_f.get("y_mm", 0.0))) > 1e-6
+                and not height_changed
+                and all(
+                    abs(float(new_f.get(k, 0.0)) - float(old_f.get(k, 0.0))) <= 1e-6
+                    for k in ("x_mm", "w_mm", "h_mm", "height_mm")
+                )
+            )
+            if vertical_only:
+                new_f["confirmed"] = True
+            elif moved or height_changed:
+                changed.append((new_f, old_f, moved, height_changed))
+        synced = False
+        if sync and changed:
+            parts_all = self.joint_parts(include_disabled=True)
+            for new_f, old_f, _moved, height_changed in changed:
+                if new_f.get("disabled"):
+                    continue
+                own_key = f"{view_id}:{new_f.get('id')}"
+                group = self._group_for_feature(v, old_f, parts_all) or self._group_for_feature(v, new_f, parts_all)
+                group_keys = [str(k) for k in (group or {}).get("member_keys") or []]
+                if v["role"] in PLAN_ROLES and own_key not in group_keys:
+                    group_keys.append(own_key)
+                old_phys: dict[str, Any] | None = None
+                if v["role"] in PLAN_ROLES:
+                    old_mapped = self._plan_physical_box(v, old_f)
+                    mapped = self._plan_physical_box(v, new_f)
+                    old_phys = {
+                        "x0": old_mapped["x_mm"], "y0": old_mapped["y_mm"],
+                        "w": old_mapped["w_mm"], "d": old_mapped["h_mm"],
+                        "height": float(old_f.get("height_mm", 2.0) or 0.0),
+                        "side": str((group or {}).get("side") or v["role"]),
+                    }
+                    phys = {
+                        "x0": mapped["x_mm"], "y0": mapped["y_mm"],
+                        "w": mapped["w_mm"], "d": mapped["h_mm"],
+                        "height": float(new_f.get("height_mm", 2.0) or 0.0),
+                        "side": str((group or {}).get("side") or v["role"]),
+                    }
+                    size_changed = (
+                        abs(float(new_f.get("w_mm", 0.0)) - float(old_f.get("w_mm", 0.0))) > 1e-6
+                        or abs(float(new_f.get("h_mm", 0.0)) - float(old_f.get("h_mm", 0.0))) > 1e-6
+                    )
+                else:
+                    old_phys = self._physical_box_from_side(v, old_f, group)
+                    phys = self._physical_box_from_side(v, new_f, group)
+                    if phys is None:
+                        continue
+                    size_changed = abs(float(new_f.get("w_mm", 0.0)) - float(old_f.get("w_mm", 0.0))) > 1e-6
+                if self._apply_linked_geometry(
+                    own_key, group, group_keys, phys, old_phys, size_changed,
+                    height_changed=height_changed, source_confirmed=bool(new_f.get("confirmed")),
+                ):
+                    synced = True
+        v["features"] = out
+        if synced:
+            self.project_cutouts()
+        self.save()
+
+    def _group_for_feature(
+        self, view: dict[str, Any], feature: dict[str, Any], parts: Sequence[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        key = f"{view['id']}:{feature.get('id')}"
+        for part in parts:
+            if key in [str(k) for k in (part.get("member_keys") or [])]:
+                return part
+        if view.get("role") in SIDE_ROLES:
+            links = {str(feature.get("assigned_from") or "")}
+            links.update(str(k) for k in (feature.get("source_part_keys") or []))
+            links.discard("")
+            projected_from = str(feature.get("projected_from") or "")
+            for part in parts:
+                pkeys = [str(k) for k in (part.get("member_keys") or [])]
+                pkey_set = set(pkeys)
+                if links & pkey_set:
+                    return part
+                local_ids = {k.split(":", 1)[-1] for k in pkeys}
+                if projected_from and (projected_from == str(part.get("id") or "") or projected_from in local_ids):
+                    return part
+        return None
+
+    def _plan_physical_box(self, view: dict[str, Any], feature: dict[str, Any]) -> dict[str, Any]:
+        transform = "same" if view.get("role") == "top" else self.plan_alignment()
+        mapped = transform_plan_boxes([feature], transform, self.width_mm, self.depth_mm)[0]
+        return {
+            "x_mm": float(mapped.get("x_mm", 0.0)),
+            "y_mm": float(mapped.get("y_mm", 0.0)),
+            "w_mm": float(mapped.get("w_mm", 0.0)),
+            "h_mm": float(mapped.get("h_mm", 0.0)),
+        }
+
+    def _physical_box_from_side(
+        self, view: dict[str, Any], feature: dict[str, Any], group: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if group is None:
+            return None
+        role = str(view.get("role", ""))
+        W, D, H = self.width_mm, self.depth_mm, self.height_mm
+        u0 = float(feature.get("x_mm", 0.0))
+        along = float(feature.get("w_mm", 0.0))
+        x0, y0 = float(group.get("x_mm", 0.0)), float(group.get("y_mm", 0.0))
+        w, d = float(group.get("w_mm", 0.0)), float(group.get("h_mm", 0.0))
+        if role == "front":
+            x0, w = u0, along
+        elif role == "back":
+            x0, w = W - (u0 + along), along
+        elif role == "right":
+            y0, d = u0, along
+        elif role == "left":
+            y0, d = D - (u0 + along), along
+        height = max(0.2, min(float(H), float(feature.get("h_mm", group.get("height_mm", 2.0)) or 2.0)))
+        return {
+            "x0": x0, "y0": y0, "w": max(0.2, w), "d": max(0.2, d),
+            "height": height,
+            "side": str(feature.get("side") or group.get("side") or "top"),
+        }
+
+    def _apply_physical_box_to_plan(
+        self, target_view: dict[str, Any], target: dict[str, Any], phys: dict[str, Any], *, update_height: bool,
+    ) -> None:
+        W, D = self.width_mm, self.depth_mm
+        geom = {
+            "x_mm": float(phys["x0"]), "y_mm": float(phys["y0"]),
+            "w_mm": float(phys["w"]), "h_mm": float(phys["d"]),
+        }
+        if target_view.get("role") == "bottom":
+            mapped = transform_plan_boxes([geom], self.plan_alignment(), W, D)[0]
+            geom["x_mm"], geom["y_mm"] = mapped["x_mm"], mapped["y_mm"]
+        for key in ("x_mm", "y_mm", "w_mm", "h_mm"):
+            target[key] = round(float(geom[key]), 4)
+        if update_height:
+            target["height_mm"] = round(float(phys["height"]), 4)
+            target["height_source"] = "manual"
+
+    def _apply_physical_box_to_side(
+        self, target_view: dict[str, Any], target: dict[str, Any], phys: dict[str, Any],
+    ) -> None:
+        W, D, H = self.width_mm, self.depth_mm, self.height_mm
+        role = str(target_view.get("role", ""))
+        local_w, local_h = plane_dims(role, W, D, H)
+        x0, y0 = float(phys["x0"]), float(phys["y0"])
+        w, d = float(phys["w"]), float(phys["d"])
+        if role == "front":
+            cx, cw = x0, w
+        elif role == "back":
+            cx, cw = W - (x0 + w), w
+        elif role == "right":
+            cx, cw = y0, d
+        else:  # left
+            cx, cw = D - (y0 + d), d
+        side = str(target.get("side") or phys.get("side") or "top")
+        cy, ch = self._side_vertical_rect(float(phys.get("height", 2.0) or 2.0), side, local_h)
+        cx = max(0.0, min(max(0.0, local_w - 0.2), cx))
+        cw = max(0.2, min(cw, max(0.2, local_w - cx)))
+        target["x_mm"] = round(cx, 4)
+        target["y_mm"] = round(cy, 4)
+        target["w_mm"] = round(cw, 4)
+        target["h_mm"] = round(ch, 4)
+        target["height_mm"] = round(ch, 4)
+
+    def _apply_linked_geometry(
+        self,
+        own_key: str,
+        group: dict[str, Any] | None,
+        group_keys: Sequence[str],
+        phys: dict[str, Any],
+        old_phys: dict[str, Any] | None,
+        size_changed: bool,
+        *,
+        height_changed: bool,
+        source_confirmed: bool = False,
+    ) -> bool:
+        group_key_set = {str(k) for k in group_keys if str(k)}
+        group_ids = {str((group or {}).get("id") or "")}
+        local_ids = {k.split(":", 1)[-1] for k in group_key_set}
+        changed = False
+        # Pure translation (drag) keeps each view's own detected box size and
+        # shifts every linked member by the same 3D delta; a height edit keeps
+        # target widths and only updates vertical placement; resize edits use
+        # the full edited physical box.
+        preserve_size = bool(old_phys is not None and not size_changed)
+        dx = (float(phys["x0"]) - float(old_phys["x0"])) if old_phys is not None else 0.0
+        dy = (float(phys["y0"]) - float(old_phys["y0"])) if old_phys is not None else 0.0
+        # 1. Linked plan members on every top/bottom view (mirrored per alignment).
+        for key in group_keys:
+            if key == own_key or ":" not in key:
+                continue
+            tvid, tfid = key.split(":", 1)
+            try:
+                tv = self.view(tvid)
+            except KeyError:
+                continue
+            if tv.get("role") not in PLAN_ROLES:
+                continue
+            tf = next(
+                (x for x in (tv.get("features") or []) if isinstance(x, dict) and str(x.get("id")) == tfid),
+                None,
+            )
+            if tf is None or tf.get("disabled"):
+                continue
+            if preserve_size:
+                old_tp = self._plan_physical_box(tv, tf)
+                shifted = {
+                    "x0": old_tp["x_mm"] + dx, "y0": old_tp["y_mm"] + dy,
+                    "w": old_tp["w_mm"], "d": old_tp["h_mm"],
+                    "height": float(phys.get("height", 2.0) or 0.0),
+                    "side": str(phys.get("side") or "top"),
+                }
+                self._apply_physical_box_to_plan(tv, tf, shifted, update_height=height_changed)
+            else:
+                self._apply_physical_box_to_plan(tv, tf, phys, update_height=height_changed)
+            if source_confirmed:
+                tf["confirmed"] = True
+            changed = True
+        # 2. Linked side-wall features (projected cutouts or assigned features).
+        for tv in self.views:
+            if tv.get("role") not in SIDE_ROLES:
+                continue
+            local_w, _local_h = plane_dims(tv["role"], self.width_mm, self.depth_mm, self.height_mm)
+            for tf in tv.get("features") or []:
+                if not isinstance(tf, dict) or tf.get("disabled"):
+                    continue
+                if f"{tv['id']}:{tf.get('id')}" == own_key:
+                    continue
+                if not self._feature_links_to_group(tf, group_key_set, group_ids, local_ids):
+                    continue
+                if preserve_size:
+                    old_x = float(tf.get("x_mm", 0.0))
+                    old_w = float(tf.get("w_mm", 0.2))
+                    if height_changed:
+                        self._apply_physical_box_to_side(tv, tf, phys)
+                        tf["x_mm"], tf["w_mm"] = round(old_x, 4), round(old_w, 4)
+                        changed = True
+                    else:
+                        # Shift along the wall only; preserve each wall feature's
+                        # own width and vertical placement (which may be tuned).
+                        role = str(tv.get("role", ""))
+                        if role == "front":
+                            shift = dx
+                        elif role == "back":
+                            shift = -dx
+                        elif role == "right":
+                            shift = dy
+                        else:  # left
+                            shift = -dy
+                        if abs(shift) > 1e-9:
+                            nx = max(0.0, min(max(0.0, local_w - old_w), old_x + shift))
+                            tf["x_mm"] = round(nx, 4)
+                            changed = True
+                else:
+                    self._apply_physical_box_to_side(tv, tf, phys)
+                    changed = True
+        return changed
+
+    @staticmethod
+    def _feature_links_to_group(
+        feature: dict[str, Any], group_keys: set[str], group_ids: set[str], local_ids: set[str],
+    ) -> bool:
+        if str(feature.get("assigned_from") or "") in group_keys:
+            return True
+        if group_keys & {str(k) for k in (feature.get("source_part_keys") or [])}:
+            return True
+        pf = str(feature.get("projected_from") or "")
+        if pf and (pf in group_ids or pf in local_ids or pf in group_keys):
+            return True
+        return False
+
+    def update_plan_holes(self, holes: Sequence[dict[str, Any]]) -> None:
+        """Write canonical (top-frame) mounting holes to all plan views (mirrored for bottom)."""
+        W, D = self.width_mm, self.depth_mm
+        top_exists = bool(self.views_for_role("top"))
+        clean: list[dict[str, Any]] = []
+        for raw in holes:
+            if not isinstance(raw, dict):
+                continue
+            h = dict(raw)
+            try:
+                h["x_mm"] = round(float(h.get("x_mm", 0.0)), 4)
+                h["y_mm"] = round(float(h.get("y_mm", 0.0)), 4)
+                h["diameter_mm"] = round(float(h.get("diameter_mm", 0.0)), 4)
+            except (TypeError, ValueError):
+                continue
+            h.setdefault("id", f"H{len(clean) + 1}")
+            h.setdefault("source", "manual")
+            h.setdefault("kind", "hole")
+            h.setdefault("accepted", True)
+            clean.append(h)
+        mode = self.plan_alignment() if top_exists else "same"
+        for v in self.plan_views():
+            if not isinstance(v.get("board"), dict):
+                continue
+            out = []
+            for h in clean:
+                g = dict(h)
+                if v["role"] == "bottom" and top_exists:
+                    mapped = transform_plan_points([[float(h["x_mm"]), float(h["y_mm"])]], mode, W, D)[0]
+                    g["x_mm"], g["y_mm"] = round(mapped[0], 4), round(mapped[1], 4)
+                out.append(g)
+            v["board"]["holes"] = out
+            v.setdefault("metrics", {})["holes"] = len(out)
+        self.save()
+
+    def join_part_keys(self, member_keys: Sequence[str]) -> list[str]:
+        """Manually merge detections (from any views) into one physical component."""
+        keys = [str(k) for k in dict.fromkeys(member_keys) if str(k)]
+        if len(keys) < 2:
+            return keys
+        key_set = set(keys)
+        merged = list(keys)
+        remaining: list[list[str]] = []
+        for group in self.manual_joins:
+            if key_set & set(group):
+                merged.extend(k for k in group if k not in merged)
+            else:
+                remaining.append(group)
+        self.manual_joins = remaining + [merged]
+        merged_set = set(merged)
+        self.manual_splits = [p for p in self.manual_splits if not set(p) <= merged_set]
+        self.save()
+        return merged
+
+    def split_part_keys(self, member_keys: Sequence[str]) -> list[list[str]]:
+        """Break an automatic/manual merge: selected members stay separate parts."""
+        keys = [str(k) for k in dict.fromkeys(member_keys) if str(k)]
+        if len(keys) < 2:
+            return []
+        key_set = set(keys)
+        self.manual_joins = [g for g in self.manual_joins if not (set(g) & key_set)]
+        pairs = [list(p) for p in self.manual_splits]
+        existing = {frozenset(p) for p in pairs}
+        for i, a in enumerate(keys):
+            for b in keys[i + 1:]:
+                pair = frozenset((a, b))
+                if pair not in existing:
+                    pairs.append([a, b])
+                    existing.add(pair)
+        self.manual_splits = pairs
+        self.save()
+        return keys and pairs
+
+    def _part_group_scope(
+        self, member_keys: Sequence[str],
+    ) -> tuple[list[str], set[str], list[dict[str, Any]], set[str], set[str]]:
+        keys = [str(k) for k in dict.fromkeys(member_keys) if str(k)]
+        key_set = set(keys)
+        parts = self.joint_parts(include_disabled=True)
+        groups = [
+            p for p in parts
+            if key_set & {str(k) for k in (p.get("member_keys") or [])}
+        ]
+        all_keys = set(key_set)
+        for part in groups:
+            all_keys.update(str(k) for k in (part.get("member_keys") or []))
+        group_ids = {str(p.get("id") or "") for p in groups if p.get("id")}
+        local_ids = {k.split(":", 1)[-1] for k in all_keys if ":" in k}
+        return keys, all_keys, groups, group_ids, local_ids
+
+    def set_parts_disabled(self, member_keys: Sequence[str], disabled: bool = True, *, save: bool = True) -> int:
+        """Hide/exclude (or restore) physical components without deleting them.
+
+        All linked plan/side members of each selected component are toggled so
+        redundant detections can be switched off while keeping the important
+        component; disabled parts are omitted from cutouts/ports/OBJ/SVG/DXF.
+        """
+        _keys, all_keys, _groups, group_ids, local_ids = self._part_group_scope(member_keys)
+        if not all_keys:
+            return 0
+        changed = 0
+        for v in self.views:
+            role = str(v.get("role", ""))
+            for f in v.get("features") or []:
+                if not isinstance(f, dict):
+                    continue
+                key = f"{v['id']}:{f.get('id')}"
+                linked = key in all_keys or (
+                    role in SIDE_ROLES
+                    and self._feature_links_to_group(f, all_keys, group_ids, local_ids)
+                )
+                if not linked:
+                    continue
+                if disabled:
+                    if not f.get("disabled"):
+                        f["disabled"] = True
+                        changed += 1
+                elif f.get("disabled"):
+                    f.pop("disabled", None)
+                    changed += 1
+        self.project_cutouts()
+        self.compute_guidance()
+        if save:
+            self.save()
+        return changed
+
+    def remove_part_keys(self, member_keys: Sequence[str], *, save: bool = True) -> dict[str, Any]:
+        """Permanently remove physical component(s) and all linked copies.
+
+        Deleting from the Detected components list removes the top/bottom
+        members, assigned/projected side-wall copies, manual join/split/wall
+        overrides, then regenerates remaining cutouts.
+        """
+        keys, all_keys, _groups, group_ids, local_ids = self._part_group_scope(member_keys)
+        if not all_keys:
+            return {"removed_members": [], "removed_side_features": [], "removed_keys": []}
+        removed_members: list[str] = []
+        removed_side: list[str] = []
+        for v in self.views:
+            role = str(v.get("role", ""))
+            kept: list[dict[str, Any]] = []
+            for f in v.get("features") or []:
+                if not isinstance(f, dict):
+                    kept.append(f)
+                    continue
+                key = f"{v['id']}:{f.get('id')}"
+                hit = key in all_keys or (
+                    role in SIDE_ROLES
+                    and self._feature_links_to_group(f, all_keys, group_ids, local_ids)
+                )
+                if hit:
+                    (removed_members if role in PLAN_ROLES else removed_side).append(key)
+                else:
+                    kept.append(f)
+            v["features"] = kept
+        self.manual_joins = [
+            [k for k in group if k not in all_keys]
+            for group in self.manual_joins
+        ]
+        self.manual_joins = [group for group in self.manual_joins if len(group) >= 2]
+        self.manual_splits = [
+            [a, b] for a, b in self.manual_splits
+            if a not in all_keys and b not in all_keys
+        ]
+        self.part_walls = {
+            k: w for k, w in self.part_walls.items() if k not in all_keys
+        }
+        self.project_cutouts()
+        self.compute_guidance()
+        if save:
+            self.save()
+        return {
+            "removed_members": removed_members,
+            "removed_side_features": removed_side,
+            "removed_keys": sorted(all_keys),
+        }
+
+    def assign_part_to_view(
+        self,
+        member_keys: Sequence[str],
+        target_view_id: str,
+        *,
+        wall: str | None = None,
+    ) -> dict[str, Any]:
+        """Assign an existing detected component to another view.
+
+        - top/bottom -> opposite plan view: add (or update) a linked mirrored
+          feature in that view's local frame so it can be inspected/aligned
+          there; the physical-part link is stored as a manual join.
+        - top/bottom -> side view (front/back/left/right): add a linked
+          projected feature on the wall, using the plan horizontal position and
+          the component's height/z (or the requested wall).
+        """
+        target = self.view(target_view_id)
+        target_role = target["role"]
+        if target_role not in ROLES:
+            raise ValueError("target view has no valid role")
+        keys = [str(k) for k in member_keys if str(k)]
+        source: tuple[dict[str, Any], dict[str, Any]] | None = None
+        for key in keys:
+            if ":" not in key:
+                continue
+            vid, fid = key.split(":", 1)
+            try:
+                sv = self.view(vid)
+            except KeyError:
+                continue
+            for f in sv.get("features") or []:
+                if str(f.get("id")) == fid:
+                    source = (sv, f)
+                    break
+            if source is not None:
+                break
+        if source is None:
+            raise ValueError("selected component was not found")
+        sv, sf = source
+        srole = sv["role"]
+        W, D, H = self.width_mm, self.depth_mm, self.height_mm
+        mode = self.plan_alignment()
+
+        if target_role in PLAN_ROLES:
+            if srole not in PLAN_ROLES:
+                raise ValueError("assign to a top/bottom view needs a top/bottom source component")
+            if target_role == srole:
+                # Already in the requested plan view: ensure the feature exists
+                # (if selected from another view, pick one actually in target).
+                return {"view_id": target["id"], "feature_id": sf.get("id"), "unchanged": True}
+            transform = mode if target_role != srole else "same"
+            mapped = transform_plan_boxes([sf], transform, W, D)[0]
+            existing = next(
+                (f for f in target.get("features") or [] if str(f.get("source")) == "assigned" and str(f.get("assigned_from")) == f"{sv['id']}:{sf.get('id')}"),
+                None,
+            )
+            payload = dict(sf)
+            payload.update({
+                "x_mm": mapped.get("x_mm", 0.0),
+                "y_mm": mapped.get("y_mm", 0.0),
+                "w_mm": mapped.get("w_mm", 1.0),
+                "h_mm": mapped.get("h_mm", 1.0),
+                "assigned_from": f"{sv['id']}:{sf.get('id')}",
+                "source": "assigned",
+                "confirmed": False,
+            })
+            if existing is not None:
+                payload["id"] = existing.get("id")
+                payload["n"] = existing.get("n")
+                payload.pop("member_key", None)
+                updated = self._retag_features(target, [payload])[0]
+                existing.clear()
+                existing.update(updated)
+                target_key = f"{target['id']}:{existing.get('id')}"
+            else:
+                payload.pop("id", None)
+                payload.pop("n", None)
+                payload.pop("member_key", None)
+                new_feat = self._retag_features(target, [payload])[0]
+                target.setdefault("features", []).append(new_feat)
+                target_key = f"{target['id']}:{new_feat.get('id')}"
+            self.join_part_keys([f"{sv['id']}:{sf.get('id')}", target_key])
+            self.save()
+            return {"view_id": target["id"], "feature_id": existing.get("id") if existing is not None else new_feat.get("id"), "member_key": target_key, "source_key": f"{sv['id']}:{sf.get('id')}", "feature": (existing if existing is not None else new_feat)}
+
+        # Side target.  Work in the physical top frame first.
+        if srole in PLAN_ROLES:
+            top_box = transform_plan_boxes([sf], mode if srole == "bottom" else "same", W, D)[0]
+            src_side = srole
+        else:
+            # Side source: reuse its linked plan geometry if possible.
+            raise ValueError("assign to a side view needs a top/bottom source component")
+        wall_role = str(wall or target_role)
+        if wall_role not in SIDE_ROLES:
+            raise ValueError("wall must be front/back/left/right")
+        local_w, local_h = plane_dims(wall_role, W, D, H)
+        x0, y0 = float(top_box.get("x_mm", 0.0)), float(top_box.get("y_mm", 0.0))
+        w, d = float(top_box.get("w_mm", 1.0)), float(top_box.get("h_mm", 1.0))
+        if wall_role == "front":
+            cx, cw = x0, w
+        elif wall_role == "back":
+            cx, cw = W - (x0 + w), w
+        elif wall_role == "right":
+            cx, cw = y0, d
+        else:
+            cx, cw = D - (y0 + d), d
+        cy, ch = self._side_vertical_rect(float(top_box.get("height_mm", 6.0) or 6.0), src_side, local_h)
+        z_ref = max(0.0, min(H, self.board_top_z_mm))
+        bottom_z = 0.0 if src_side == "bottom" else z_ref
+        cx = max(0.0, min(local_w - 0.2, cx))
+        cw = max(0.2, min(cw, local_w - cx))
+        source_key = f"{sv['id']}:{sf.get('id')}"
+        existing = next(
+            (f for f in target.get("features") or [] if str(f.get("source")) == "assigned" and str(f.get("assigned_from")) == source_key),
+            None,
+        )
+        payload = {
+            "kind": str(sf.get("kind") or "connector"),
+            "label": str(sf.get("label") or "Connector"),
+            "x_mm": round(cx, 3), "y_mm": round(cy, 3),
+            "w_mm": round(cw, 3), "h_mm": round(ch, 3),
+            "height_mm": round(ch, 3), "z_mm": round(bottom_z, 3),
+            "confidence": float(sf.get("confidence", 0.5) or 0.5),
+            "source": "assigned", "confirmed": False,
+            "color": str(sf.get("color") or KIND_COLORS.get("connector", "#f97316")),
+            "assigned_from": source_key, "wall": wall_role, "side": src_side,
+            "projected_from": str(sf.get("id") or ""),
+            "source_part_keys": [source_key],
+        }
+        if existing is not None:
+            payload["id"] = existing.get("id")
+            payload["n"] = existing.get("n")
+            updated = self._retag_features(target, [payload])[0]
+            existing.clear()
+            existing.update(updated)
+            feat = existing
+        else:
+            feat = self._retag_features(target, [payload])[0]
+            target.setdefault("features", []).append(feat)
+        self.part_walls[source_key] = wall_role
+        self.save()
+        return {"view_id": target["id"], "feature_id": feat.get("id"), "member_key": f"{target['id']}:{feat.get('id')}", "source_key": source_key, "feature": feat}
+
+    def apply_llm_hints(self, hints: Sequence[dict[str, Any]] | dict[str, Any], *, save: bool = True) -> dict[str, Any]:
+        """Merge local-VLM role/connector/outline/ignore hints, then reprocess.
+
+        Accepted hint schema (per image filename or view id):
+          {"views": {"<filename>": {"role": "top", "rotation_deg": 0, "frame": "plane",
+              "outline_bbox_norm": [x0,y0,x1,y1],
+              "outline_points": [[x,y], ...],
+              "connectors": [{"label": "USB-A", "kind": "connector",
+                              "bbox_norm": [x0,y0,x1,y1], "confidence": 0.8}],
+              "ignored_elements": ["wires", "cutting mat"], "notes": "..."}}}
+        A list of hint objects with a "photo"/"view_id" key is also accepted.
+
+        Hints are never raw final geometry:
+        - roles stay deterministic/manual; LLM role recorded as llm_role;
+        - plan connector boxes are mapped to plane mm (directly when frame=plane
+          from the cleaned rectified LLM input, otherwise through the calibrated
+          photo homography) and merged/snapped onto deterministic CV boxes;
+        - LLM outline points are snapped to the deterministic detailed contour
+          (<= 1.4 mm), validated for simplicity/area, else discarded with a
+          diagnostic in view.metrics;
+        - ignored_elements/notes are stored as guidance only.
+        """
+        if isinstance(hints, dict):
+            entries = hints.get("views") if isinstance(hints.get("views"), dict) else {}
+            hint_items: list[tuple[str | None, dict[str, Any]]] = []
+            if entries:
+                for key, item in entries.items():
+                    if isinstance(item, dict):
+                        hint_items.append((str(key), item))
+            else:
+                hint_items = [(str(hints.get("view_id") or hints.get("photo") or ""), hints)]
+        elif isinstance(hints, list):
+            hint_items = [(str(item.get("view_id") or item.get("photo") or ""), item) for item in hints if isinstance(item, dict)]
+        else:
+            hint_items = []
+        applied = {"roles": 0, "features": 0, "views": 0, "outline_points_views": 0, "outline_points_used": 0, "ignored": 0}
+        matched: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for key, hint in hint_items:
+            view = None
+            if key:
+                for v in self.views:
+                    if key in (v["id"], v["name"], Path(v["photo"]).name, v["photo"]):
+                        view = v
+                        break
+            if view is None:
+                continue
+            applied["views"] += 1
+            matched.append((view, hint))
+            view["hints"] = {k: hint.get(k) for k in ("role", "rotation_deg", "frame", "outline_candidate", "ignored_elements", "notes") if k in hint}
+            cand_hint = str(hint.get("outline_candidate") or "").strip().lower()
+            if cand_hint in ("top", "bottom", "both", "combined"):
+                view["llm_outline_candidate"] = cand_hint
+            role = str(hint.get("role") or "").lower()
+            role_changed = False
+            if role in ROLES:
+                view["llm_role"] = role
+                if view["role"] == "unknown":
+                    view["role"] = role
+                    view["role_source"] = "llm"
+                    role_changed = True
+                    applied["roles"] += 1
+            if hint.get("rotation_deg") is not None:
+                try:
+                    view["llm_rotation_deg"] = int(hint["rotation_deg"]) % 360
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(hint.get("outline_bbox_norm"), (list, tuple)) and len(hint["outline_bbox_norm"]) == 4:
+                view["_llm_outline_bbox_norm"] = list(hint["outline_bbox_norm"])
+            ign = hint.get("ignored_elements")
+            if isinstance(ign, list):
+                applied["ignored"] += len(ign)
+            if role_changed or not view.get("processed") or not view.get("plane_image"):
+                self.process_view(view["id"], force=True)
+
+        # Fuse top/bottom outlines and rebuild cleaned LLM inputs BEFORE
+        # applying connector/outline-point hints in plane coordinates.
+        self._fuse_plan_outlines()
+        self._build_llm_inputs()
+
+        pending_outline: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for view, hint in matched:
+            if view["role"] in PLAN_ROLES:
+                local_w, local_h = plane_dims(view["role"], self.width_mm, self.depth_mm, self.height_mm)
+                llm_ox, llm_oy, llm_sw, llm_sh = self._llm_frame_mm(view, local_w, local_h)
+                plane_frame = str(hint.get("frame") or "").lower() == "plane"
+                homography = None
+                board_info = view.get("board") or {}
+                img_w, img_h = (float(v) for v in view.get("image_size_px", [0, 0]))
+                if not plane_frame:
+                    try:
+                        corners = np.asarray(board_info.get("corners_px") or [], dtype=float).reshape(4, 2)
+                        if corners.shape == (4, 2) and img_w > 0 and img_h > 0:
+                            meas = [
+                                Measurement("width", tuple(corners[0]), tuple(corners[1]), self.width_mm),
+                                Measurement("depth", tuple(corners[0]), tuple(corners[3]), self.depth_mm),
+                            ]
+                            _cal, homography = solve_board_dimensions(corners, meas)
+                    except Exception:
+                        homography = None
+
+                def to_plane_mm(bn: Sequence[float]) -> list[float] | None:
+                    try:
+                        a, b, c, d = (float(x) for x in bn)
+                    except (TypeError, ValueError):
+                        return None
+                    if max(a, b, c, d) > 1.5:
+                        a, b, c, d = a / 1000.0, b / 1000.0, c / 1000.0, d / 1000.0
+                    a, c = sorted((max(0.0, min(1.0, a)), max(0.0, min(1.0, c))))
+                    b, d = sorted((max(0.0, min(1.0, b)), max(0.0, min(1.0, d))))
+                    if plane_frame or homography is None:
+                        # Padded LLM canvas: normalized coords map through the
+                        # full frame (including the overhang margin), preserving
+                        # connectors located outside the PCB edge.
+                        return [
+                            llm_ox + a * llm_sw, llm_oy + b * llm_sh,
+                            llm_ox + c * llm_sw, llm_oy + d * llm_sh,
+                        ]
+                    pts = [[a * img_w, b * img_h], [c * img_w, b * img_h], [c * img_w, d * img_h], [a * img_w, d * img_h]]
+                    mapped = image_to_board(pts, homography)
+                    xs = [float(p[0]) for p in mapped]
+                    ys = [float(p[1]) for p in mapped]
+                    return [max(0.0, min(xs)), max(0.0, min(ys)), min(local_w, max(xs)), min(local_h, max(ys))]
+
+                norm = hint.get("connectors") or hint.get("features") or []
+                if not isinstance(norm, list):
+                    norm = []
+                converted: list[dict[str, Any]] = []
+                for item in norm[:200]:
+                    if not isinstance(item, dict):
+                        continue
+                    box = item.get("bbox_mm")
+                    if not (isinstance(box, (list, tuple)) and len(box) == 4):
+                        bn = item.get("bbox_norm") or item.get("bbox")
+                        if not (isinstance(bn, (list, tuple)) and len(bn) == 4):
+                            continue
+                        box = to_plane_mm(bn)
+                        if box is None:
+                            continue
+                    try:
+                        x0, y0, x1, y1 = (float(x) for x in box)
+                    except (TypeError, ValueError):
+                        continue
+                    if x1 <= x0 or y1 <= y0:
+                        continue
+                    raw_conf = item.get("confidence", 0.6)
+                    try:
+                        conf = float(0.6 if raw_conf is None else raw_conf)
+                    except (TypeError, ValueError):
+                        conf = 0.6
+                    if not math.isfinite(conf):
+                        conf = 0.6
+                    conf = max(0.0, min(1.0, conf))
+                    converted.append(
+                        {
+                            "label": str(item.get("label") or "Connector")[:40],
+                            "kind": str(item.get("kind") or "connector").lower(),
+                            "bbox_mm": [x0, y0, x1, y1],
+                            "confidence": conf,
+                        }
+                    )
+                if converted:
+                    before_feats = [dict(f) for f in (view.get("features") or [])]
+                    before_ids = {str(f.get("id")) for f in before_feats}
+                    existing_labels = [str(f.get("label", "")).lower() for f in before_feats if f.get("kind") == "connector"]
+                    merged = merge_plane_hints(view.get("features") or [], converted, local_w, local_h)
+                    clean = [f for f in merged if not (f["w_mm"] > 0.92 * local_w and f["h_mm"] > 0.92 * local_h)]
+                    # Newly added LLM-only boxes must contain real non-green
+                    # component evidence inside the board outline; a hint
+                    # whose label duplicates an already-detected CV connector
+                    # (e.g. a misplaced second USB-A) is rejected.
+                    kept: list[dict[str, Any]] = []
+                    for f in clean:
+                        if str(f.get("id")) in before_ids:
+                            kept.append(f)
+                            continue
+                        lab = str(f.get("label", "")).lower()
+                        if any(lab and (lab in ex or ex in lab) for ex in existing_labels):
+                            continue
+                        evid = self._feature_board_evidence(view, f, local_w, local_h)
+                        f["component_fraction"] = round(evid, 3)
+                        if evid >= 0.25:
+                            kept.append(f)
+                    view["features"] = self._retag_features(view, kept)
+                    applied["features"] += sum(1 for f in view["features"] if f.get("source") == "vlm+cv")
+
+                raw_pts = hint.get("outline_points")
+                if isinstance(raw_pts, list) and len(raw_pts) >= 4:
+                    pending_outline.append((view, hint))
+            else:
+                if hint.get("outline_bbox_norm"):
+                    view["metrics"] = {**(view.get("metrics") or {}), "llm_bbox_hint": hint.get("outline_bbox_norm")}
+        # Re-trace/fuse with the validated LLM connector boxes included, so
+        # detected components participate in cutout diagnostics before
+        # outline-point hints snap to the deterministic contour.
+        self._fuse_plan_outlines()
+        # Plan re-detection reset automatically measured z heights; re-apply
+        # side-view measurements after merging validated connector hints.
+        self.analyze_side_views()
+        for view, hint in pending_outline:
+            local_w, local_h = plane_dims(view["role"], self.width_mm, self.depth_mm, self.height_mm)
+            llm_ox, llm_oy, llm_sw, llm_sh = self._llm_frame_mm(view, local_w, local_h)
+            raw_pts = hint.get("outline_points")
+            applied["outline_points_views"] += 1
+            pts_mm: list[list[float]] = []
+            for pt in raw_pts[:80]:
+                if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                    continue
+                try:
+                    px, py = float(pt[0]), float(pt[1])
+                except (TypeError, ValueError):
+                    continue
+                if max(abs(px), abs(py)) > 1.5:
+                    px, py = px / 1000.0, py / 1000.0
+                if -0.05 <= px <= 1.05 and -0.05 <= py <= 1.05:
+                    mx = llm_ox + max(0.0, min(1.0, px)) * llm_sw
+                    my = llm_oy + max(0.0, min(1.0, py)) * llm_sh
+                    pts_mm.append([max(0.0, min(local_w, mx)), max(0.0, min(local_h, my))])
+            used, diag = self._apply_outline_hint(view, pts_mm)
+            view["metrics"] = {**(view.get("metrics") or {}), "llm_outline": diag}
+            if used:
+                applied["outline_points_used"] += 1
+        self.project_cutouts()
+        self._build_llm_inputs()
+        self.compute_guidance()
+        if save:
+            self.save()
+        return applied
+
+    def _feature_board_evidence(self, view: dict[str, Any], feature: dict[str, Any], local_w: float, local_h: float) -> float:
+        """Fraction of non-green component pixels inside a feature box.
+
+        Uses the padded rectified photo when available so connectors
+        overhanging outside the detected PCB edge are evaluated against real
+        photo pixels (outside-hull pixels must differ from the sampled
+        background, rejecting empty padding).
+        """
+        padded_path = view.get("padded_plane_image") or ""
+        padded_origin = view.get("padded_origin_mm") or []
+        padded_size = view.get("padded_size_mm") or []
+        use_padded = (
+            bool(padded_path)
+            and Path(padded_path).is_file()
+            and len(padded_origin) == 2
+            and len(padded_size) == 2
+        )
+        img_path = padded_path if use_padded else (view.get("plane_image") or "")
+        if not img_path or not Path(img_path).is_file():
+            return 0.5
+        try:
+            img = np.asarray(Image.open(img_path).convert("RGB"), dtype=np.uint8)
+        except OSError:
+            return 0.5
+        h, w = img.shape[:2]
+        if use_padded:
+            ox, oy = float(padded_origin[0]), float(padded_origin[1])
+            sw, sh = float(padded_size[0]), float(padded_size[1])
+        else:
+            ox, oy = 0.0, 0.0
+            sw, sh = float(local_w), float(local_h)
+        x0 = int(round((float(feature["x_mm"]) - ox) / sw * w))
+        y0 = int(round((float(feature["y_mm"]) - oy) / sh * h))
+        x1 = int(round((float(feature["x_mm"]) + float(feature["w_mm"]) - ox) / sw * w))
+        y1 = int(round((float(feature["y_mm"]) + float(feature["h_mm"]) - oy) / sh * h))
+        x0, x1 = max(0, min(w, x0)), max(0, min(w, x1))
+        y0, y1 = max(0, min(h, y0)), max(0, min(h, y1))
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            return 0.0
+        roi = img[y0:y1, x0:x1]
+        green = _solder_mask(roi) > 0
+        outline = view.get("outline_mm") or []
+        inside = np.ones((y1 - y0, x1 - x0), dtype=bool)
+        if len(outline) >= 3:
+            pts = np.round(np.asarray([
+                [(float(x) - ox) / sw * w, (float(y) - oy) / sh * h] for x, y in outline
+            ])).astype(np.int32)
+            hull = cv2.convexHull(pts)
+            mask_full = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(mask_full, [hull], 255)
+            inside = mask_full[y0:y1, x0:x1] > 0
+        if not use_padded:
+            # Connectors legitimately live in edge cut-outs, i.e. outside the
+            # board polygon; evaluate evidence inside the convex hull of the
+            # outline (which covers cut-out bays) for the cropped plane image.
+            if len(outline) >= 3:
+                if inside.any():
+                    return float(np.mean(inside & (~green)))
+                return 0.0
+            return float(np.mean(~green))
+        # Padded image: foreground is non-green inside the hull OR non-green
+        # pixels outside the hull that visibly differ from the photo border
+        # background (empty padding stays background and scores 0).
+        border = np.concatenate([img[:4, :].reshape(-1, 3), img[-4:, :].reshape(-1, 3),
+                                 img[:, :4].reshape(-1, 3), img[:, -4:].reshape(-1, 3)], axis=0)
+        bg = np.median(border.astype(np.float32), axis=0)
+        diff = np.linalg.norm(roi.astype(np.float32) - bg.reshape(1, 1, 3), axis=2)
+        nonbg = diff > 28.0
+        fg = (~green) & (inside | nonbg)
+        return float(np.mean(fg)) if fg.size else 0.0
+
+    def _apply_outline_hint(self, view: dict[str, Any], points_mm: list[list[float]]) -> tuple[bool, dict[str, Any]]:
+        """Snap LLM outline points to the deterministic contour; accept only if valid."""
+        det = view.get("outline_mm") or []
+        if len(det) < 3 or len(points_mm) < 4:
+            return False, {"used": False, "reason": "not enough points"}
+        det_arr = np.asarray(det, dtype=float)
+        snapped: list[list[float]] = []
+        tol = 1.4
+        max_dist = 0.0
+        rejected = 0
+        for px, py in points_mm:
+            best = None
+            best_d = float("inf")
+            for i in range(len(det_arr)):
+                a = det_arr[i]
+                b = det_arr[(i + 1) % len(det_arr)]
+                ab = b - a
+                den = float(np.dot(ab, ab))
+                t = 0.0 if den < 1e-12 else float(np.clip(np.dot(np.array([px, py]) - a, ab) / den, 0.0, 1.0))
+                q = a + t * ab
+                d = float(np.hypot(px - q[0], py - q[1]))
+                if d < best_d:
+                    best_d, best = d, q
+            if best is None or best_d > tol:
+                rejected += 1
+                continue
+            max_dist = max(max_dist, best_d)
+            q = [float(best[0]), float(best[1])]
+            if not snapped or float(np.hypot(q[0] - snapped[-1][0], q[1] - snapped[-1][1])) > 0.35:
+                snapped.append(q)
+        if len(snapped) > 1 and float(np.hypot(snapped[0][0] - snapped[-1][0], snapped[0][1] - snapped[-1][1])) <= 0.35:
+            snapped.pop()
+        det_area = abs(polygon_signed_area(det))
+        diag = {"used": False, "provided": len(points_mm), "snapped": len(snapped), "rejected": rejected, "max_snap_mm": round(max_dist, 3)}
+        if len(snapped) < 5 or rejected > max(2, len(points_mm) // 4):
+            diag["reason"] = "too few points within 1.4 mm of deterministic outline"
+            return False, diag
+        poly = normalize_outline_mm(snapped)
+        if len(poly) < 4 or not polygon_is_simple(poly):
+            diag["reason"] = "snapped polygon invalid"
+            return False, diag
+        ratio = abs(polygon_signed_area(poly)) / max(1e-9, det_area)
+        diag["area_ratio"] = round(ratio, 3)
+        if not (0.80 <= ratio <= 1.12):
+            diag["reason"] = "snapped polygon area differs too much"
+            return False, diag
+        # Accept as a validated refinement of the deterministic outline.
+        view["outline_mm"] = poly
+        view["outline_source"] = "llm_hint+contour_snap"
+        diag["used"] = True
+        self._sync_shared_outline(view)
+        return True, diag
+
+    # -- top/bottom fusion, preprocessing and guidance -----------------------
+
+    def views_for_role(self, role: str) -> list[dict[str, Any]]:
+        return [v for v in self.views if v.get("role") == role]
+
+    def plan_views(self) -> list[dict[str, Any]]:
+        return [v for v in self.views if v.get("role") in PLAN_ROLES]
+
+    def _view_quality_score(self, view: dict[str, Any] | None) -> float:
+        if not view:
+            return 0.0
+        q = (view.get("metrics") or {}).get("view_quality") or {}
+        score = float(q.get("overall", 0.0) or 0.0)
+        if score <= 0.0:
+            sharp = float((view.get("metrics") or {}).get("sharpness", 0.0) or 0.0)
+            score = min(1.0, sharp / 1000.0) * 0.5
+        return max(0.0, min(1.0, score))
+
+    def _best_plan_view(self, role: str) -> dict[str, Any] | None:
+        views = self.views_for_role(role)
+        if not views:
+            return None
+        valid = [v for v in views if v.get("plane_image") and Path(v["plane_image"]).is_file()]
+        pool = valid or views
+        return max(pool, key=lambda v: (self._view_quality_score(v), 1 if v.get("processed") else 0))
+
+    def plan_alignment(self) -> str:
+        """Transform mapping bottom-view local coordinates into the top view frame."""
+        for role in ("top", "bottom"):
+            for v in self.views_for_role(role):
+                align = v.get("plan_alignment")
+                if align in PLAN_TRANSFORMS:
+                    return str(align)
+                fuse = (v.get("metrics") or {}).get("outline_fusion") or {}
+                align = fuse.get("alignment")
+                if align in PLAN_TRANSFORMS:
+                    return str(align)
+        return "flipx"
+
+    def _alignment_bonus(self, top: dict[str, Any], bottom: dict[str, Any], local_w: float, local_h: float) -> dict[str, float]:
+        """Disambiguate near-symmetric silhouettes using holes and detected parts (all plan views)."""
+        bonus = {m: 0.0 for m in PLAN_TRANSFORMS}
+        top_top = top or {}
+        top_views = self.views_for_role("top") or [top_top]
+        bottom_views = self.views_for_role("bottom") or [bottom]
+        top_holes = [
+            h for v in top_views for h in ((v.get("board") or {}).get("holes") or []) if isinstance(h, dict)
+        ]
+        bot_holes = [
+            h for v in bottom_views for h in ((v.get("board") or {}).get("holes") or []) if isinstance(h, dict)
+        ]
+
+        def _box(f: dict[str, Any]) -> tuple[float, float, float, float]:
+            x, y = float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0))
+            return x, y, x + float(f.get("w_mm", 0.0)), y + float(f.get("h_mm", 0.0))
+
+        top_feats = [f for v in top_views for f in (v.get("features") or []) if isinstance(f, dict)]
+        bot_feats = [f for v in bottom_views for f in (v.get("features") or []) if isinstance(f, dict)]
+        for mode in PLAN_TRANSFORMS:
+            if top_holes and bot_holes:
+                mapped_h = transform_plan_points(
+                    [[float(h.get("x_mm", 0.0)), float(h.get("y_mm", 0.0))] for h in bot_holes], mode, local_w, local_h
+                )
+                matched = 0
+                for h in top_holes:
+                    hx, hy = float(h.get("x_mm", 0.0)), float(h.get("y_mm", 0.0))
+                    best = min((math.hypot(hx - mx, hy - my) for mx, my in mapped_h), default=1e9)
+                    if best <= 2.5:
+                        matched += 1
+                bonus[mode] += 0.30 * (matched / max(1, len(top_holes)))
+            if top_feats and bot_feats:
+                mapped_b = transform_plan_boxes(bot_feats, mode, local_w, local_h)
+                overlaps: list[float] = []
+                for b in mapped_b:
+                    bx0, by0, bx1, by1 = _box(b)
+                    b_area = max(1e-6, (bx1 - bx0) * (by1 - by0))
+                    best_iou = 0.0
+                    for a in top_feats:
+                        ax0, ay0, ax1, ay1 = _box(a)
+                        ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+                        ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+                        inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+                        if inter <= 0:
+                            continue
+                        a_area = max(1e-6, (ax1 - ax0) * (ay1 - ay0))
+                        iou = inter / max(1e-9, a_area + b_area - inter)
+                        best_iou = max(best_iou, iou)
+                    if best_iou >= 0.15:
+                        overlaps.append(best_iou)
+                if overlaps:
+                    bonus[mode] += 0.18 * (sum(overlaps) / len(overlaps))
+        return bonus
+
+    def _choose_plan_alignment(
+        self, top: dict[str, Any], bottom: dict[str, Any], local_w: float, local_h: float,
+        top_rgb: np.ndarray, bot_rgb: np.ndarray,
+    ) -> str:
+        mt = _solder_mask(top_rgb)
+        mb = _solder_mask(bot_rgb)
+        if np.mean(mb > 0) < 0.05 or np.mean(mt > 0) < 0.05:
+            return "flipx"
+        info = top.get("image_px") or [top_rgb.shape[1], top_rgb.shape[0]]
+        ppm = float(info[0]) / max(1e-6, local_w) if info else 20.0
+        bonus = self._alignment_bonus(top, bottom, local_w, local_h)
+        _pm, mode, _score = _align_partner_mask(mt, mb, ppm, alignment_bonus=bonus)
+        return mode
+
+    def _component_boxes_in_frame(self, frame_role: str, mode: str) -> list[dict[str, Any]]:
+        """All detected part boxes from every plan view mapped into top or bottom local frame."""
+        W, D = self.width_mm, self.depth_mm
+        top_views = self.views_for_role("top")
+        bottom_views = self.views_for_role("bottom")
+        boxes: list[dict[str, Any]] = []
+        for role, views in (("top", top_views), ("bottom", bottom_views)):
+            for v in views:
+                transform = "same"
+                if role != frame_role:
+                    transform = mode
+                mapped = transform_plan_boxes(v.get("features") or [], transform, W, D)
+                prefix = f"{v['id']}:" if len(views) > 1 else ""
+                for f in mapped:
+                    boxes.append({
+                        "id": f"{prefix}{f.get('id', '')}",
+                        "label": f.get("label", ""),
+                        "kind": f.get("kind", ""),
+                        "side": role,
+                        "view_id": v["id"],
+                        "x0": float(f.get("x_mm", 0.0)),
+                        "y0": float(f.get("y_mm", 0.0)),
+                        "x1": float(f.get("x_mm", 0.0)) + float(f.get("w_mm", 0.0)),
+                        "y1": float(f.get("y_mm", 0.0)) + float(f.get("h_mm", 0.0)),
+                    })
+        return boxes
+
+    @staticmethod
+    def _raster_polygon(poly: Sequence[Sequence[float]], W: float, D: float, width_px: int, height_px: int) -> np.ndarray:
+        mask = np.zeros((height_px, width_px), dtype=np.uint8)
+        if len(poly) < 3 or width_px < 2 or height_px < 2:
+            return mask
+        pts = [[float(x) / max(1e-6, W) * width_px, float(y) / max(1e-6, D) * height_px] for x, y in poly]
+        cv2.fillPoly(mask, [np.round(np.asarray(pts)).astype(np.int32)], 255)
+        return mask
+
+    def _sync_plan_outline_to_all(
+        self,
+        top_poly: Sequence[Sequence[float]],
+        *,
+        source: str,
+        mode: str,
+        top_exists: bool,
+        metrics_extra: dict[str, Any] | None = None,
+        res: dict[str, Any] | None = None,
+        primary_view_id: str | None = None,
+    ) -> None:
+        W, D = self.width_mm, self.depth_mm
+        plan_views = [v for v in self.plan_views() if v.get("plane_image") and Path(v["plane_image"]).is_file()]
+        if not plan_views:
+            return
+        shared = len(plan_views) > 1
+        top_poly_norm = normalize_outline_mm(top_poly)
+        if len(top_poly_norm) < 3:
+            return
+        for v in plan_views:
+            role = v["role"]
+            local = transform_plan_points(top_poly_norm, mode, W, D) if (role == "bottom" and top_exists) else top_poly_norm
+            poly = normalize_polygon_mm(local, W, D, margin_mm=OUTLINE_EDIT_MARGIN_MM)
+            v["outline_mm"] = poly
+            self._store_outline_measurements(v, poly)
+            v["outline_source"] = source
+            v["shared_outline"] = shared
+            v["plan_alignment"] = mode
+            v["status"] = "shared_outline" if shared else ("manual_outline" if source == "manual_edit" else "ok")
+            fusion = {
+                "fused": source == "fused_top_bottom",
+                "partner": (metrics_extra or {}).get("partner"),
+                "alignment": mode,
+                "selected_candidate": (metrics_extra or {}).get("selected"),
+                "selection_reason": (metrics_extra or {}).get("selection_reason"),
+                "source_view_id": primary_view_id,
+                "components_considered": (metrics_extra or {}).get("components_considered", 0),
+                "cutout_components": (metrics_extra or {}).get("cutout_components") or [],
+                "component_fill": (metrics_extra or {}).get("component_fill") or [],
+                "cutout_snap": (metrics_extra or {}).get("cutout_snap") or [],
+                "candidates": (metrics_extra or {}).get("candidates") or {},
+                "llm_suggestion": (metrics_extra or {}).get("llm_suggestion"),
+            }
+            m = dict(v.get("metrics") or {})
+            m.update({
+                "outline_vertices": len(poly),
+                "outline_concave": (res or {}).get("concave_count", m.get("outline_concave")),
+                "outline_area_ratio": (res or {}).get("area_ratio", m.get("outline_area_ratio")),
+                "outline_method": (res or {}).get("method", m.get("outline_method")),
+                "outline_fusion": fusion,
+            })
+            v["metrics"] = m
+            board = v.get("board")
+            if isinstance(board, dict):
+                board.update({
+                    "outline_kind": "polygon",
+                    "outline_mm": poly,
+                    "outline_area_ratio": (res or {}).get("area_ratio", board.get("outline_area_ratio")),
+                    "outline_vertices": len(poly),
+                    "outline_concave_count": (res or {}).get("concave_count", board.get("outline_concave_count")),
+                    "outline_source": source,
+                })
+            v["plan_alignment"] = mode
+
+    def _merge_plan_holes(self, mode: str, top_exists: bool) -> None:
+        """Merge mounting holes detected on top and bottom into all plan views."""
+        W, D = self.width_mm, self.depth_mm
+        plan_views = [v for v in self.plan_views() if v.get("board")]
+        if not plan_views:
+            return
+        collected: list[dict[str, Any]] = []
+        for v in plan_views:
+            role = v["role"]
+            for h in (v.get("board") or {}).get("holes") or []:
+                try:
+                    x, y = float(h.get("x_mm", 0.0)), float(h.get("y_mm", 0.0))
+                    dia = float(h.get("diameter_mm", 0.0))
+                except (TypeError, ValueError):
+                    continue
+                if role == "bottom" and top_exists:
+                    mapped = transform_plan_points([[x, y]], mode, W, D)[0]
+                    x, y = float(mapped[0]), float(mapped[1])
+                collected.append({**dict(h), "_top_x": x, "_top_y": y, "_from_role": role, "_from_view": v["id"], "_dia": dia})
+        if not collected:
+            return
+        clusters: list[list[dict[str, Any]]] = []
+        for item in collected:
+            placed = False
+            for group in clusters:
+                ref = group[0]
+                if math.hypot(item["_top_x"] - ref["_top_x"], item["_top_y"] - ref["_top_y"]) <= 1.6:
+                    # Prefer matching diameter within 1.5 mm; otherwise a separate hole.
+                    if abs(item["_dia"] - ref["_dia"]) <= 1.8 or min(item["_dia"], ref["_dia"]) <= 1.2:
+                        group.append(item)
+                        placed = True
+                        break
+            if not placed:
+                clusters.append([item])
+        merged: list[dict[str, Any]] = []
+        for i, group in enumerate(clusters, start=1):
+            group_sorted = sorted(
+                group,
+                key=lambda it: (
+                    1 if str(it.get("source", "")) in ("manual", "edited") else 0,
+                    float(it.get("confidence", 0.0) or 0.0),
+                    1 if it.get("_from_role") == "top" else 0,
+                ),
+                reverse=True,
+            )
+            rep = dict(group_sorted[0])
+            rep["id"] = rep.get("id") or f"H{i}"
+            rep["x_mm"] = round(float(rep["_top_x"]), 4)
+            rep["y_mm"] = round(float(rep["_top_y"]), 4)
+            rep["diameter_mm"] = round(float(rep["_dia"]), 4)
+            rep["sources"] = [
+                {"view_id": it.get("_from_view"), "role": it.get("_from_role"), "id": it.get("id"), "source": it.get("source")}
+                for it in group
+            ]
+            rep["detected_on_both_sides"] = len({it.get("_from_role") for it in group}) > 1
+            for key in ("_top_x", "_top_y", "_from_role", "_from_view", "_dia"):
+                rep.pop(key, None)
+            merged.append(rep)
+        for v in plan_views:
+            role = v["role"]
+            out = []
+            for h in merged:
+                g = dict(h)
+                if role == "bottom" and top_exists:
+                    mapped = transform_plan_points([[float(h["x_mm"]), float(h["y_mm"])]], mode, W, D)[0]
+                    g["x_mm"], g["y_mm"] = round(mapped[0], 4), round(mapped[1], 4)
+                out.append(g)
+            if isinstance(v.get("board"), dict):
+                v["board"]["holes"] = out
+            v.setdefault("metrics", {})["holes"] = len(out)
+
+    def _sync_shared_outline(self, view: dict[str, Any]) -> None:
+        if view["role"] not in PLAN_ROLES:
+            return
+        W, D = self.width_mm, self.depth_mm
+        mode = self.plan_alignment()
+        top_exists = bool([v for v in self.views_for_role("top") if v.get("plane_image") and Path(v["plane_image"]).is_file()])
+        poly = [[float(p[0]), float(p[1])] for p in (view.get("outline_mm") or [])]
+        if len(poly) < 3:
+            return
+        canonical = transform_plan_points(poly, mode, W, D) if (view["role"] == "bottom" and top_exists) else poly
+        self._sync_plan_outline_to_all(
+            canonical,
+            source=str(view.get("outline_source") or "manual_edit"),
+            mode=mode,
+            top_exists=top_exists,
+            primary_view_id=view["id"],
+            res={
+                "concave_count": (view.get("metrics") or {}).get("outline_concave"),
+                "area_ratio": (view.get("metrics") or {}).get("outline_area_ratio"),
+                "method": (view.get("metrics") or {}).get("outline_method"),
+            },
+        )
+
+    def _fuse_plan_outlines(self) -> None:
+        W, D = self.width_mm, self.depth_mm
+        valid_plan = [v for v in self.plan_views() if v.get("plane_image") and Path(v["plane_image"]).is_file()]
+        if not valid_plan:
+            return
+        # Never throw away a human-edited outline during reprocessing; keep all
+        # plan views synchronized through the active mirror transform.
+        for v in valid_plan:
+            if str(v.get("outline_source")) == "manual_edit":
+                self._sync_shared_outline(v)
+                return
+        top_views = [v for v in valid_plan if v["role"] == "top"]
+        bottom_views = [v for v in valid_plan if v["role"] == "bottom"]
+        top = max(top_views, key=self._view_quality_score) if top_views else None
+        bottom = max(bottom_views, key=self._view_quality_score) if bottom_views else None
+        top_rgb = np.asarray(Image.open(top["plane_image"]).convert("RGB"), dtype=np.uint8) if top else None
+        bot_rgb = np.asarray(Image.open(bottom["plane_image"]).convert("RGB"), dtype=np.uint8) if bottom else None
+        top_exists = top is not None
+        mode = self._choose_plan_alignment(top, bottom, W, D, top_rgb, bot_rgb) if (top and bottom) else ("same" if not top_exists else "flipx")
+        if not top_exists:
+            # Bottom is the only (or best valid) plan view; canonical frame = bottom local.
+            mode = "same"
+        # Reference raster frame for scoring/sync (top frame when a top view exists).
+        if top_rgb is not None:
+            ref_h, ref_w = top_rgb.shape[:2]
+            sx, sy = (float(v) for v in ((top.get("board") or {}).get("rectified_px_per_mm") or [20.0, 20.0]))
+        else:
+            ref_h, ref_w = bot_rgb.shape[:2]
+            sx, sy = (float(v) for v in ((bottom.get("board") or {}).get("rectified_px_per_mm") or [20.0, 20.0]))
+
+        boxes_top = self._component_boxes_in_frame("top", mode)
+        boxes_bottom = self._component_boxes_in_frame("bottom", mode)
+        llm_votes: list[str] = []
+        for v in valid_plan:
+            s = str(v.get("llm_outline_candidate") or "").strip().lower()
+            if s in ("top", "bottom", "both", "combined"):
+                llm_votes.append("combined" if s in ("both", "combined") else s)
+        llm_suggestion = max(set(llm_votes), key=llm_votes.count) if llm_votes else None
+
+        candidates: dict[str, dict[str, Any]] = {}
+        if top_rgb is not None:
+            try:
+                res_top = detect_board_polygon(top_rgb, W, D, sx, sy, component_boxes_mm=boxes_top)
+            except Exception:
+                res_top = None
+            if res_top:
+                candidates["top"] = {
+                    "res": res_top, "poly_top": res_top["polygon_mm"], "frame": "top",
+                    "view_id": top["id"], "source": "auto_detail",
+                }
+        if bot_rgb is not None:
+            b_sx, b_sy = (float(v) for v in ((bottom.get("board") or {}).get("rectified_px_per_mm") or [20.0, 20.0]))
+            try:
+                res_bot = detect_board_polygon(bot_rgb, W, D, b_sx, b_sy, component_boxes_mm=boxes_bottom)
+            except Exception:
+                res_bot = None
+            if res_bot:
+                mapped = res_bot["polygon_mm"]
+                if top_exists:
+                    mapped = normalize_outline_mm(transform_plan_points(mapped, mode, W, D))
+                candidates["bottom"] = {
+                    "res": res_bot, "poly_top": mapped, "frame": "bottom_local" if not top_exists else "top",
+                    "view_id": bottom["id"], "source": "candidate_bottom",
+                }
+        if top_rgb is not None and bot_rgb is not None:
+            try:
+                res_both = detect_board_polygon(
+                    top_rgb, W, D, sx, sy,
+                    partner_image_rgb=bot_rgb, partner_align=mode,
+                    component_boxes_mm=boxes_top,
+                )
+            except Exception:
+                res_both = None
+            if res_both:
+                candidates["combined"] = {
+                    "res": res_both, "poly_top": res_both["polygon_mm"], "frame": "top",
+                    "view_id": top["id"], "source": "fused_top_bottom",
+                }
+        if not candidates:
+            return
+
+        # Score each candidate against the visible solder masks of BOTH sides,
+        # weighted by each plan view's deterministic quality (cleanliness/
+        # sharpness/visibility). This lets the graphics pipeline pick top-only,
+        # bottom-only or the combined outline instead of always trusting top.
+        mask_top = _solder_mask(top_rgb) > 0 if top_rgb is not None else None
+        mask_bot = _solder_mask(bot_rgb) > 0 if bot_rgb is not None else None
+        if mask_top is not None and mask_top.shape != (ref_h, ref_w):
+            mask_top = cv2.resize(mask_top.astype(np.uint8), (ref_w, ref_h), interpolation=cv2.INTER_NEAREST) > 0
+        if mask_bot is not None and mask_bot.shape != (ref_h, ref_w):
+            raw_b = cv2.resize(mask_bot.astype(np.uint8), (ref_w, ref_h), interpolation=cv2.INTER_NEAREST)
+            mask_bot = raw_b > 0
+            if top_exists:
+                mask_bot = transform_plan_mask(mask_bot.astype(np.uint8) * 255, mode) > 0
+        elif mask_bot is not None and top_exists:
+            mask_bot = transform_plan_mask(mask_bot.astype(np.uint8) * 255, mode) > 0
+        w_top = max(0.05, self._view_quality_score(top)) if mask_top is not None else 0.0
+        w_bot = max(0.05, self._view_quality_score(bottom)) if mask_bot is not None else 0.0
+        if w_top + w_bot <= 0:
+            w_top = 1.0
+
+        def _score_poly(poly: Sequence[Sequence[float]], candidate_name: str) -> dict[str, Any]:
+            pm = self._raster_polygon(poly, W, D, ref_w, ref_h) > 0
+            poly_area = max(1.0, float(pm.sum()))
+            total = 0.0
+            wsum = 0.0
+            per: dict[str, Any] = {}
+            for name, m, weight in (("top", mask_top, w_top), ("bottom", mask_bot, w_bot)):
+                if m is None or weight <= 0:
+                    continue
+                inter = float((m & pm).sum())
+                recall = inter / max(1.0, float(m.sum()))
+                precision = inter / poly_area
+                iou = inter / max(1.0, float((m | pm).sum()))
+                score = 0.60 * recall + 0.25 * precision + 0.15 * iou
+                per[name] = {
+                    "recall": round(recall, 4), "precision": round(precision, 4),
+                    "iou": round(iou, 4), "weight": round(weight, 4),
+                }
+                total += weight * score
+                wsum += weight
+            score = total / max(1e-9, wsum)
+            return {"score": round(score, 4), "by_side": per}
+
+        for name, cand in candidates.items():
+            cand.update(_score_poly(cand["poly_top"], name))
+        best_name = max(candidates, key=lambda n: candidates[n]["score"])
+        # When both sides contribute a valid fused candidate, prefer combining
+        # unless one single side is clearly better (avoids losing cross-side
+        # occlusion filling on near-ties).
+        reason = "quality"
+        if "combined" in candidates and best_name != "combined":
+            if candidates["combined"]["score"] >= candidates[best_name]["score"] - 0.025:
+                best_name = "combined"
+                reason = "quality_combined"
+        # LLM candidate preference / semantic hint: accepted only when the
+        # suggested candidate is competitive with the deterministic best;
+        # otherwise the graphics pipeline wins.
+        if llm_suggestion and llm_suggestion in candidates:
+            if candidates[llm_suggestion]["score"] >= candidates[best_name]["score"] - 0.10:
+                if llm_suggestion != best_name:
+                    reason = "llm_hint"
+                best_name = llm_suggestion
+            else:
+                reason = "quality_over_llm"
+        chosen = candidates[best_name]
+        res = chosen["res"]
+        top_poly = chosen["poly_top"]
+        source = "fused_top_bottom" if best_name == "combined" else ("candidate_bottom" if best_name == "bottom" else "auto_detail")
+        primary_view = bottom if best_name == "bottom" else top
+        if best_name == "combined":
+            partner = bottom
+        elif best_name == "bottom":
+            partner = top
+        elif best_name == "top":
+            partner = bottom
+        metrics_extra = {
+            "selected": best_name,
+            "selection_reason": reason,
+            "partner": partner["id"] if partner is not None else None,
+            "components_considered": len(boxes_top if top_rgb is not None else boxes_bottom),
+            "cutout_components": res.get("cutout_components") or [],
+            "component_fill": res.get("component_fill") or [],
+            "cutout_snap": res.get("cutout_snap") or [],
+            "candidates": {
+                name: {
+                    "score": c["score"], "view_id": c["view_id"], "by_side": c["by_side"],
+                    "vertex_count": (c["res"] or {}).get("vertex_count"),
+                    "area_ratio": (c["res"] or {}).get("area_ratio"),
+                }
+                for name, c in candidates.items()
+            },
+            "llm_suggestion": llm_suggestion,
+        }
+        self._sync_plan_outline_to_all(
+            top_poly,
+            source=source,
+            mode=mode,
+            top_exists=top_exists,
+            metrics_extra=metrics_extra,
+            res=res,
+            primary_view_id=primary_view["id"] if primary_view is not None else None,
+        )
+        self._merge_plan_holes(mode, top_exists)
+
+    @staticmethod
+    def _llm_frame_mm(view: dict[str, Any], local_w: float, local_h: float) -> tuple[float, float, float, float]:
+        """Plane-mm frame covered by the LLM input image (including overhang pad)."""
+        origin = view.get("llm_origin_mm") or []
+        size = view.get("llm_size_mm") or []
+        try:
+            if len(origin) == 2 and len(size) == 2:
+                ox, oy = float(origin[0]), float(origin[1])
+                sw, sh = float(size[0]), float(size[1])
+                if sw > 0.2 and sh > 0.2:
+                    return ox, oy, sw, sh
+        except (TypeError, ValueError):
+            pass
+        return 0.0, 0.0, float(local_w), float(local_h)
+
+    def _build_llm_inputs(self) -> None:
+        """Create cleaned plane images for the VLM, including overhang margin.
+
+        Plan views use the same padded rectified photo shown in Parts & holes
+        (PLANE_PAD_MM around the PCB edge) so connectors that protrude outside
+        the PCB outline remain visible to the model instead of being cropped at
+        the detected board edge.  Side views keep their silhouette crop.
+        """
+        for v in self.views:
+            role = str(v.get("role", ""))
+            plane_img = v.get("plane_image") or ""
+            padded = v.get("padded_plane_image") or ""
+            origin = v.get("padded_origin_mm") or []
+            size = v.get("padded_size_mm") or []
+            use_padded = (
+                role in PLAN_ROLES
+                and bool(padded)
+                and Path(padded).is_file()
+                and len(origin) == 2
+                and len(size) == 2
+            )
+            src_img = padded if use_padded else plane_img
+            if not src_img or not Path(src_img).is_file():
+                continue
+            try:
+                img = np.asarray(Image.open(src_img).convert("RGB"), dtype=np.uint8)
+            except OSError:
+                continue
+            h, w = img.shape[:2]
+            local_w, local_h = plane_dims(role, self.width_mm, self.depth_mm, self.height_mm)
+            clean = img.copy()
+            if use_padded:
+                ox, oy = float(origin[0]), float(origin[1])
+                sw, sh = float(size[0]), float(size[1])
+                # Keep the padded photo intact (including overhanging USB
+                # sockets); only very far exterior is left untouched.
+                v["llm_origin_mm"] = [round(ox, 3), round(oy, 3)]
+                v["llm_size_mm"] = [round(sw, 3), round(sh, 3)]
+            else:
+                outline = v.get("outline_mm") or []
+                if len(outline) >= 3:
+                    poly = np.round(np.asarray([[float(x) / local_w * w, float(y) / local_h * h] for x, y in outline])).astype(np.int32)
+                    mask = np.zeros((h, w), dtype=np.uint8)
+                    cv2.fillPoly(mask, [poly], 255)
+                    bg = np.full_like(clean, (238, 238, 234))
+                    clean = np.where(mask[..., None] > 0, clean, bg)
+                v["llm_origin_mm"] = [0.0, 0.0]
+                v["llm_size_mm"] = [round(float(local_w), 3), round(float(local_h), 3)]
+            out_dir = self.dir / "views" / v["id"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            llm_path = out_dir / "llm_input.jpg"
+            Image.fromarray(clean).save(llm_path, quality=94)
+            clean_path = out_dir / "clean.png"
+            Image.fromarray(clean).save(clean_path)
+            v["llm_input"] = str(llm_path)
+            v["clean_image"] = str(clean_path)
+            # Whole LLM canvas maps to llm_origin_mm/llm_size_mm.  The script
+            # manifest uses content_norm=[0,0,1,1] so overhang boxes are not
+            # clipped to the board content rectangle.
+            v["llm_content_norm"] = [0.0, 0.0, 1.0, 1.0]
+            v["llm_padded"] = bool(use_padded)
+            # Quality diagnostics for guidance.
+            gray = cv2.cvtColor(clean, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            sharp = float(cv2.Laplacian(gray, cv2.CV_32F).var()) if gray.size else 0.0
+            v["preprocess"] = {
+                "cleaned": True,
+                "clean_image": str(clean_path),
+                "llm_input": str(llm_path),
+                "size_px": [int(w), int(h)],
+                "sharpness": round(sharp, 1),
+                "ruler": True,
+                "padded": bool(use_padded),
+                "frame_mm": [round(float(x), 3) for x in (v["llm_origin_mm"][0], v["llm_origin_mm"][1], v["llm_size_mm"][0], v["llm_size_mm"][1])],
+            }
+            v["metrics"] = {**(v.get("metrics") or {}), "sharpness": round(sharp, 1)}
+
+    def compute_guidance(self) -> list[dict[str, Any]]:
+        """Deterministic + hint-driven suggestions for missing/better input."""
+        notes: list[dict[str, Any]] = []
+        roles = {v["role"] for v in self.views}
+        if not self.views:
+            self.guidance = [{"code": "no_photos", "severity": "info", "message": "Import top/bottom/front/right photos of the same board to start.", "action": "add_photos", "roles": []}]
+            return self.guidance
+        if "top" not in roles:
+            notes.append({"code": "missing_top", "severity": "warn", "message": "Add a top-down PCB photo or set a photo to Top.", "action": "add_photos", "roles": ["top"]})
+        if "top" in roles and "bottom" not in roles:
+            notes.append({"code": "missing_bottom", "severity": "warn", "message": "Add a bottom photo to share and fuse the outline.", "action": "add_photos", "roles": ["bottom"]})
+        for need in ("front", "right"):
+            if need not in roles:
+                notes.append({"code": f"missing_{need}", "severity": "info", "message": f"Add a {need} side photo to set connector cutouts.", "action": "add_photos", "roles": [need]})
+        for v in self.views:
+            if v.get("status", "").startswith("review_outline") or v.get("method") == "rectangle_fallback" or v.get("method") == "llm_bbox_fallback":
+                notes.append({"code": "weak_outline", "severity": "warn", "view_id": v["id"], "message": f"{v['role']} outline confidence is low; open Outline and adjust points or replace the photo.", "action": "edit_outline", "roles": [v["role"]]})
+            sharp = float((v.get("metrics") or {}).get("sharpness") or 0.0)
+            if v["role"] in PLAN_ROLES and 0 < sharp < 40.0:
+                notes.append({"code": "blurry_photo", "severity": "warn", "view_id": v["id"], "message": f"{v['role']} photo looks soft; a sharper/closer photo will improve corner tracing.", "action": "replace_photo", "roles": [v["role"]]})
+            if v.get("llm_role") and v.get("llm_role") != v.get("role"):
+                notes.append({"code": "role_review", "severity": "info", "view_id": v["id"], "message": f"AI suggested {v['llm_role']} for {v['name']}; kept {v['role']}.", "action": "assign_role", "roles": [v.get("role")]})
+            if v.get("role") == "top":
+                a = int((v.get("metrics") or {}).get("outline_vertices") or len(v.get("outline_mm") or []))
+                if a and a < 8:
+                    notes.append({"code": "simple_outline", "severity": "info", "view_id": v["id"], "message": f"Top outline has {a} corners; inspect cut corners in Outline or add a sharper top photo.", "action": "edit_outline", "roles": ["top"]})
+                if not self.top_connectors():
+                    notes.append({"code": "no_connectors", "severity": "warn", "view_id": v["id"], "message": "No connectors detected on Top; run AI hints or add one in Parts & holes.", "action": "edit_features", "roles": ["top"]})
+            ign = (v.get("hints") or {}).get("ignored_elements")
+            if isinstance(ign, list) and ign:
+                notes.append({"code": "llm_filtered", "severity": "info", "view_id": v["id"], "message": f"AI ignored unrelated items on {v['role']}: {', '.join(str(x) for x in ign[:4])}.", "action": "none", "roles": [v["role"]]})
+        if not any((v.get("hints") or {}) for v in self.views):
+            notes.append({"code": "llm_hints_missing", "severity": "info", "message": "Run AI hints to label parts and hide unrelated items.", "action": "run_llm", "roles": []})
+        self.guidance = notes[:8]
+        return self.guidance
+
+    # -- joint top/bottom part assembly ---------------------------------------
+
+    @staticmethod
+    def _is_connector_feature(f: dict[str, Any]) -> bool:
+        lab = str(f.get("label", "")).lower()
+        return str(f.get("kind")) == "connector" or "usb" in lab or "jst" in lab
+
+    def joint_parts(self, *, include_disabled: bool = False) -> list[dict[str, Any]]:
+        """All detected parts from every top/bottom plan view in one physical frame.
+
+        Bottom-view coordinates are mapped through the measured alignment into
+        the top physical frame.  Detections are clustered across views:
+        - duplicate detections from multiple photos of the same plane are merged
+          (best-quality/confirmed box wins);
+        - the same physical component visible from both sides is merged even if
+          one side mislabels it (e.g. bottom view calls a USB-A connector a
+          "Shielded part") — an edge connector footprint dominates a mismatched
+          counterpart box;
+        - distinct double-sided parts with incompatible labels/kinds stay
+          separate.
+        """
+        W, D = self.width_mm, self.depth_mm
+        mode = self.plan_alignment()
+        plan_views = [v for v in self.views if v.get("role") in PLAN_ROLES]
+        role_counts = {r: sum(1 for v in plan_views if v.get("role") == r) for r in PLAN_ROLES}
+        items: list[dict[str, Any]] = []
+        for v in plan_views:
+            role = v["role"]
+            transform = "same" if role == "top" else mode
+            for f in v.get("features") or []:
+                if not isinstance(f, dict):
+                    continue
+                g = dict(f)
+                g["side"] = role
+                g["view_id"] = v["id"]
+                g["view_role"] = role
+                g["local_id"] = str(f.get("id", ""))
+                g["local_rect_mm"] = [
+                    float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0)),
+                    float(f.get("w_mm", 0.0)), float(f.get("h_mm", 0.0)),
+                ]
+                mapped = transform_plan_boxes([g], transform, W, D)[0]
+                g["x_mm"], g["y_mm"] = float(mapped["x_mm"]), float(mapped["y_mm"])
+                g["w_mm"], g["h_mm"] = float(mapped["w_mm"]), float(mapped["h_mm"])
+                g["physical_rect_mm"] = [g["x_mm"], g["y_mm"], g["w_mm"], g["h_mm"]]
+                g["member_key"] = f"{v['id']}:{f.get('id', '')}"
+                g["disabled"] = bool(f.get("disabled"))
+                prefix = f"{role}:{v['id']}:" if role_counts.get(role, 0) > 1 else f"{role}:"
+                g["id"] = f"{prefix}{f.get('id', '')}"
+                items.append(g)
+        if not items:
+            return []
+        split_pairs = {frozenset(pair) for pair in self.manual_splits if len(pair) >= 2}
+
+        def _box(f: dict[str, Any]) -> tuple[float, float, float, float]:
+            x, y = float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0))
+            return x, y, x + float(f.get("w_mm", 0.0)), y + float(f.get("h_mm", 0.0))
+
+        def _overlap(a: dict[str, Any], b: dict[str, Any]) -> tuple[float, float, float, float]:
+            ax0, ay0, ax1, ay1 = _box(a)
+            bx0, by0, bx1, by1 = _box(b)
+            ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+            ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+            inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+            area_a = max(1e-6, (ax1 - ax0) * (ay1 - ay0))
+            area_b = max(1e-6, (bx1 - bx0) * (by1 - by0))
+            if inter <= 0:
+                return 0.0, 0.0, 0.0, max(area_a, area_b) / min(area_a, area_b)
+            iou = inter / max(1e-9, area_a + area_b - inter)
+            min_ov = inter / min(area_a, area_b)
+            ratio = max(area_a, area_b) / min(area_a, area_b)
+            return iou, min_ov, inter, ratio
+
+        def _label_key(f: dict[str, Any]) -> str:
+            return " ".join(str(f.get("label", "")).lower().replace("_", " ").replace("-", " ").split())
+
+        def _kinds_compatible(a: dict[str, Any], b: dict[str, Any]) -> bool:
+            ka, kb = str(a.get("kind", "")), str(b.get("kind", ""))
+            if ka == kb:
+                return True
+            la, lb = _label_key(a), _label_key(b)
+            return bool(la and lb and (la in lb or lb in la))
+
+        def _compat(a: dict[str, Any], b: dict[str, Any]) -> tuple[bool, float]:
+            if a.get("view_id") == b.get("view_id"):
+                return False, 0.0
+            if frozenset((a.get("member_key"), b.get("member_key"))) in split_pairs:
+                return False, 0.0
+            iou, min_ov, _inter, ratio = _overlap(a, b)
+            ca, cb = self._is_connector_feature(a), self._is_connector_feature(b)
+            sa, sb = a.get("side"), b.get("side")
+            if sa == sb:
+                # Same plane photographed multiple times: overlap is same part.
+                if iou >= 0.28 or (min_ov >= 0.55 and ratio <= 2.2):
+                    label_bonus = 0.08 if _label_key(a) == _label_key(b) else 0.0
+                    return True, max(iou, min_ov * 0.85) + label_bonus
+                return False, 0.0
+            # Cross-side (top <-> bottom).
+            if ca and cb:
+                if iou >= 0.25 or min_ov >= 0.50:
+                    return True, max(iou, min_ov * 0.85) + 0.20
+                return False, 0.0
+            if ca or cb:
+                # A connector shell seen from the underside is often detected as
+                # a larger generic/shielded blob; merge when the overlap is strong.
+                if iou >= 0.28 or (min_ov >= 0.50 and ratio <= 2.6):
+                    return True, max(iou, min_ov * 0.80) + 0.15
+                return False, 0.0
+            if _kinds_compatible(a, b):
+                if iou >= 0.35 or min_ov >= 0.60:
+                    return True, max(iou, min_ov * 0.85) + 0.10
+            return False, 0.0
+
+        n = len(items)
+        parent = list(range(n))
+
+        def find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        pairs: list[tuple[float, int, int]] = []
+        for i in range(n):
+            for j in range(i + 1, n):
+                ok, score = _compat(items[i], items[j])
+                if ok:
+                    pairs.append((score, i, j))
+        pairs.sort(reverse=True)
+        for score, i, j in pairs:
+            ri, rj = find(i), find(j)
+            if ri != rj:
+                parent[rj] = ri
+        # Manual joins are explicit user links and take precedence over
+        # automatic overlap/label matching (including across top/bottom/side
+        # assignments).  Unknown keys are ignored so stale links are harmless.
+        index_by_key = {str(it.get("member_key")): i for i, it in enumerate(items)}
+        manual_groups: list[set[str]] = []
+        for group in self.manual_joins:
+            keys = [k for k in group if k in index_by_key]
+            if len(keys) < 2:
+                continue
+            manual_groups.append(set(keys))
+            first = index_by_key[keys[0]]
+            for k in keys[1:]:
+                ri, rj = find(first), find(index_by_key[k])
+                if ri != rj:
+                    parent[rj] = ri
+        groups: dict[int, list[dict[str, Any]]] = {}
+        for i, item in enumerate(items):
+            groups.setdefault(find(i), []).append(item)
+
+        merged_parts: list[dict[str, Any]] = []
+        for group in groups.values():
+            has_conn = any(self._is_connector_feature(m) for m in group)
+
+            def _rep_key(m: dict[str, Any]) -> tuple:
+                view = None
+                try:
+                    view = self.view(str(m.get("view_id")))
+                except KeyError:
+                    pass
+                return (
+                    1 if m.get("confirmed") else 0,
+                    (1 if self._is_connector_feature(m) else 0) if has_conn else 0,
+                    1 if m.get("side") == "top" else 0,
+                    round(float(m.get("confidence", 0.0) or 0.0), 3),
+                    round(self._view_quality_score(view), 3),
+                )
+
+            ordered = sorted(group, key=_rep_key, reverse=True)
+            rep = dict(ordered[0])
+            others = ordered[1:]
+            if has_conn:
+                conn_labels = [str(m.get("label", "")) for m in group if self._is_connector_feature(m) and str(m.get("label", ""))]
+                labels_conn = [lab for lab in conn_labels if lab]
+                if labels_conn:
+                    # Pick the most specific connector label (e.g. USB-C / micro-USB
+                    # over plain USB-C), but never a generic non-connector label.
+                    best_label = max(labels_conn, key=len)
+                    rep["label"] = best_label
+                rep["kind"] = "connector"
+                rep["color"] = KIND_COLORS["connector"]
+            rep["seen_from_both_sides"] = len({m.get("side") for m in group}) > 1
+            rep["disabled"] = all(bool(m.get("disabled")) for m in group)
+            rep["seen_in_views"] = sorted({str(m.get("view_id")) for m in group})
+            rep["paired_side_ids"] = [m["id"] for m in others]
+            rep["member_count"] = len(group)
+            rep["member_labels"] = sorted({str(m.get("label", "")) for m in group if m.get("label")})
+            member_keys = [str(m.get("member_key")) for m in ordered if m.get("member_key")]
+            rep["member_keys"] = member_keys
+            rep["member_views"] = sorted({str(m.get("view_id")) for m in ordered})
+            rep["manual_joined"] = any(len(set(member_keys) & mg) >= 2 for mg in manual_groups)
+            # Side-view features explicitly linked/assigned to this physical part.
+            assigned = []
+            member_set = set(member_keys)
+            for sv in self.views:
+                if sv.get("role") not in SIDE_ROLES:
+                    continue
+                for sf in sv.get("features") or []:
+                    src = str(sf.get("assigned_from") or "")
+                    src_list = sf.get("source_part_keys") or []
+                    if (src and src in member_set) or (src_list and set(src_list) & member_set) or (
+                        sf.get("projected_from") and sf.get("projected_from") == rep.get("id")
+                    ):
+                        assigned.append({"view_id": sv["id"], "role": sv["role"], "feature_id": sf.get("id"), "source": sf.get("source")})
+            if assigned:
+                rep["assigned_side_views"] = assigned
+            if include_disabled or not rep.get("disabled"):
+                merged_parts.append(rep)
+        merged_parts.sort(key=lambda f: (0 if f.get("side") == "top" else 1, float(f.get("y_mm", 0.0)), float(f.get("x_mm", 0.0))))
+        return merged_parts
+
+    def all_connectors(self) -> list[dict[str, Any]]:
+        return [f for f in self.joint_parts() if self._is_connector_feature(f)]
+
+    # -- connector projection to side planes --------------------------------
+
+    def top_connectors(self) -> list[dict[str, Any]]:
+        top = self.top_view()
+        if not top:
+            return []
+        out = []
+        for f in top.get("features") or []:
+            if f.get("disabled"):
+                continue
+            if str(f.get("kind")) == "connector" or "usb" in str(f.get("label", "")).lower() or "jst" in str(f.get("label", "")).lower():
+                out.append(f)
+        return out
+
+    def set_part_wall(self, member_keys: Sequence[str], wall: str | None) -> None:
+        """Override (or clear) the side wall a physical component is assigned to."""
+        if wall is not None and wall not in SIDE_ROLES:
+            raise ValueError("wall must be front/back/left/right or None")
+        changed = False
+        for key in member_keys:
+            k = str(key)
+            if wall is None:
+                if k in self.part_walls:
+                    self.part_walls.pop(k, None)
+                    changed = True
+            elif self.part_walls.get(k) != wall:
+                self.part_walls[k] = wall
+                changed = True
+        if changed:
+            self.project_cutouts()
+            self.save()
+
+    def _wall_for_part(self, part: dict[str, Any]) -> str:
+        member_keys = [str(k) for k in (part.get("member_keys") or [])]
+        for key in member_keys:
+            wall = self.part_walls.get(key)
+            if wall in SIDE_ROLES:
+                return str(wall)
+        return _wall_for_connector(part, self.width_mm, self.depth_mm)
+
+    def project_cutouts(self) -> None:
+        # Use all physical connectors (top side plus bottom-only connectors
+        # from the joint top/bottom assembly) so both sides generate wall cutouts.
+        conns = [c for c in self.joint_parts() if self._is_connector_feature(c) or any(str(k) in self.part_walls for k in (c.get("member_keys") or []))]
+        z_ref = max(0.0, min(self.height_mm, self.board_top_z_mm))
+        for v in self.views:
+            role = v["role"]
+            if role in PLAN_ROLES:
+                continue
+            local_w, local_h = plane_dims(role, self.width_mm, self.depth_mm, self.height_mm)
+            kept: list[dict[str, Any]] = []
+            for f in v.get("features") or []:
+                src = str(f.get("source") or "")
+                if src == "projected" and not f.get("confirmed"):
+                    # Auto-projected cutouts are regenerated below; manually
+                    # confirmed ones and assigned features are kept.
+                    continue
+                kept.append(f)
+
+            def _linked(f: dict[str, Any], c: dict[str, Any]) -> bool:
+                if str(f.get("projected_from") or "") == str(c.get("id") or ""):
+                    return True
+                keys = {str(k) for k in (c.get("member_keys") or [])}
+                if str(f.get("assigned_from") or "") in keys:
+                    return True
+                if keys & {str(k) for k in (f.get("source_part_keys") or [])}:
+                    return True
+                return False
+
+            projected: list[dict[str, Any]] = []
+            for c in conns:
+                if self._wall_for_part(c) != role:
+                    continue
+                if any(_linked(f, c) for f in kept if not f.get("disabled")):
+                    # Keep an existing manual/confirmed or explicitly assigned
+                    # cutout instead of creating a duplicate.
+                    continue
+                x0, y0 = float(c["x_mm"]), float(c["y_mm"])
+                w, d = float(c["w_mm"]), float(c["h_mm"])
+                if role == "front":
+                    cx, cw = x0, w
+                elif role == "back":
+                    cx, cw = self.width_mm - (x0 + w), w
+                elif role == "right":
+                    cx, cw = y0, d
+                else:  # left
+                    cx, cw = self.depth_mm - (y0 + d), d
+                conn_side = str(c.get("side", "top"))
+                cy, ch = self._side_vertical_rect(float(c.get("height_mm", 6.0) or 6.0), conn_side, local_h)
+                bottom_z = 0.0 if conn_side == "bottom" else z_ref
+                cx = max(0.0, min(local_w - 0.2, cx))
+                cw = max(0.2, min(cw, local_w - cx))
+                n = self._next_feature_num()
+                projected.append(
+                    {
+                        "id": f"F{n}",
+                        "n": n,
+                        "kind": "connector",
+                        "label": f"{c.get('label', 'Connector')} cutout",
+                        "x_mm": round(cx, 3),
+                        "y_mm": round(cy, 3),
+                        "w_mm": round(cw, 3),
+                        "h_mm": round(ch, 3),
+                        "height_mm": round(ch, 3),
+                        "z_mm": round(bottom_z, 3),
+                        "confidence": float(c.get("confidence", 0.5)),
+                        "source": "projected",
+                        "confirmed": False,
+                        "color": str(c.get("color") or KIND_COLORS.get("connector", "#f97316")),
+                        "projected_from": c.get("id"),
+                        "source_part_keys": [str(k) for k in (c.get("member_keys") or [])],
+                        "wall": role,
+                        "side": conn_side,
+                    }
+                )
+            v["features"] = kept + projected
+
+    def rebuild_geometry(
+        self,
+        *,
+        width_mm: float | None = None,
+        depth_mm: float | None = None,
+        height_mm: float | None = None,
+        board_top_z_mm: float | None = None,
+        board_thickness_mm: float | None = None,
+    ) -> None:
+        old_w, old_d = self.width_mm, self.depth_mm
+        manual_plan: tuple[dict[str, Any], list[list[float]], str, bool] | None = None
+        manual_views = [
+            v for v in self.plan_views()
+            if str(v.get("outline_source")) == "manual_edit"
+            and len(v.get("outline_mm") or []) >= 3
+            and v.get("plane_image") and Path(v["plane_image"]).is_file()
+        ]
+        if manual_views:
+            chosen = next((v for v in manual_views if v.get("role") == "top"), manual_views[0])
+            mode = self.plan_alignment()
+            top_exists = bool([x for x in self.views_for_role("top") if x.get("plane_image") and Path(x["plane_image"]).is_file()])
+            poly = [[float(p[0]), float(p[1])] for p in chosen["outline_mm"]]
+            canonical = transform_plan_points(poly, mode, old_w, old_d) if (chosen.get("role") == "bottom" and top_exists) else poly
+            manual_plan = (chosen, canonical, mode, top_exists)
+        if width_mm is not None:
+            self.width_mm = float(width_mm)
+        if depth_mm is not None:
+            self.depth_mm = float(depth_mm)
+        if height_mm is not None:
+            self.height_mm = float(height_mm)
+        if board_top_z_mm is not None:
+            self.board_top_z_mm = max(0.0, float(board_top_z_mm))
+        if board_thickness_mm is not None:
+            self.board_thickness_mm = max(0.2, float(board_thickness_mm))
+        # Reprocess all views from source with new dimensions (plan first so
+        # side roles/heights can be matched against the processed connectors).
+        self.process_all(force=True)
+        if manual_plan is not None:
+            chosen, canonical, _mode, _top_exists = manual_plan
+            # Board width/depth define the final outline extents. Manual points
+            # (including earlier margin overhangs) are refit to the requested
+            # board frame instead of keeping a proportionally larger span.
+            fitted = fit_outline_to_board(canonical, self.width_mm, self.depth_mm)
+            mode = self.plan_alignment()
+            top_exists = bool([x for x in self.views_for_role("top") if x.get("plane_image") and Path(x["plane_image"]).is_file()])
+            res = {
+                "concave_count": (chosen.get("metrics") or {}).get("outline_concave"),
+                "area_ratio": (chosen.get("metrics") or {}).get("outline_area_ratio"),
+                "method": (chosen.get("metrics") or {}).get("outline_method"),
+            }
+            self._sync_plan_outline_to_all(
+                fitted, source="manual_edit", mode=mode, top_exists=top_exists,
+                res=res, primary_view_id=chosen.get("id"),
+            )
+            self._build_llm_inputs()
+            self.compute_guidance()
+            self.save()
+
+    # -- export --------------------------------------------------------------
+
+    def export_all(self, out_dir: str | Path | None = None) -> dict[str, Any]:
+        out = Path(out_dir) if out_dir else self.dir / "export"
+        out.mkdir(parents=True, exist_ok=True)
+        planes_dir = out / "planes"
+        planes_dir.mkdir(parents=True, exist_ok=True)
+        self.project_cutouts()
+        self.save()
+        files: dict[str, Any] = {"project_json": "", "planes": {}, "ports": "", "obj": ""}
+        project_path = out / "project.json"
+        project_path.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        files["project_json"] = str(project_path)
+        role_counts: dict[str, int] = {}
+        for v in self.views:
+            role_counts[v["role"]] = role_counts.get(v["role"], 0) + 1
+        for v in self.views:
+            role = v["role"]
+            stem = f"{role}_{v['id']}"
+            view_export = view_export_copy(v, self.width_mm, self.depth_mm, self.height_mm)
+            svg = export_plane_svg(view_export, planes_dir / f"{stem}.svg")
+            dxf = export_plane_dxf(view_export, planes_dir / f"{stem}.dxf")
+            # Preserve the historical role key when there is one photo per plane;
+            # with several photos of the same plane use unique role_viewid keys
+            # so none overwrite another.
+            key = role if role_counts.get(role, 0) == 1 else f"{role}_{v['id']}"
+            files["planes"][key] = {
+                "role": role, "view_id": v["id"], "svg": str(svg), "dxf": str(dxf),
+                "features": len(v.get("features") or []), "outline_points": len(v.get("outline_mm") or []),
+            }
+        ports = build_ports_export(self)
+        ports_path = out / "ports.json"
+        ports_path.write_text(json.dumps(ports, indent=2) + "\n", encoding="utf-8")
+        files["ports"] = str(ports_path)
+        obj = export_project_obj(self, out / "enclosure_project.obj")
+        files["obj"] = str(obj)
+        (out / "index.json").write_text(json.dumps(files, indent=2) + "\n", encoding="utf-8")
+        return files
+
+
+# ---------------------------------------------------------------------------
+# Exports
+# ---------------------------------------------------------------------------
+
+
+def _frame_export(report_view: dict[str, Any], W: float, D: float, H: float) -> tuple[float, float]:
+    role = report_view.get("role", "top")
+    return plane_dims(role, W, D, H)
+
+
+def export_plane_svg(view: dict[str, Any], path: str | Path) -> Path:
+    from xml.sax.saxutils import escape
+
+    if "local_w_mm" not in view or "local_h_mm" not in view:
+        raise ValueError("view needs local_w_mm/local_h_mm; use project.export_all()")
+
+    def attr(value: Any) -> str:
+        return escape(str(value), {'"': "&quot;", "'": "&apos;"})
+
+    local_w, local_h = float(view["local_w_mm"]), float(view["local_h_mm"])
+    outline = view.get("outline_mm") or rectangle_outline(local_w, local_h)
+    holes = (view.get("board") or {}).get("holes") or []
+    features = [f for f in (view.get("features") or []) if isinstance(f, dict) and not f.get("disabled")]
+    # Include overhanging parts/connectors in the SVG sheet bounds so they are
+    # not clipped out of the vector export.
+    xs = [0.0, local_w] + [float(p[0]) for p in outline]
+    ys = [0.0, local_h] + [float(p[1]) for p in outline]
+    for f in features:
+        try:
+            x, y, w, h = float(f["x_mm"]), float(f["y_mm"]), float(f["w_mm"]), float(f["h_mm"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        xs.extend([x, x + w])
+        ys.extend([y, y + h])
+    for hole in holes:
+        try:
+            cx, cy, r = float(hole.get("x_mm", 0.0)), float(hole.get("y_mm", 0.0)), float(hole.get("diameter_mm", 0.0)) / 2.0
+        except (TypeError, ValueError):
+            continue
+        xs.extend([cx - r, cx + r])
+        ys.extend([cy - r, cy + r])
+    min_x, max_x = min(xs) - 1.0, max(xs) + 1.0
+    min_y, max_y = min(ys) - 1.0, max(ys) + 1.0
+    vw, vh = max(1e-6, max_x - min_x), max(1e-6, max_y - min_y)
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{vw:.3f}mm" height="{vh:.3f}mm" viewBox="{min_x:.3f} {min_y:.3f} {vw:.3f} {vh:.3f}" version="1.1">',
+        f"  <title>Plane {escape(str(view.get('role', 'plane')))} ({escape(str(view.get('name', '')))})</title>",
+        f'  <g id="OUTLINE" fill="none" stroke="#16a34a" stroke-width="0.2">',
+    ]
+    pts = " ".join(f"{float(x):.4f},{float(y):.4f}" for x, y in outline)
+    lines.append(f'    <polygon id="plane-outline" points="{pts}"/>')
+    lines.append("  </g>")
+    if holes:
+        lines.append('  <g id="HOLES" fill="none" stroke="#dc2626" stroke-width="0.15">')
+        for hole in holes:
+            hid = attr(hole.get("id", "H"))
+            cx, cy = float(hole.get("x_mm", 0.0)), float(hole.get("y_mm", 0.0))
+            r = float(hole.get("diameter_mm", 0.0)) / 2.0
+            lines.append(f'    <circle id="{hid}" cx="{cx:.4f}" cy="{cy:.4f}" r="{r:.4f}"><title>{hid} D={float(hole.get("diameter_mm", 0.0)):.2f} mm</title></circle>')
+        lines.append("  </g>")
+    lines.append('  <g id="CONNECTORS" fill="none" stroke-width="0.15">')
+    for f in features:
+        if str(f.get("kind")) != "connector":
+            continue
+        fid = attr(f.get("id", "F"))
+        color = attr(f.get("color") or "#f97316")
+        x, y, w, h = float(f["x_mm"]), float(f["y_mm"]), float(f["w_mm"]), float(f["h_mm"])
+        lines.append(
+            f'    <rect id="{fid}" x="{x:.4f}" y="{y:.4f}" width="{w:.4f}" height="{h:.4f}" stroke="{color}">'
+            f'<title>{escape(str(f.get("label", "")))} ({escape(str(f.get("kind", "")))}) '
+            f'{w:.2f} x {h:.2f} mm, H={float(f.get("height_mm", 0.0)):.2f} mm, source={escape(str(f.get("source", "")))}</title></rect>'
+        )
+        cx, cy = x + w / 2.0, y + h / 2.0
+        lines.append(f'    <circle id="{fid}-center" cx="{cx:.4f}" cy="{cy:.4f}" r="0.25" fill="none" stroke="#fde68a" stroke-width="0.08"/>')
+    lines.append("  </g>")
+    lines.append('  <g id="FEATURES" fill="none" stroke-width="0.15">')
+    for f in features:
+        if str(f.get("kind")) == "connector":
+            continue
+        fid = attr(f.get("id", "F"))
+        color = attr(f.get("color") or "#a78bfa")
+        x, y, w, h = float(f["x_mm"]), float(f["y_mm"]), float(f["w_mm"]), float(f["h_mm"])
+        lines.append(
+            f'    <rect id="{fid}" x="{x:.4f}" y="{y:.4f}" width="{w:.4f}" height="{h:.4f}" stroke="{color}">'
+            f'<title>{escape(str(f.get("label", "")))} ({escape(str(f.get("kind", "")))}) '
+            f'{w:.2f} x {h:.2f} mm, H={float(f.get("height_mm", 0.0)):.2f} mm, source={escape(str(f.get("source", "")))}</title></rect>'
+        )
+        cx, cy = x + w / 2.0, y + h / 2.0
+        lines.append(f'    <circle id="{fid}-center" cx="{cx:.4f}" cy="{cy:.4f}" r="0.25" fill="none" stroke="#fde68a" stroke-width="0.08"/>')
+    lines.append("  </g>")
+    lines.append('  <g id="LABELS" fill="#0f172a" font-family="sans-serif" font-size="0.9">')
+    for f in features:
+        try:
+            x, y = float(f["x_mm"]), float(f["y_mm"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        label = escape((str(f.get("id", "")) + " " + str(f.get("label", ""))).strip()[:28])
+        lines.append(f'    <text x="{x + 0.4:.3f}" y="{max(0.8, y - 0.35):.3f}">{label}</text>')
+    lines.append("  </g>")
+    lines.append("</svg>")
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out
+
+
+def export_plane_dxf(view: dict[str, Any], path: str | Path) -> Path:
+    if "local_w_mm" not in view or "local_h_mm" not in view:
+        raise ValueError("view needs local_w_mm/local_h_mm; use project.export_all()")
+    import ezdxf
+
+    local_w, local_h = float(view["local_w_mm"]), float(view["local_h_mm"])
+    outline = view.get("outline_mm") or rectangle_outline(local_w, local_h)
+    doc = ezdxf.new("R2010", setup=True)
+    doc.units = ezdxf.units.MM
+    doc.header["$INSUNITS"] = 4
+    doc.header["$MEASUREMENT"] = 1
+    for name, color in (("OUTLINE", 3), ("FEATURES", 30), ("CONNECTORS", 1), ("LABELS", 7), ("HOLES", 1)):
+        if name not in doc.layers:
+            doc.layers.add(name, color=color)
+    msp = doc.modelspace()
+    # Plane y-down -> DXF y-up.
+    dxf_outline = [(float(x), local_h - float(y)) for x, y in outline]
+    msp.add_lwpolyline(dxf_outline, close=True, dxfattribs={"layer": "OUTLINE"})
+    for hole in (view.get("board") or {}).get("holes") or []:
+        r = float(hole.get("diameter_mm", 0.0)) / 2.0
+        if r > 0:
+            msp.add_circle(
+                (float(hole.get("x_mm", 0.0)), local_h - float(hole.get("y_mm", 0.0))),
+                r,
+                dxfattribs={"layer": "HOLES"},
+            )
+    for f in view.get("features") or []:
+        if not isinstance(f, dict) or f.get("disabled"):
+            continue
+        x, y, w, h = float(f["x_mm"]), float(f["y_mm"]), float(f["w_mm"]), float(f["h_mm"])
+        layer = "CONNECTORS" if str(f.get("kind")) == "connector" else "FEATURES"
+        pts = [(x, local_h - y), (x + w, local_h - y), (x + w, local_h - (y + h)), (x, local_h - (y + h))]
+        msp.add_lwpolyline(pts, close=True, dxfattribs={"layer": layer})
+        msp.add_text(
+            f"{f.get('id', 'F')} {f.get('label', '')} H{float(f.get('height_mm', 0.0)):.1f}",
+            height=max(0.35, min(1.0, h * 0.25)),
+            dxfattribs={"layer": "LABELS", "insert": (x, local_h - y + 0.25)},
+        )
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    doc.saveas(out)
+    return out
+
+
+def _wall_for_connector(conn: dict[str, Any], width_mm: float, depth_mm: float) -> str:
+    x, y = float(conn["x_mm"]), float(conn["y_mm"])
+    w, d = float(conn["w_mm"]), float(conn["h_mm"])
+    dists = {
+        "front": y,  # top edge in the top view (y=0)
+        "back": depth_mm - (y + d),
+        "left": x,
+        "right": width_mm - (x + w),
+    }
+    # Tie-break shared corner edges by the larger contact length along that wall.
+    contact = {"front": w, "back": w, "left": d, "right": d}
+    return min(dists.items(), key=lambda kv: (round(kv[1], 3), -contact[kv[0]]))[0]
+
+
+def build_ports_export(project: PlaneProject) -> dict[str, Any]:
+    """Top-view connector positions + wall cutout rectangles for enclosure holes."""
+    ports = []
+    for c in project.all_connectors():
+        x, y, w, d = float(c["x_mm"]), float(c["y_mm"]), float(c["w_mm"]), float(c["h_mm"])
+        height = float(c.get("height_mm", 6.0) or 6.0)
+        wall = project._wall_for_part(c)
+        side = str(c.get("side", "top"))
+        port = {
+            "id": str(c.get("id", "")),
+            "label": str(c.get("label", "Connector")),
+            "kind": str(c.get("kind", "connector")),
+            "side": side,
+            "top_center_mm": [round(x + w / 2.0, 3), round(y + d / 2.0, 3)],
+            "top_rect_mm": [round(x, 3), round(y, 3), round(w, 3), round(d, 3)],
+            "width_mm": round(w, 3),
+            "depth_mm": round(d, 3),
+            "height_mm": round(height, 3),
+            "wall": wall,
+            "source": str(c.get("source", "cv")),
+            "confirmed": bool(c.get("confirmed", False)),
+            "seen_from_both_sides": bool(c.get("seen_from_both_sides", False)),
+            "note": (
+                "Horizontal position on the wall comes from the calibrated top-plane frame (bottom-view parts are mirrored into it); "
+                + ("vertical placement is board_top_z_mm (editable) plus height_mm." if side == "top"
+                   else "bottom-mounted connectors are anchored at the wall base.")
+            ),
+        }
+        # Matching projected cutouts on every side-plane photo of the wall.
+        wall_rects: list[dict[str, Any]] = []
+        member_keys = {str(k) for k in (c.get("member_keys") or [])}
+        for v in project.views:
+            if v["role"] != wall:
+                continue
+            for f in v.get("features") or []:
+                linked = (
+                    str(f.get("projected_from") or "") == str(c.get("id") or "")
+                    or str(f.get("assigned_from") or "") in member_keys
+                    or bool(member_keys & {str(k) for k in (f.get("source_part_keys") or [])})
+                )
+                if linked:
+                    rect = [round(float(f["x_mm"]), 3), round(float(f["y_mm"]), 3), round(float(f["w_mm"]), 3), round(float(f["h_mm"]), 3)]
+                    wall_rects.append({"view_id": v["id"], "view_name": v.get("name", ""), "rect_mm": rect})
+                    break
+        if not wall_rects:
+            # Backward-compatible label fallback for hand-edited features.
+            for v in project.views:
+                if v["role"] != wall:
+                    continue
+                for f in v.get("features") or []:
+                    if str(f.get("label", "")).startswith(str(c.get("label", ""))):
+                        rect = [round(float(f["x_mm"]), 3), round(float(f["y_mm"]), 3), round(float(f["w_mm"]), 3), round(float(f["h_mm"]), 3)]
+                        wall_rects.append({"view_id": v["id"], "view_name": v.get("name", ""), "rect_mm": rect})
+                        break
+        if wall_rects:
+            port["wall_rect_mm"] = wall_rects[0]["rect_mm"]
+            if len(wall_rects) > 1:
+                port["wall_rects_by_view"] = wall_rects
+            elif len([v for v in project.views if v["role"] == wall]) > 1:
+                port["wall_rects_by_view"] = wall_rects
+        ports.append(port)
+    return {
+        "schema": "pcbrebuild.enclosure_ports.v1",
+        "units": "mm",
+        "board_mm": {"width": project.width_mm, "depth": project.depth_mm, "height": project.height_mm},
+        "board_thickness_mm": project.board_thickness_mm,
+        "top_plane": "top-view local x/y (origin top-left, x right along width, y down along depth)",
+        "board_top_z_mm": project.board_top_z_mm,
+        "ports": ports,
+    }
+
+
+def _triangulate_polygon_2d(points: Sequence[Sequence[float]]) -> list[tuple[int, int, int]]:
+    """Ear-clip a simple polygon into triangles (handles concave board outlines)."""
+    n = len(points)
+    if n < 3:
+        return []
+    idx = list(range(n))
+    area = 0.0
+    for i in range(n):
+        x1, y1 = float(points[i][0]), float(points[i][1])
+        x2, y2 = float(points[(i + 1) % n][0]), float(points[(i + 1) % n][1])
+        area += x1 * y2 - x2 * y1
+    if area < 0:
+        idx.reverse()
+
+    def cross(a: int, b: int, c: int) -> float:
+        ax, ay = float(points[a][0]), float(points[a][1])
+        bx, by = float(points[b][0]), float(points[b][1])
+        cx, cy = float(points[c][0]), float(points[c][1])
+        return (bx - ax) * (cy - by) - (by - ay) * (cx - bx)
+
+    def point_in_tri(p: int, a: int, b: int, c: int) -> bool:
+        d1 = cross(a, b, p)
+        d2 = cross(b, c, p)
+        d3 = cross(c, a, p)
+        has_neg = (d1 < -1e-9) or (d2 < -1e-9) or (d3 < -1e-9)
+        has_pos = (d1 > 1e-9) or (d2 > 1e-9) or (d3 > 1e-9)
+        return not (has_neg and has_pos)
+
+    tris: list[tuple[int, int, int]] = []
+    guard = 0
+    while len(idx) > 3 and guard < 4 * n * n:
+        guard += 1
+        ear = False
+        m = len(idx)
+        for k in range(m):
+            i0, i1, i2 = idx[(k - 1) % m], idx[k], idx[(k + 1) % m]
+            if cross(i0, i1, i2) <= 1e-10:
+                continue
+            if any(point_in_tri(j, i0, i1, i2) for j in idx if j not in (i0, i1, i2)):
+                continue
+            tris.append((i0, i1, i2))
+            idx.pop(k)
+            ear = True
+            break
+        if not ear:
+            break
+    if len(idx) == 3:
+        tris.append((idx[0], idx[1], idx[2]))
+    elif len(idx) > 3:
+        # Fallback fan for degenerate/self-touching input.
+        for k in range(1, len(idx) - 1):
+            tris.append((idx[0], idx[k], idx[k + 1]))
+    return tris
+
+
+def export_project_obj(project: PlaneProject, path: str | Path) -> Path:
+    """Write a 3D reference OBJ: PCB slab, extruded parts, holes and plane sheets.
+
+    Coordinates are millimetres, Z up, physical top-view frame (x right, y down
+    from board top-left).  The PCB slab spans ``board_top_z_mm - thickness`` ..
+    ``board_top_z_mm``; top parts sit above the top surface, bottom parts below
+    the bottom surface, and overhanging connectors keep their full footprint.
+    """
+    W, D, H = project.width_mm, project.depth_mm, project.height_mm
+    top_z = float(project.board_top_z_mm)
+    thick = max(0.2, float(project.board_thickness_mm))
+    bot_z = top_z - thick
+    top_view = project.top_view()
+    outline_top = (top_view or {}).get("outline_mm") or rectangle_outline(W, D)
+    parts = project.joint_parts()
+    lines: list[str] = [
+        "# PCB Rebuild multi-view enclosure assembly (millimetres, Z up)",
+        f"# board {W:g} x {D:g} mm; PCB slab thickness {thick:g} mm; top z {top_z:g}; enclosure reference height {H:g}",
+        "# groups: PCB_SLAB_TOP/BOTTOM/SIDE, PART_<side>_<id>, HOLE_<id>, PLANE_<role> reference sheets",
+        f"# slab z range: {bot_z:g} .. {top_z:g}",
+    ]
+    verts: list[tuple[float, float, float]] = []
+
+    def add_v(x: float, y: float, z: float) -> int:
+        verts.append((float(x), float(y), float(z)))
+        lines.append(f"v {float(x):.4f} {float(y):.4f} {float(z):.4f}")
+        return len(verts)
+
+    def add_face(*ids: int) -> None:
+        lines.append("f " + " ".join(str(i) for i in ids))
+
+    def add_polygon_surface(group: str, pts2: list[list[float]], map_fn) -> None:
+        lines.append(f"g {group}")
+        idx = []
+        for u, v in pts2:
+            x, y, z = map_fn(float(u), float(v))
+            idx.append(add_v(x, y, z))
+        for tri in _triangulate_polygon_2d(pts2):
+            add_face(idx[tri[0]], idx[tri[1]], idx[tri[2]])
+
+    def add_box(group: str, x: float, y: float, w: float, h: float, z0: float, z1: float, label: str = "") -> None:
+        if w <= 0.02 or h <= 0.02:
+            return
+        lines.append(f"g {group}")
+        if label:
+            lines.append(f"# {label}")
+        if abs(z1 - z0) < 1e-6:
+            quad = [(x, y, z0), (x + w, y, z0), (x + w, y + h, z0), (x, y + h, z0)]
+            ids = [add_v(*p) for p in quad]
+            add_face(*ids)
+            return
+        b = [add_v(x, y, z0), add_v(x + w, y, z0), add_v(x + w, y + h, z0), add_v(x, y + h, z0)]
+        t = [add_v(x, y, z1), add_v(x + w, y, z1), add_v(x + w, y + h, z1), add_v(x, y + h, z1)]
+        add_face(*t)
+        add_face(*reversed(b))
+        for i in range(4):
+            j = (i + 1) % 4
+            add_face(b[i], b[j], t[j], t[i])
+
+    # 1. PCB slab surfaces (concave outline triangulated) and side walls.
+    add_polygon_surface("PCB_SLAB_TOP", outline_top, lambda u, v: (u, v, top_z))
+    add_polygon_surface("PCB_SLAB_BOTTOM", outline_top, lambda u, v: (u, v, bot_z))
+    lines.append("g PCB_SLAB_SIDE")
+    n = len(outline_top)
+    for i in range(n):
+        j = (i + 1) % n
+        a, b = outline_top[i], outline_top[j]
+        ids = [
+            add_v(float(a[0]), float(a[1]), top_z),
+            add_v(float(b[0]), float(b[1]), top_z),
+            add_v(float(b[0]), float(b[1]), bot_z),
+            add_v(float(a[0]), float(a[1]), bot_z),
+        ]
+        add_face(*ids)
+
+    # 2. Extruded parts from both sides (physical top frame for both).
+    for part in parts:
+        try:
+            x, y = float(part.get("x_mm", 0.0)), float(part.get("y_mm", 0.0))
+            w, h = float(part.get("w_mm", 0.0)), float(part.get("h_mm", 0.0))
+            height = max(0.0, float(part.get("height_mm", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            continue
+        side = str(part.get("side", "top"))
+        kind = str(part.get("kind", "component"))
+        prefix = "CONNECTOR" if kind == "connector" else "PART"
+        pid = str(part.get("local_id") or part.get("id") or "P").replace(" ", "_")
+        if side == "bottom":
+            z0, z1 = bot_z - height, bot_z
+        else:
+            z0, z1 = top_z, top_z + height
+        add_box(
+            f"{prefix}_{side}_{pid}", x, y, w, h, z0, z1,
+            f"{part.get('label', '')} kind={kind} H={height:g} mm side={side}",
+        )
+
+    # 3. Mounting holes as reference rings on both slab surfaces.
+    for hole in ((top_view or {}).get("board") or {}).get("holes") or []:
+        try:
+            cx, cy, dia = float(hole["x_mm"]), float(hole["y_mm"]), float(hole["diameter_mm"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if dia <= 0:
+            continue
+        hid = str(hole.get("id", "H")).replace(" ", "_")
+        for tag, z in (("TOP", top_z), ("BOTTOM", bot_z)):
+            lines.append(f"g HOLE_{hid}_{tag}")
+            ids = []
+            for k in range(24):
+                ang = 2.0 * math.pi * k / 24.0
+                ids.append(add_v(cx + dia / 2.0 * math.cos(ang), cy + dia / 2.0 * math.sin(ang), z))
+            lines.append("l " + " ".join(str(i) for i in ids) + f" {ids[0]}")
+
+    # 4. Reference plane sheets from the orthographic views (cad import aid).
+    plan_mode = project.plan_alignment() if project.top_view() is not None else "same"
+
+    def face_map(role: str):
+        lw, lh = plane_dims(role, W, D, H)
+
+        def mapping(u: float, v: float) -> tuple[float, float, float]:
+            fu, fv = u / max(1e-6, lw), v / max(1e-6, lh)
+            if role == "top":
+                return fu * W, fv * D, top_z
+            if role == "bottom":
+                mapped = transform_plan_points([[u, v]], plan_mode, W, D)[0]
+                return mapped[0], mapped[1], bot_z
+            if role == "front":
+                return fu * W, 0.0, H * (1.0 - fv)
+            if role == "back":
+                # Back/left views are mirrored in local x by the wall
+                # projection convention (see project_cutouts/assign_part_to_view).
+                return (1.0 - fu) * W, D, H * (1.0 - fv)
+            if role == "left":
+                return 0.0, (1.0 - fu) * D, H * (1.0 - fv)
+            return W, fu * D, H * (1.0 - fv)
+
+        return mapping
+
+    for v in project.views:
+        role = v["role"]
+        if role not in ROLES:
+            continue
+        outline = v.get("outline_mm") or rectangle_outline(*plane_dims(role, W, D, H))
+        role_n = sum(1 for x in project.views if x.get("role") == role)
+        group = f"PLANE_{role}" if role_n == 1 else f"PLANE_{role}_{v.get('id', '')}"
+        add_polygon_surface(group, outline, face_map(role))
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out
+
+
+def view_export_copy(view: dict[str, Any], W: float, D: float, H: float) -> dict[str, Any]:
+    """Attach local plane dimensions expected by SVG/DXF exporters."""
+    out = dict(view)
+    out["local_w_mm"], out["local_h_mm"] = plane_dims(view.get("role", "top"), W, D, H)
+    out["features"] = [f for f in (view.get("features") or []) if isinstance(f, dict) and not f.get("disabled")]
+    return out

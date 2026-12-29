@@ -1,0 +1,2592 @@
+"""Multi-step PCB Rebuild project window.
+
+  1 Photos  -> import top/bottom/front/right/left/back photos
+  2 Analyze -> cleaned previews, auto/manual plane roles, LLM hints, checklist
+  3 Outline -> fused detailed top/bottom outline + editable side silhouettes,
+               FR4 thickness/dimensions
+  4 Parts & holes -> connector/part boxes, projected wall cutouts, PCB holes
+  5 Export  -> 3D/2D check, suggestions, folder of vector files for CAD
+
+Uses PlaneProject for processing and BoardCanvas / Plane3DWidget for editing
+and previews.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import time
+
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QKeySequence, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QCheckBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..plane_project import OUTLINE_EDIT_MARGIN_MM, PLANE_PAD_MM, PLAN_ROLES, ROLES, SIDE_ROLES, PlaneProject, measure_outline_mm, plane_dims
+from ..planes import ALLOWED_KINDS, OVERHANG_LIMIT_MM
+from .analysis_worker import AnalysisWorker, select_llm_views
+from .canvases import BoardCanvas, PreviewImageWidget
+from .view_state import ViewState
+from .state import HoleDraft
+from .theme import ACCENT, MUTED, repolish
+from .view3d import Plane3DWidget, ValidationView2D
+from .widgets import ZoomControls, make_button, make_label, make_separator
+
+STEP_LABELS = ["1 Photos", "2 Analyze", "3 Outline", "4 Parts & holes", "5 Export"]
+
+
+class ProjectWindow(QMainWindow):
+    """Single integrated project workspace (the main application window)."""
+
+    def __init__(self, work_root: str | Path, *, auto_llm: bool = True, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("PCB Rebuild")
+        self.resize(1480, 960)
+        self.setMinimumSize(1220, 780)
+        self.setAcceptDrops(True)
+        self.work_root = Path(work_root)
+        self.project = PlaneProject(self.work_root / "project")
+        self.auto_llm = bool(auto_llm) and os.environ.get("PCBREBUILD_DISABLE_AUTO_LLM") != "1"
+        self.step = 0
+        self._selected_view_id: str | None = None
+        self._preview_cleaned = True
+        self._edit_scope = "parts"
+        self._edit_view_id: str | None = None
+        self._outline_view_id: str | None = None
+        self._outline_adapter: ViewState | None = None
+        self._edit_adapter: ViewState | None = None
+        self._updating = False
+        self.export_result: dict[str, Any] = {}
+        self.last_llm_applied: dict[str, Any] | None = None
+        self._photo_selected_id: str | None = None
+        self._worker: AnalysisWorker | None = None
+        self._busy = False
+        self._spinner_index = 0
+        self._export_preview_mode = "3d"
+        self._thumb_cache: dict[tuple[str, int], QIcon] = {}
+        self._llm_script = Path()
+        self._llm_py = Path()
+        self._llm_root = Path.cwd()
+        self._llm_skip_note = ""
+        self._spinner_timer = QTimer(self)
+        self._spinner_timer.setInterval(110)
+        self._spinner_timer.timeout.connect(self._tick_spinner)
+        self._reload_project_from_disk()
+        self._build_ui()
+        self._connect()
+        self.go_step(0)
+        self._refresh_all()
+
+    # ------------------------------------------------------------------ UI --
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        rl = QVBoxLayout(root)
+        rl.setContentsMargins(16, 10, 16, 10)
+        rl.setSpacing(8)
+
+        # Header: brand + 5 step pills
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(make_label("PCB Rebuild", role="sectionTitle"))
+        head.addSpacing(12)
+        self.step_buttons: list[QPushButton] = []
+        for i, label in enumerate(STEP_LABELS):
+            btn = make_button(label, variant="ghost", size="small")
+            btn.setCheckable(True)
+            btn.setProperty("role", "scope")
+            btn.clicked.connect(lambda _c=False, idx=i: self._on_step_pill(idx))
+            head.addWidget(btn)
+            self.step_buttons.append(btn)
+        head.addStretch(1)
+        rl.addLayout(head)
+        rl.addWidget(make_separator())
+
+        self.stack = QStackedWidget()
+        rl.addWidget(self.stack, 1)
+        self.stack.addWidget(self._build_photos_page())
+        self.stack.addWidget(self._build_analyze_page())
+        self.stack.addWidget(self._build_outline_page())
+        self.stack.addWidget(self._build_parts_page())
+        self.stack.addWidget(self._build_export_page())
+
+        # Guidance strip + nav
+        self.guidance_label = make_label("", role="tiny", wrap=True)
+        rl.addWidget(self.guidance_label)
+        nav = QHBoxLayout()
+        nav.setSpacing(8)
+        self.back_btn = make_button("← Back", variant="ghost", size="small")
+        nav.addWidget(self.back_btn)
+        self.status_label = make_label("", role="status", wrap=True)
+        nav.addWidget(self.status_label, 1)
+        self.next_btn = make_button("Analyze photos →", variant="primary", size="big")
+        self.next_btn.setMinimumWidth(190)
+        nav.addWidget(self.next_btn)
+        rl.addLayout(nav)
+
+    def _build_photos_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 6, 0, 0)
+        lay.setSpacing(8)
+        drop = QFrame()
+        drop.setProperty("box", "hero")
+        dl = QHBoxLayout(drop)
+        dl.setContentsMargins(18, 12, 18, 12)
+        dl.setSpacing(10)
+        dl.addWidget(make_label("Drop board photos here", role="sectionTitle"))
+        dl.addWidget(make_label("Top, bottom and side photos of the same board.", role="tiny"), 1)
+        self.add_photos_btn = make_button("Browse photos…", variant="primary", size="big")
+        dl.addWidget(self.add_photos_btn)
+        lay.addWidget(drop)
+        body = QHBoxLayout()
+        body.setSpacing(10)
+        left = QFrame()
+        left.setProperty("card", True)
+        left.setFixedWidth(390)
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(10, 10, 10, 10)
+        ll.setSpacing(6)
+        ll.addWidget(make_label("Imported photos", role="cardTitle"))
+        self.photos_summary = make_label("No photos yet.", role="tiny")
+        ll.addWidget(self.photos_summary)
+        self.photos_list = QListWidget()
+        self.photos_list.setIconSize(QSize(76, 56))
+        self.photos_list.setSpacing(3)
+        ll.addWidget(self.photos_list, 1)
+        row = QHBoxLayout()
+        self.remove_photo_btn = make_button("Remove", variant="outline", size="small")
+        row.addWidget(self.remove_photo_btn)
+        row.addStretch(1)
+        ll.addLayout(row)
+        ll.addWidget(make_label("Photos stay on this computer.", role="tiny", wrap=True))
+        body.addWidget(left)
+        right = QFrame()
+        right.setProperty("card", True)
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(12, 10, 12, 10)
+        rl.setSpacing(6)
+        prow = QHBoxLayout()
+        self.photos_preview_title = make_label("Photo preview", role="sectionTitle")
+        prow.addWidget(self.photos_preview_title, 1)
+        prow.addWidget(make_label("View", role="tiny"))
+        self.photos_role_combo = QComboBox()
+        self.photos_role_combo.setMinimumWidth(128)
+        self.photos_role_combo.addItem("Auto", "unknown")
+        for r in ("top", "bottom", "front", "back", "left", "right"):
+            self.photos_role_combo.addItem(r.capitalize(), r)
+        prow.addWidget(self.photos_role_combo)
+        rl.addLayout(prow)
+        orow = QHBoxLayout()
+        orow.addWidget(make_label("Rotate", role="tiny"))
+        self.photos_rotate_combo = QComboBox()
+        for r in (0, 90, 180, 270):
+            self.photos_rotate_combo.addItem(f"{r}°", r)
+        orow.addWidget(self.photos_rotate_combo)
+        self.photos_flip_check = QCheckBox("Flip H")
+        orow.addWidget(self.photos_flip_check)
+        orow.addStretch(1)
+        rl.addLayout(orow)
+        self.photos_preview = PreviewImageWidget()
+        self.photos_preview.setMinimumHeight(300)
+        rl.addWidget(self.photos_preview, 1)
+        self.photos_quality_label = make_label("Select a photo to preview it.", role="tiny", wrap=True)
+        self.photos_quality_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        rl.addWidget(self.photos_quality_label)
+        body.addWidget(right, 1)
+        lay.addLayout(body, 1)
+        return page
+
+    def _build_analyze_page(self) -> QWidget:
+        page = QWidget()
+        lay = QHBoxLayout(page)
+        lay.setContentsMargins(0, 6, 0, 0)
+        lay.setSpacing(10)
+        left = QFrame()
+        left.setProperty("card", True)
+        left.setFixedWidth(290)
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(10, 10, 10, 10)
+        ll.addWidget(make_label("Photos", role="cardTitle"))
+        self.analyze_list = QListWidget()
+        ll.addWidget(self.analyze_list, 1)
+        self.analyze_remove_btn = make_button("Remove", variant="ghost", size="small")
+        ll.addWidget(self.analyze_remove_btn)
+        ll.addWidget(make_label("View", role="tiny"))
+        self.role_combo = QComboBox()
+        for r in ROLES:
+            self.role_combo.addItem(r.capitalize(), r)
+        ll.addWidget(self.role_combo)
+        row = QHBoxLayout()
+        self.rotate_combo = QComboBox()
+        for r in (0, 90, 180, 270):
+            self.rotate_combo.addItem(f"{r}°", r)
+        row.addWidget(self.rotate_combo)
+        self.flip_check = QCheckBox("Flip H")
+        row.addWidget(self.flip_check)
+        ll.addLayout(row)
+        self.apply_role_btn = make_button("Apply", variant="outline", size="small")
+        ll.addWidget(self.apply_role_btn)
+        ll.addWidget(make_separator())
+        ll.addWidget(make_label("AI hints (optional)", role="cardTitle"))
+        self.run_llm_btn = make_button("Run AI hints", variant="ghost", size="small")
+        self.run_llm_btn.setToolTip("Names parts and hides unrelated objects. Geometry is not changed automatically.")
+        ll.addWidget(self.run_llm_btn)
+        self.import_hints_btn = make_button("Import hints…", variant="ghost", size="small")
+        self.import_hints_btn.setToolTip("Load saved AI hints from a JSON file.")
+        ll.addWidget(self.import_hints_btn)
+        self.llm_include_side_check = QCheckBox("Also analyze side views")
+        self.llm_include_side_check.setToolTip("Off by default; side views add time and usually add little.")
+        ll.addWidget(self.llm_include_side_check)
+        self.ai_hint_note = make_label("", role="tiny", wrap=True)
+        ll.addWidget(self.ai_hint_note)
+        lay.addWidget(left)
+        center = QFrame()
+        center.setProperty("card", True)
+        cl = QVBoxLayout(center)
+        cl.setContentsMargins(10, 10, 10, 10)
+        cl.setSpacing(6)
+        self.analysis_panel = QFrame()
+        self.analysis_panel.setProperty("box", "canvasWrap")
+        ap = QVBoxLayout(self.analysis_panel)
+        ap.setContentsMargins(10, 8, 10, 8)
+        ap.setSpacing(4)
+        ar = QHBoxLayout()
+        self.analysis_spinner = make_label("◐", role="sectionTitle")
+        self.analysis_spinner.setFixedWidth(24)
+        ar.addWidget(self.analysis_spinner)
+        self.analysis_progress_title = make_label("Analyzing…", role="cardTitle")
+        ar.addWidget(self.analysis_progress_title, 1)
+        self.analysis_cancel_btn = make_button("Cancel", variant="outline", size="small")
+        ar.addWidget(self.analysis_cancel_btn)
+        ap.addLayout(ar)
+        self.analysis_progress_label = make_label("Preparing…", role="tiny", wrap=True)
+        ap.addWidget(self.analysis_progress_label)
+        self.analysis_bar = QProgressBar()
+        self.analysis_bar.setRange(0, 0)
+        self.analysis_bar.setTextVisible(False)
+        self.analysis_bar.setFixedHeight(6)
+        ap.addWidget(self.analysis_bar)
+        self.analysis_panel.hide()
+        cl.addWidget(self.analysis_panel)
+        prow = QHBoxLayout()
+        self.analyze_title = make_label("", role="sectionTitle")
+        prow.addWidget(self.analyze_title, 1)
+        self.cleaned_btn = make_button("Cleaned", variant="outline", size="small")
+        self.original_btn = make_button("Original", variant="ghost", size="small")
+        for b in (self.cleaned_btn, self.original_btn):
+            b.setCheckable(True)
+            prow.addWidget(b)
+        cl.addLayout(prow)
+        self.analyze_preview = PreviewImageWidget()
+        self.analyze_preview.setMinimumHeight(360)
+        cl.addWidget(self.analyze_preview, 1)
+        lay.addWidget(center, 1)
+        right = QFrame()
+        right.setProperty("card", True)
+        right.setFixedWidth(350)
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(12, 12, 12, 12)
+        rl.setSpacing(8)
+        rl.addWidget(make_label("Analysis checklist", role="cardTitle"))
+        self.analyze_checklist = make_label("", role="tiny", wrap=True)
+        self.analyze_checklist.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        rl.addWidget(self.analyze_checklist)
+        self.analyze_notes = make_label("", role="tiny", wrap=True)
+        rl.addWidget(self.analyze_notes)
+        rl.addStretch(1)
+        lay.addWidget(right)
+        return page
+
+    def _build_outline_page(self) -> QWidget:
+        page = QWidget()
+        lay = QHBoxLayout(page)
+        lay.setContentsMargins(0, 6, 0, 0)
+        lay.setSpacing(10)
+        center = QFrame()
+        center.setProperty("card", True)
+        cl = QVBoxLayout(center)
+        cl.setContentsMargins(10, 10, 10, 10)
+        cl.setSpacing(6)
+        tabs = QHBoxLayout()
+        self.outline_tabs_layout = QHBoxLayout()
+        self.outline_tabs_layout.setSpacing(4)
+        tabs.addLayout(self.outline_tabs_layout)
+        tabs.addStretch(1)
+        self.outline_add_btn = make_button("+ Add point", variant="outline", size="small", checkable=True)
+        self.outline_delete_btn = make_button("Delete point", variant="ghost", size="small")
+        self.outline_zoom = ZoomControls()
+        tabs.addWidget(self.outline_add_btn)
+        tabs.addWidget(self.outline_delete_btn)
+        tabs.addWidget(self.outline_zoom)
+        cl.addLayout(tabs)
+        self.outline_hint = make_label("", role="tiny")
+        cl.addWidget(self.outline_hint)
+        wrap = QFrame()
+        wrap.setProperty("box", "canvasWrap")
+        wl = QVBoxLayout(wrap)
+        wl.setContentsMargins(6, 6, 6, 6)
+        self.outline_canvas = BoardCanvas(ViewState(self.project, {"role": "top", "outline_mm": [], "features": []}))
+        self.outline_canvas.setMinimumHeight(460)
+        wl.addWidget(self.outline_canvas)
+        cl.addWidget(wrap, 1)
+        lay.addWidget(center, 1)
+        right = QFrame()
+        right.setProperty("card", True)
+        right.setFixedWidth(320)
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(12, 12, 12, 12)
+        rl.setSpacing(7)
+        self.outline_title = make_label("Outline", role="cardTitle")
+        rl.addWidget(self.outline_title)
+        self.outline_info = make_label("", role="tiny", wrap=True)
+        rl.addWidget(self.outline_info)
+        self.outline_measure_label = make_label("", role="infoText", wrap=True)
+        rl.addWidget(self.outline_measure_label)
+        rl.addWidget(make_label("Selected point", role="cardTitle"))
+        self.outline_point_title = make_label("Click a point on the outline.", role="tiny")
+        rl.addWidget(self.outline_point_title)
+        pg = QGridLayout()
+        pg.setHorizontalSpacing(6)
+        pg.setVerticalSpacing(3)
+        self.pt_x = self._edit("0.00")
+        self.pt_y = self._edit("0.00")
+        pg.addWidget(make_label("X (mm)", role="tiny"), 0, 0)
+        pg.addWidget(make_label("Y (mm)", role="tiny"), 0, 1)
+        pg.addWidget(self.pt_x, 1, 0)
+        pg.addWidget(self.pt_y, 1, 1)
+        rl.addLayout(pg)
+        self.outline_selected_edges = make_label("", role="tiny", wrap=True)
+        rl.addWidget(self.outline_selected_edges)
+        self.outline_edges_label = make_label("", role="tiny", wrap=True)
+        self.outline_edges_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        rl.addWidget(self.outline_edges_label)
+        rl.addWidget(make_separator())
+        rl.addWidget(make_label("Board size", role="cardTitle"))
+        self.board_size_note = make_label(
+            "Real board size in mm — applying sets the outline extents to these X/Y sizes and re-runs photo analysis.",
+            role="tiny", wrap=True,
+        )
+        rl.addWidget(self.board_size_note)
+        dg = QGridLayout()
+        dg.setHorizontalSpacing(6)
+        dg.setVerticalSpacing(3)
+        self.width_edit = self._edit("55")
+        self.depth_edit = self._edit("18")
+        self.height_edit = self._edit("12")
+        self.base_z_edit = self._edit("0")
+        self.thickness_edit = self._edit("1.6")
+        for i, (lab, ed) in enumerate((("Board width (X)", self.width_edit), ("Board depth (Y)", self.depth_edit))):
+            dg.addWidget(make_label(lab + " mm", role="tiny"), (i // 2) * 2, i % 2)
+            dg.addWidget(ed, (i // 2) * 2 + 1, i % 2)
+        rl.addLayout(dg)
+        drow = QHBoxLayout()
+        self.apply_dims_btn = make_button("Apply board size", variant="outline", size="small")
+        drow.addWidget(self.apply_dims_btn)
+        drow.addStretch(1)
+        rl.addLayout(drow)
+        rl.addWidget(make_separator())
+        rl.addWidget(make_label("PCB thickness", role="cardTitle"))
+        trow = QHBoxLayout()
+        trow.addWidget(self.thickness_edit, 1)
+        trow.addWidget(make_label("mm", role="tiny"))
+        self.fr4_btn = make_button("Use 1.6 mm", variant="outline", size="small")
+        trow.addWidget(self.fr4_btn)
+        rl.addLayout(trow)
+        rl.addWidget(make_separator())
+        rl.addWidget(make_label("Enclosure height (optional)", role="cardTitle"))
+        eg = QGridLayout()
+        eg.setHorizontalSpacing(6)
+        eg.setVerticalSpacing(3)
+        eg.addWidget(make_label("Enclosure height (Z) mm", role="tiny"), 0, 0)
+        eg.addWidget(make_label("Board top Z mm", role="tiny"), 0, 1)
+        eg.addWidget(self.height_edit, 1, 0)
+        eg.addWidget(self.base_z_edit, 1, 1)
+        rl.addLayout(eg)
+        self.top_bottom_note = make_label("", role="tiny", wrap=True)
+        rl.addWidget(self.top_bottom_note)
+        rl.addStretch(1)
+        lay.addWidget(right)
+        return page
+
+    def _build_parts_page(self) -> QWidget:
+        page = QWidget()
+        lay = QHBoxLayout(page)
+        lay.setContentsMargins(0, 6, 0, 0)
+        lay.setSpacing(10)
+        center = QFrame()
+        center.setProperty("card", True)
+        cl = QVBoxLayout(center)
+        cl.setContentsMargins(10, 10, 10, 10)
+        cl.setSpacing(6)
+        bar = QHBoxLayout()
+        self.parts_scope_btn = make_button("Parts", checkable=True)
+        self.holes_scope_btn = make_button("Holes", checkable=True)
+        for b in (self.parts_scope_btn, self.holes_scope_btn):
+            b.setProperty("role", "scope")
+            bar.addWidget(b)
+        self.edit_view_combo = QComboBox()
+        bar.addWidget(self.edit_view_combo)
+        self.edit_uncut_check = QCheckBox("Show full photo")
+        self.edit_uncut_check.setChecked(True)
+        self.edit_uncut_check.setToolTip("Show the whole photo and a dashed outline without cut-outs.")
+        bar.addWidget(self.edit_uncut_check)
+        bar.addStretch(1)
+        self.edit_add_btn = make_button("+ Add part", variant="outline", size="small")
+        self.edit_delete_btn = make_button("Delete", variant="ghost", size="small")
+        self.edit_zoom = ZoomControls()
+        bar.addWidget(self.edit_add_btn)
+        bar.addWidget(self.edit_delete_btn)
+        bar.addWidget(self.edit_zoom)
+        cl.addLayout(bar)
+        self.edit_hint = make_label("", role="tiny")
+        cl.addWidget(self.edit_hint)
+        self.edit_error = make_label("", role="errorText", wrap=True)
+        self.edit_error.hide()
+        cl.addWidget(self.edit_error)
+        wrap = QFrame()
+        wrap.setProperty("box", "canvasWrap")
+        wl = QVBoxLayout(wrap)
+        wl.setContentsMargins(6, 6, 6, 6)
+        self.edit_canvas = BoardCanvas(ViewState(self.project, {"role": "top", "outline_mm": [], "features": []}))
+        self.edit_canvas.setMinimumHeight(450)
+        wl.addWidget(self.edit_canvas)
+        cl.addWidget(wrap, 1)
+        lay.addWidget(center, 1)
+        right = QFrame()
+        right.setProperty("card", True)
+        right.setFixedWidth(360)
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(12, 12, 12, 12)
+        rl.setSpacing(6)
+        self.edit_title = make_label("Parts", role="cardTitle")
+        rl.addWidget(self.edit_title)
+        # Global detected-component list (all views) with manual join/split and
+        # cross-view assignment.  The canvas still edits the current view's box.
+        self.parts_list_box = QWidget()
+        pl = QVBoxLayout(self.parts_list_box)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(4)
+        pl.addWidget(make_label("Detected components", role="tiny"))
+        self.parts_list = QListWidget()
+        self.parts_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.parts_list.setMinimumHeight(120)
+        self.parts_list.setMaximumHeight(190)
+        self.parts_list.setToolTip("Select rows to join, split, copy to another view, hide or remove a component.")
+        pl.addWidget(self.parts_list)
+        prow = QHBoxLayout()
+        prow.setSpacing(4)
+        self.parts_join_btn = make_button("Join", variant="outline", size="small")
+        self.parts_split_btn = make_button("Split", variant="outline", size="small")
+        self.parts_assign_btn = make_button("Copy to view", variant="outline", size="small")
+        prow.addWidget(self.parts_join_btn)
+        prow.addWidget(self.parts_split_btn)
+        prow.addWidget(self.parts_assign_btn)
+        pl.addLayout(prow)
+        wrow = QHBoxLayout()
+        wrow.setSpacing(4)
+        self.parts_wall_combo = QComboBox()
+        self.parts_wall_combo.addItem("Auto wall", "")
+        for r in ("front", "back", "left", "right"):
+            self.parts_wall_combo.addItem(r.capitalize(), r)
+        self.parts_wall_btn = make_button("Set wall", variant="outline", size="small")
+        wrow.addWidget(self.parts_wall_combo, 1)
+        wrow.addWidget(self.parts_wall_btn)
+        pl.addLayout(wrow)
+        drow = QHBoxLayout()
+        drow.setSpacing(4)
+        self.parts_remove_btn = make_button("Remove", variant="ghost", size="small")
+        self.parts_remove_btn.setToolTip("Permanently remove the selected component and all linked top/bottom/side copies.")
+        self.parts_toggle_btn = make_button("Disable", variant="outline", size="small")
+        self.parts_toggle_btn.setToolTip("Exclude the selected component from cutouts, 3D and exports without deleting it; click again to Enable.")
+        drow.addWidget(self.parts_remove_btn)
+        drow.addWidget(self.parts_toggle_btn)
+        drow.addStretch(1)
+        pl.addLayout(drow)
+        rl.addWidget(self.parts_list_box)
+        # part fields
+        self.part_box = QWidget()
+        pb = QGridLayout(self.part_box)
+        pb.setContentsMargins(0, 0, 0, 0)
+        pb.setHorizontalSpacing(6)
+        pb.setVerticalSpacing(3)
+        self.f_label = self._edit("")
+        self.f_kind = QComboBox()
+        for k in ALLOWED_KINDS:
+            self.f_kind.addItem(k, k)
+        self.f_x = self._edit("")
+        self.f_y = self._edit("")
+        self.f_w = self._edit("")
+        self.f_h = self._edit("")
+        self.f_height = self._edit("")
+        pb.addWidget(make_label("Label", role="tiny"), 0, 0)
+        pb.addWidget(make_label("Kind", role="tiny"), 0, 1)
+        pb.addWidget(self.f_label, 1, 0)
+        pb.addWidget(self.f_kind, 1, 1)
+        for i, (lab, ed) in enumerate((("X (mm)", self.f_x), ("Y (mm)", self.f_y), ("W (mm)", self.f_w), ("H (mm)", self.f_h), ("Height Z (mm)", self.f_height))):
+            pb.addWidget(make_label(lab, role="tiny"), 2 + (i // 2) * 2, i % 2)
+            pb.addWidget(ed, 3 + (i // 2) * 2, i % 2)
+        self.f_meta = make_label("", role="tiny", wrap=True)
+        pb.addWidget(self.f_meta, 8, 0, 1, 2)
+        rl.addWidget(self.part_box)
+        # hole fields
+        self.hole_box = QWidget()
+        hb = QGridLayout(self.hole_box)
+        hb.setContentsMargins(0, 0, 0, 0)
+        hb.setHorizontalSpacing(6)
+        hb.setVerticalSpacing(3)
+        self.h_x = self._edit("")
+        self.h_y = self._edit("")
+        self.h_d = self._edit("")
+        hb.addWidget(make_label("X (mm)", role="tiny"), 0, 0)
+        hb.addWidget(make_label("Y (mm)", role="tiny"), 0, 1)
+        hb.addWidget(self.h_x, 1, 0)
+        hb.addWidget(self.h_y, 1, 1)
+        hb.addWidget(make_label("Hole Ø (mm)", role="tiny"), 2, 0)
+        hb.addWidget(self.h_d, 3, 0)
+        self.h_meta = make_label("", role="tiny", wrap=True)
+        hb.addWidget(self.h_meta, 4, 0, 1, 2)
+        rl.addWidget(self.hole_box)
+        rl.addStretch(1)
+        lay.addWidget(right)
+        return page
+
+    def _build_export_page(self) -> QWidget:
+        page = QWidget()
+        lay = QHBoxLayout(page)
+        lay.setContentsMargins(0, 6, 0, 0)
+        lay.setSpacing(10)
+        center = QFrame()
+        center.setProperty("card", True)
+        cl = QVBoxLayout(center)
+        cl.setContentsMargins(10, 10, 10, 10)
+        brow = QHBoxLayout()
+        self.preview_3d_btn = make_button("3D", variant="outline", size="small")
+        self.preview_2d_btn = make_button("2D overlay", variant="ghost", size="small")
+        for b in (self.preview_3d_btn, self.preview_2d_btn):
+            b.setCheckable(True)
+            b.setProperty("role", "scope")
+            brow.addWidget(b)
+        self.view_iso_btn = make_button("Iso", variant="ghost", size="small")
+        self.view_top_btn = make_button("Top", variant="ghost", size="small")
+        self.view_bottom_btn = make_button("Bottom", variant="ghost", size="small")
+        for b in (self.view_iso_btn, self.view_top_btn, self.view_bottom_btn):
+            brow.addWidget(b)
+        self.enclosure_check = QCheckBox("Enclosure box")
+        brow.addWidget(self.enclosure_check)
+        brow.addSpacing(8)
+        self.export_2d_plane_combo = QComboBox()
+        self.export_2d_plane_combo.setMinimumWidth(140)
+        brow.addWidget(self.export_2d_plane_combo)
+        brow.addStretch(1)
+        cl.addLayout(brow)
+        self.export_stack = QStackedWidget()
+        self.export_3d = Plane3DWidget()
+        self.export_3d.setMinimumHeight(430)
+        self.export_2d = ValidationView2D()
+        self.export_2d.setMinimumHeight(430)
+        self.export_stack.addWidget(self.export_3d)
+        self.export_stack.addWidget(self.export_2d)
+        cl.addWidget(self.export_stack, 1)
+        lay.addWidget(center, 1)
+        right = QFrame()
+        right.setProperty("card", True)
+        right.setFixedWidth(370)
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(12, 12, 12, 12)
+        rl.setSpacing(8)
+        rl.addWidget(make_label("Review & export", role="cardTitle"))
+        self.export_checks = make_label("", role="tiny", wrap=True)
+        self.export_checks.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        rl.addWidget(self.export_checks)
+        self.export_summary = make_label("", role="tiny", wrap=True)
+        rl.addWidget(self.export_summary)
+        rl.addWidget(make_separator())
+        self.export_primary_btn = make_button("Export vector files…", variant="primary", size="big")
+        rl.addWidget(self.export_primary_btn)
+        self.export_status = make_label("", role="tiny", wrap=True)
+        rl.addWidget(self.export_status)
+        self.open_export_btn = make_button("Open export folder", variant="ghost", size="small")
+        self.open_export_btn.hide()
+        rl.addWidget(self.open_export_btn)
+        rl.addWidget(make_label("Saves SVG + DXF per view, ports.json, OBJ and project.json (mm).", role="tiny", wrap=True))
+        rl.addStretch(1)
+        lay.addWidget(right)
+        return page
+
+    def _edit(self, text: str) -> QLineEdit:
+        ed = QLineEdit(text)
+        ed.setProperty("mono", True)
+        return ed
+
+    # ------------------------------------------------------------ wiring --
+    def _connect(self) -> None:
+        self.add_photos_btn.clicked.connect(self.choose_photos)
+        self.back_btn.clicked.connect(self._on_back)
+        self.next_btn.clicked.connect(self._on_next)
+        self.photos_list.currentRowChanged.connect(self._on_photo_item)
+        self.remove_photo_btn.clicked.connect(self.remove_selected_photo)
+        self.photos_role_combo.currentIndexChanged.connect(self._on_photo_role_changed)
+        self.photos_rotate_combo.currentIndexChanged.connect(self._on_photo_orientation_changed)
+        self.photos_flip_check.toggled.connect(self._on_photo_orientation_changed)
+        self.analyze_list.currentRowChanged.connect(self._on_analyze_item)
+        self.analyze_remove_btn.clicked.connect(self.remove_selected_analyze_photo)
+        self.role_combo.currentIndexChanged.connect(lambda _i: None)
+        self.apply_role_btn.clicked.connect(self.apply_role_transform)
+        self.run_llm_btn.clicked.connect(self._on_run_llm_clicked)
+        self.import_hints_btn.clicked.connect(self.choose_hints_file)
+        self.analysis_cancel_btn.clicked.connect(self.cancel_analysis)
+        self.cleaned_btn.clicked.connect(lambda: self.set_preview_mode(cleaned=True))
+        self.original_btn.clicked.connect(lambda: self.set_preview_mode(cleaned=False))
+        self.outline_add_btn.toggled.connect(self._on_outline_add_toggled)
+        self.outline_delete_btn.clicked.connect(self._delete_outline_selection)
+        self.outline_canvas.changed.connect(self._on_outline_canvas_changed)
+        self.outline_canvas.delete_pressed.connect(self._delete_outline_selection)
+        self.outline_canvas.escape_pressed.connect(self._outline_escape)
+        self.outline_canvas.view_changed.connect(self.outline_zoom.set_zoom)
+        self.outline_zoom.zoom_in.connect(self.outline_canvas.zoom_in)
+        self.outline_zoom.zoom_out.connect(self.outline_canvas.zoom_out)
+        self.outline_zoom.fit.connect(self.outline_canvas.fit_view)
+        self.pt_x.textEdited.connect(lambda _t: self._on_outline_point_edited())
+        self.pt_y.textEdited.connect(lambda _t: self._on_outline_point_edited())
+        self.fr4_btn.clicked.connect(lambda: self.thickness_edit.setText("1.6"))
+        self.apply_dims_btn.clicked.connect(self.apply_dimensions)
+        self.parts_scope_btn.clicked.connect(lambda: self.set_edit_scope("parts"))
+        self.holes_scope_btn.clicked.connect(lambda: self.set_edit_scope("holes"))
+        self.edit_view_combo.currentIndexChanged.connect(lambda _i: self._on_edit_view_combo())
+        self.edit_add_btn.clicked.connect(self.add_edit_item)
+        self.edit_delete_btn.clicked.connect(self.delete_edit_selection)
+        self.edit_uncut_check.toggled.connect(self._on_uncut_toggled)
+        self.edit_canvas.changed.connect(self._on_edit_canvas_changed)
+        self.edit_canvas.delete_pressed.connect(self.delete_edit_selection)
+        self.edit_canvas.hole_added.connect(self._on_hole_added)
+        self.edit_canvas.error.connect(self._on_edit_error)
+        self.edit_canvas.escape_pressed.connect(self._edit_escape)
+        self.edit_canvas.view_changed.connect(self.edit_zoom.set_zoom)
+        self.edit_zoom.zoom_in.connect(self.edit_canvas.zoom_in)
+        self.edit_zoom.zoom_out.connect(self.edit_canvas.zoom_out)
+        self.edit_zoom.fit.connect(self.edit_canvas.fit_view)
+        self.f_label.textEdited.connect(lambda _t: self._on_part_edited())
+        self.f_kind.currentIndexChanged.connect(lambda _i: self._on_part_edited())
+        for ed in (self.f_x, self.f_y, self.f_w, self.f_h, self.f_height):
+            ed.textEdited.connect(lambda _t: self._on_part_edited())
+        for ed in (self.h_x, self.h_y, self.h_d):
+            ed.textEdited.connect(lambda _t: self._on_hole_edited())
+        self.parts_join_btn.clicked.connect(self.join_selected_parts)
+        self.parts_split_btn.clicked.connect(self.split_selected_part)
+        self.parts_assign_btn.clicked.connect(self.assign_selected_to_current_view)
+        self.parts_wall_btn.clicked.connect(self.set_selected_part_wall)
+        self.parts_remove_btn.clicked.connect(self.remove_selected_parts)
+        self.parts_toggle_btn.clicked.connect(self.toggle_selected_parts_disabled)
+        self.parts_list.itemSelectionChanged.connect(self._on_parts_list_selection)
+        self.parts_list.itemDoubleClicked.connect(lambda _it: self._on_parts_list_activated())
+        self.export_primary_btn.clicked.connect(self.choose_export_dir)
+        self.open_export_btn.clicked.connect(self._open_export_folder)
+        self.preview_3d_btn.clicked.connect(lambda: self.set_export_preview("3d"))
+        self.preview_2d_btn.clicked.connect(lambda: self.set_export_preview("2d"))
+        self.view_iso_btn.clicked.connect(lambda: self.export_3d.set_view_preset("iso"))
+        self.view_top_btn.clicked.connect(lambda: self.export_3d.set_view_preset("top"))
+        self.view_bottom_btn.clicked.connect(lambda: self.export_3d.set_view_preset("bottom"))
+        self.enclosure_check.toggled.connect(self._on_enclosure_toggled)
+        self.export_2d_plane_combo.currentIndexChanged.connect(self._on_export_2d_role)
+        for seq in ("Ctrl+O", "Ctrl+Shift+O"):
+            QShortcut(QKeySequence(seq), self, activated=self.choose_photos)
+        for widget, handler in ((self.photos_list, self.remove_selected_photo), (self.analyze_list, self.remove_selected_analyze_photo)):
+            sc = QShortcut(QKeySequence(Qt.Key.Key_Delete), widget)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            sc.activated.connect(handler)
+
+    # --------------------------------------------------------- drag/drop --
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self.import_photos(paths)
+            event.acceptProposedAction()
+
+    # ------------------------------------------------------------ helpers --
+    def _set_status(self, text: str) -> None:
+        self.status_label.setText(text)
+
+    def _current_view(self) -> dict[str, Any] | None:
+        if not self.project.views:
+            return None
+        if self._selected_view_id:
+            try:
+                return self.project.view(self._selected_view_id)
+            except KeyError:
+                pass
+        self._selected_view_id = self.project.views[0]["id"]
+        return self.project.views[0]
+
+    def _role_views(self) -> list[dict[str, Any]]:
+        order = {r: i for i, r in enumerate(("top", "bottom", "front", "right", "left", "back"))}
+        return sorted([v for v in self.project.views if v.get("role") in ROLES], key=lambda v: order.get(v["role"], 9))
+
+    def _outline_views(self) -> list[tuple[str, dict[str, Any]]]:
+        """Every photo/plane shown in Outline tabs; multiple photos per role supported.
+
+        Plan views (top/bottom, possibly several photos of each side) share one
+        aligned outline; each plan photo is selectable as a separate tab.  Side
+        roles list every photo (e.g. three Front photos become Front 1/2/3).
+        """
+        out: list[tuple[str, dict[str, Any]]] = []
+        for role in ("top", "bottom"):
+            views = [v for v in self.project.views if v.get("role") == role]
+            if len(views) == 1:
+                out.append((role, views[0]))
+            else:
+                for i, v in enumerate(views, start=1):
+                    out.append((f"{role} {i}", v))
+        for role in ("front", "right", "back", "left"):
+            views = [v for v in self.project.views if v.get("role") == role]
+            if len(views) == 1:
+                out.append((role, views[0]))
+            else:
+                for i, v in enumerate(views, start=1):
+                    out.append((f"{role} {i}", v))
+        return out
+
+    def _refresh_guidance(self) -> None:
+        # Guidance is shown in one place: the bottom strip on steps 1-4.  On
+        # Review & export (step 5) the panel checklist already includes the
+        # same messages, so hide the strip to avoid duplicating them.
+        notes = self.project.guidance or []
+        lines = []
+        for g in notes[:3]:
+            sev = {"warn": "⚠", "info": "•"}.get(str(g.get("severity")), "•")
+            lines.append(f"{sev} {g.get('message', '')}")
+        self.guidance_label.setText("\n".join(lines))
+        self.guidance_label.setVisible(self.step != 4 and bool(lines))
+
+    def _refresh_step_header(self) -> None:
+        for i, btn in enumerate(self.step_buttons):
+            with QSignalBlocker(btn):
+                btn.setChecked(i == self.step)
+            btn.setText(("✓ " if i < self.step else "") + STEP_LABELS[i])
+            repolish(btn)
+        self.back_btn.setVisible(self.step > 0)
+        labels = {0: "Analyze photos →", 1: "Outline →", 2: "Parts & holes →", 3: "Review & export →", 4: "Export vector files…"}
+        self.next_btn.setText(labels[self.step])
+        self.next_btn.setEnabled(bool(self.project.views) if self.step in (0, 1, 2, 3) else True)
+        self.next_btn.setVisible(self.step < 4)
+
+    def _refresh_all(self) -> None:
+        self._refresh_step_header()
+        self._refresh_guidance()
+        self._refresh_photos_page()
+        self._refresh_analyze_page()
+        self._refresh_outline_page()
+        self._refresh_parts_page()
+        self._refresh_export_page()
+
+    # ------------------------------------------------------------- steps --
+    def go_step(self, step: int) -> None:
+        step = max(0, min(4, int(step)))
+        if step > 0 and not self.project.views:
+            step = 0
+        changed = step != self.step
+        self.step = step
+        self.stack.setCurrentIndex(step)
+        self._refresh_step_header()
+        self._refresh_guidance()
+        if changed:
+            self.status_label.setText("")
+        if step == 0:
+            self._refresh_photos_page()
+        elif step == 1:
+            self._refresh_analyze_page()
+        elif step == 2:
+            self._refresh_outline_page()
+        elif step == 3:
+            self._refresh_parts_page()
+        elif step == 4:
+            self._refresh_export_page()
+
+    def _on_step_pill(self, idx: int) -> None:
+        if self._busy:
+            return
+        if idx == 1 and self.project.views and not any(v.get("processed") for v in self.project.views):
+            self.start_analysis()
+            return
+        if idx == 0 or self.project.views:
+            self.go_step(idx)
+
+    def _on_back(self) -> None:
+        if self._busy:
+            return
+        self.go_step(self.step - 1)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        worker = self._worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            worker.wait(3000)
+        self._spinner_timer.stop()
+        super().closeEvent(event)
+
+    def _on_next(self) -> None:
+        if self._busy:
+            return
+        if self.step == 0:
+            if self.project.views:
+                self.start_analysis()
+            else:
+                self._set_status("Import photos first.")
+        elif self.step < 4:
+            self.go_step(self.step + 1)
+
+    # ------------------------------------------------------- step 1 photos --
+    def choose_photos(self) -> None:
+        if self._busy:
+            return
+        paths, _ = QFileDialog.getOpenFileNames(self, "Import board photos", str(Path.home()), "Images (*.png *.jpg *.jpeg *.webp *.tif *.tiff *.bmp);;All files (*)")
+        if paths:
+            self.import_photos(paths)
+
+    def import_photos(self, paths: list[str]) -> None:
+        if self._busy:
+            self._set_status("Please wait — analysis is running.")
+            return
+        added = 0
+        errors: list[str] = []
+        for p in paths:
+            try:
+                self.project.add_photo(p)
+                added += 1
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{Path(p).name}: {exc}")
+        if added:
+            self.project.save()
+            self._photo_selected_id = self.project.views[-1]["id"] if self.project.views else None
+            self._refresh_photos_page()
+            self._refresh_step_header()
+        if errors:
+            self._set_status("Could not add " + "; ".join(errors[:2]))
+        elif added:
+            self._set_status(f"Added {added} photo{'s' if added != 1 else ''}.")
+        else:
+            self._set_status("No photos added.")
+
+    def _quality_lines(self, v: dict[str, Any]) -> list[str]:
+        q = v.get("photo_quality") or {}
+        lines: list[str] = []
+        if q.get("ok", False):
+            lines.append(f"Resolution {q.get('width', 0)} × {q.get('height', 0)} px · sharpness {float(q.get('sharpness', 0.0)):.0f}")
+            if float(q.get("sharpness", 0.0)) < 40.0:
+                lines.append("Soft photo — consider replacing it.")
+            if min(int(q.get("width", 0)), int(q.get("height", 0))) < 700:
+                lines.append("Low resolution — small details may be unclear.")
+        dup = v.get("duplicate_of")
+        if dup:
+            try:
+                other = self.project.view(str(dup))
+                other_name = other.get("name", str(dup))
+            except KeyError:
+                other_name = str(dup)
+            lines.append(f"Likely duplicate of {other_name}.")
+        if not lines:
+            lines.append("No preview information.")
+        return lines
+
+    def _thumbnail_icon(self, path: str) -> QIcon | None:
+        p = Path(path)
+        if not path or not p.is_file():
+            return None
+        try:
+            key = (path, int(p.stat().st_mtime_ns))
+        except OSError:
+            return None
+        if key in self._thumb_cache:
+            return self._thumb_cache[key]
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if size.isValid() and size.width() > 0 and size.height() > 0:
+            scale = min(152.0 / size.width(), 112.0 / size.height())
+            reader.setScaledSize(QSize(max(1, int(size.width() * scale)), max(1, int(size.height() * scale))))
+        img = reader.read()
+        if img.isNull():
+            pix = QPixmap(path)
+            icon = QIcon(pix.scaled(76, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)) if not pix.isNull() else None
+        else:
+            icon = QIcon(QPixmap.fromImage(img))
+        if icon is not None:
+            self._thumb_cache[key] = icon
+        return icon
+
+    def _refresh_photos_page(self) -> None:
+        with QSignalBlocker(self.photos_list):
+            self.photos_list.clear()
+            selected_row = -1
+            for i, v in enumerate(self.project.views):
+                q = v.get("photo_quality") or {}
+                role = v["role"] if v.get("role") in ROLES else "auto"
+                role_txt = role.upper() if role != "auto" else "Auto"
+                flags = []
+                if v.get("duplicate_of"):
+                    flags.append("Duplicate?")
+                if q.get("ok", False) and float(q.get("sharpness", 0.0)) < 40.0:
+                    flags.append("Soft")
+                flag_txt = (" · " + ", ".join(flags)) if flags else ""
+                text = f"{v['name']}\n{role_txt} · {q.get('width', '—')}×{q.get('height', '—')}{flag_txt}"
+                item = QListWidgetItem(text)
+                item.setData(Qt.ItemDataRole.UserRole, v["id"])
+                icon = self._thumbnail_icon(str(v.get("photo") or ""))
+                if icon is not None:
+                    item.setIcon(icon)
+                if flags:
+                    from PySide6.QtGui import QColor
+
+                    item.setForeground(QColor("#fca5a5"))
+                item.setToolTip("\n".join([v["name"], *self._quality_lines(v)]))
+                self.photos_list.addItem(item)
+                if v["id"] == self._photo_selected_id:
+                    selected_row = i
+            if self.project.views:
+                if selected_row < 0:
+                    selected_row = 0
+                    self._photo_selected_id = self.project.views[0]["id"]
+                self.photos_list.setCurrentRow(selected_row)
+            else:
+                self._photo_selected_id = None
+        n = len(self.project.views)
+        dups = sum(1 for v in self.project.views if v.get("duplicate_of"))
+        soft = sum(1 for v in self.project.views if float((v.get("photo_quality") or {}).get("sharpness", 99.0)) < 40.0)
+        if n:
+            extra = []
+            if dups:
+                extra.append(f"{dups} duplicate{'s' if dups != 1 else ''}?")
+            if soft:
+                extra.append(f"{soft} soft")
+            suffix = (" · " + " · ".join(extra)) if extra else ""
+            self.photos_summary.setText(f"{n} photo{'s' if n != 1 else ''}{suffix}.")
+        else:
+            self.photos_summary.setText("No photos yet.")
+        self.remove_photo_btn.setEnabled(bool(n) and not self._busy)
+        self._refresh_photo_selection()
+
+    def _on_photo_item(self, row: int) -> None:
+        item = self.photos_list.item(row)
+        if item is None:
+            self._photo_selected_id = None
+            self._refresh_photo_selection()
+            return
+        self._photo_selected_id = str(item.data(Qt.ItemDataRole.UserRole))
+        self._refresh_photo_selection()
+
+    def _refresh_photo_selection(self) -> None:
+        v = None
+        if self._photo_selected_id:
+            try:
+                v = self.project.view(self._photo_selected_id)
+            except KeyError:
+                v = None
+        if v is None:
+            self.photos_preview_title.setText("Photo preview")
+            self.photos_preview.set_source(None)
+            self.photos_quality_label.setText("Select a photo to preview it.")
+            with QSignalBlocker(self.photos_role_combo):
+                self.photos_role_combo.setCurrentIndex(0)
+            with QSignalBlocker(self.photos_rotate_combo), QSignalBlocker(self.photos_flip_check):
+                self.photos_rotate_combo.setCurrentIndex(0)
+                self.photos_flip_check.setChecked(False)
+            self.photos_role_combo.setEnabled(False)
+            self.photos_rotate_combo.setEnabled(False)
+            self.photos_flip_check.setEnabled(False)
+            return
+        self.photos_role_combo.setEnabled(not self._busy)
+        self.photos_rotate_combo.setEnabled(not self._busy)
+        self.photos_flip_check.setEnabled(not self._busy)
+        self.photos_preview_title.setText(
+            f"{v['name']} · {v.get('role', 'unknown')} · {int(v.get('rotation_deg', 0) or 0) % 360}°"
+            + (" · Flip H" if v.get("flip_h") else "")
+        )
+        preview_path = v.get("photo")
+        try:
+            preview_path = self.project.oriented_photo_path(v["id"])
+        except Exception:
+            preview_path = v.get("photo")
+        self.photos_preview.set_source(preview_path)
+        self.photos_quality_label.setText("\n".join(self._quality_lines(v)))
+        with QSignalBlocker(self.photos_role_combo):
+            idx = self.photos_role_combo.findData(v.get("role") if v.get("role") in ROLES else "unknown")
+            self.photos_role_combo.setCurrentIndex(max(0, idx))
+        with QSignalBlocker(self.photos_rotate_combo), QSignalBlocker(self.photos_flip_check):
+            idxr = self.photos_rotate_combo.findData(int(v.get("rotation_deg", 0) or 0) % 360)
+            self.photos_rotate_combo.setCurrentIndex(max(0, idxr))
+            self.photos_flip_check.setChecked(bool(v.get("flip_h")))
+
+    def _on_photo_role_changed(self, _idx: int) -> None:
+        if self._busy or not self._photo_selected_id:
+            return
+        v = None
+        try:
+            v = self.project.view(self._photo_selected_id)
+        except KeyError:
+            return
+        role = str(self.photos_role_combo.currentData() or "unknown")
+        try:
+            self.project.set_photo_role(v["id"], role)
+        except (KeyError, ValueError) as exc:
+            self._set_status(str(exc))
+            return
+        self._refresh_photos_page()
+        self._refresh_step_header()
+        label = "Auto" if role == "unknown" else role.capitalize()
+        self._set_status(f"{v['name']}: {label}.")
+
+    def _on_photo_orientation_changed(self, *_args) -> None:
+        if self._busy or not self._photo_selected_id:
+            return
+        try:
+            v = self.project.view(self._photo_selected_id)
+        except KeyError:
+            return
+        rot = int(self.photos_rotate_combo.currentData() or 0)
+        flip = bool(self.photos_flip_check.isChecked())
+        was_processed = bool(v.get("processed"))
+        try:
+            self.project.set_photo_orientation(v["id"], rotation_deg=rot, flip_h=flip)
+        except (KeyError, ValueError) as exc:
+            self._set_status(str(exc))
+            return
+        if was_processed:
+            self._refresh_all()
+        else:
+            self._refresh_photos_page()
+        self._refresh_step_header()
+        orient = f"{rot}°" + (" + flip" if flip else "")
+        self._set_status(f"{v['name']}: rotated {orient}." + (" Analysis updated." if was_processed else ""))
+
+    def remove_selected_photo(self) -> None:
+        if self._busy:
+            return
+        vid = self._photo_selected_id
+        if vid is None:
+            item = self.photos_list.currentItem()
+            if item is not None:
+                vid = str(item.data(Qt.ItemDataRole.UserRole))
+        if vid:
+            self._remove_view(vid)
+
+    def remove_selected_analyze_photo(self) -> None:
+        if self._busy:
+            return
+        item = self.analyze_list.currentItem()
+        vid = str(item.data(Qt.ItemDataRole.UserRole)) if item is not None else self._selected_view_id
+        if vid:
+            self._remove_view(vid)
+
+    def _remove_view(self, view_id: str) -> None:
+        try:
+            v = self.project.view(view_id)
+        except KeyError:
+            return
+        name = v.get("name", view_id)
+        self.project.remove_view(view_id)
+        for attr in ("_selected_view_id", "_outline_view_id", "_edit_view_id", "_photo_selected_id"):
+            if getattr(self, attr, None) == view_id:
+                setattr(self, attr, None)
+        self.project.save()
+        self._refresh_all()
+        self._set_status(f"Removed {name}. {len(self.project.views)} left.")
+
+    # ------------------------------------------------------ step 2 analyze --
+    def analyze_photos(self, *, run_llm: bool | None = None) -> None:
+        """Synchronous analysis entry (used by tests/smoke and scripting)."""
+        if not self.project.views:
+            self._set_status("Import photos first.")
+            return
+        if self._busy:
+            return
+        self._set_status("Analyzing photos…")
+        QWidget.repaint(self)
+        self.project.classify_roles()
+        self.project.process_all(force=True)
+        do_llm = self.auto_llm if run_llm is None else bool(run_llm)
+        if do_llm and self._local_llm_available():
+            self._set_status("Running AI hints…")
+            QWidget.repaint(self)
+            applied = self.run_local_llm(apply=True, refresh=False)
+            if isinstance(applied, dict):
+                self.last_llm_applied = applied
+        self.project.refresh_photo_checks()
+        self.project.compute_guidance()
+        self.project.save()
+        self._selected_view_id = self.project.views[0]["id"]
+        self.go_step(1)
+        self._refresh_all()
+        n_conn = len(self.project.top_connectors())
+        self._set_status(f"Analysis complete: {len(self.project.views)} photos, {n_conn} connectors.")
+        self._update_next_availability()
+
+    def start_analysis(self, *, run_llm: bool | None = None, llm_only: bool = False, include_side: bool | None = None) -> bool:
+        """Start non-blocking analysis/hints in a worker thread.
+
+        Immediately switches to the Analyze step and shows a spinner/progress
+        panel; the GUI thread stays responsive and Cancel is available.
+        Returns True when a worker was started.
+        """
+        if self._busy:
+            return False
+        if not self.project.views:
+            self._set_status("Import photos first.")
+            return False
+        avail = self._local_llm_available()
+        if llm_only and not avail:
+            msg = "AI hints aren't available on this computer. Import hints from a file instead."
+            self._set_status(msg)
+            return False
+        do_llm = True if llm_only else (self.auto_llm if run_llm is None else bool(run_llm))
+        include_side = bool(self.llm_include_side_check.isChecked()) if include_side is None else bool(include_side)
+        helper_missing = bool(do_llm and not avail)
+        if do_llm and not avail:
+            do_llm = False
+        self._llm_skip_note = " · AI hints unavailable" if helper_missing else ""
+        self.project.save()
+        self.go_step(1)
+        self._selected_view_id = self._selected_view_id or self.project.views[0]["id"]
+        self._refresh_analyze_page()
+        title = "Running AI hints…" if llm_only else "Analyzing photos…"
+        initial = "Running AI hints…" if llm_only else "Starting analysis…"
+        llm_env: dict[str, str] = {}
+        if avail:
+            cache = self._llm_root / ".tmp" / "tools" / "hf-cache"
+            if cache.is_dir():
+                llm_env["HF_HOME"] = str(cache)
+        worker = AnalysisWorker(
+            self.project.dir,
+            run_llm=do_llm,
+            llm_only=llm_only,
+            include_side=include_side,
+            llm_script=str(self._llm_script) if avail else "",
+            llm_py=str(self._llm_py) if avail else "",
+            llm_root=str(self._llm_root) if avail else "",
+            llm_env=llm_env,
+            parent=self,
+        )
+        worker.progress.connect(self._on_worker_progress)
+        worker.finished_ok.connect(self._on_worker_finished)
+        worker.failed.connect(self._on_worker_failed)
+        worker.cancelled.connect(self._on_worker_cancelled)
+        self._worker = worker
+        self._set_busy(True, title=title, message=initial)
+        worker.start()
+        return True
+
+    def cancel_analysis(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self.analysis_progress_label.setText("Cancelling — stopping after the current step…")
+            self._worker.cancel()
+
+    def _tick_spinner(self) -> None:
+        chars = "◐◓◑◒"
+        self._spinner_index = (self._spinner_index + 1) % len(chars)
+        self.analysis_spinner.setText(chars[self._spinner_index])
+
+    def _set_busy(self, busy: bool, *, title: str = "", message: str = "") -> None:
+        self._busy = bool(busy)
+        if busy:
+            self.analysis_progress_title.setText(title or "Working…")
+            self.analysis_progress_label.setText(message or "Working…")
+            self.analysis_panel.show()
+            self.status_label.setText("")
+            self._spinner_timer.start()
+            self._tick_spinner()
+        else:
+            self._spinner_timer.stop()
+            self.analysis_panel.hide()
+        editable = not busy
+        for w in (
+            self.add_photos_btn, self.remove_photo_btn, self.photos_role_combo, self.photos_list,
+            self.photos_rotate_combo, self.photos_flip_check,
+            self.analyze_list, self.analyze_remove_btn, self.role_combo, self.rotate_combo,
+            self.flip_check, self.apply_role_btn, self.run_llm_btn, self.import_hints_btn,
+            self.back_btn, self.next_btn,
+        ):
+            w.setEnabled(editable)
+        for b in self.step_buttons:
+            b.setEnabled(editable)
+        if not busy:
+            self._refresh_step_header()
+            self.remove_photo_btn.setEnabled(bool(self.project.views))
+            self.analyze_remove_btn.setEnabled(bool(self.project.views))
+            self.run_llm_btn.setEnabled(True)
+            self.import_hints_btn.setEnabled(True)
+            self.role_combo.setEnabled(True)
+            self.rotate_combo.setEnabled(True)
+            self.flip_check.setEnabled(True)
+            self.apply_role_btn.setEnabled(True)
+            self.photos_role_combo.setEnabled(bool(self._photo_selected_id))
+            self.photos_rotate_combo.setEnabled(bool(self._photo_selected_id))
+            self.photos_flip_check.setEnabled(bool(self._photo_selected_id))
+            self.add_photos_btn.setEnabled(True)
+
+    def _on_worker_progress(self, message: str) -> None:
+        # Single progress location: the Analyze panel (spinner + bar + text).
+        self.analysis_progress_label.setText(message)
+
+    def _reload_project_from_disk(self) -> None:
+        path = self.project.dir / "project.json"
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.project = PlaneProject.from_dict(data, self.project.dir)
+        except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError):
+            return
+        ids = {v["id"] for v in self.project.views}
+        if self._selected_view_id not in ids:
+            self._selected_view_id = self.project.views[0]["id"] if self.project.views else None
+        if self._outline_view_id not in ids:
+            self._outline_view_id = None
+        if self._edit_view_id not in ids:
+            self._edit_view_id = None
+
+    def _on_worker_finished(self, result: dict[str, Any]) -> None:
+        worker = self._worker
+        if worker is not None:
+            worker.wait(1500)
+        self._worker = None
+        self._set_busy(False)
+        data = result.get("project") or {}
+        try:
+            self.project = PlaneProject.from_dict(data, self.project.dir)
+        except (ValueError, TypeError):
+            self._reload_project_from_disk()
+        self.last_llm_applied = result.get("llm_applied")
+        self.project.refresh_photo_checks()
+        self.project.compute_guidance()
+        self.project.save()
+        self._selected_view_id = self.project.views[0]["id"] if self.project.views else None
+        self.go_step(1)
+        self._refresh_all()
+        n_conn = len(self.project.all_connectors())
+        suffix = self._llm_skip_note if getattr(self, "_llm_skip_note", "") else ""
+        if isinstance(self.last_llm_applied, dict):
+            applied = self.last_llm_applied
+            self._set_status(
+                f"Analysis complete. AI hints applied: {applied.get('features', 0)} labels, "
+                f"{applied.get('ignored', 0)} items hidden. {len(self.project.views)} views, {n_conn} connectors."
+            )
+        else:
+            self._set_status(f"Analysis complete: {len(self.project.views)} views, {n_conn} connectors{suffix}.")
+        self._update_next_availability()
+
+    def _on_worker_failed(self, message: str) -> None:
+        worker = self._worker
+        if worker is not None:
+            worker.wait(1500)
+        self._worker = None
+        self._set_busy(False)
+        self._reload_project_from_disk()
+        self._refresh_all()
+        self._set_status(f"Analysis failed: {message}")
+
+    def _on_worker_cancelled(self) -> None:
+        worker = self._worker
+        if worker is not None:
+            worker.wait(1500)
+        self._worker = None
+        self._set_busy(False)
+        self._reload_project_from_disk()
+        self._refresh_all()
+        self._set_status("Analysis cancelled — previous results kept.")
+
+    def _on_run_llm_clicked(self) -> None:
+        if self._busy:
+            return
+        if not self.project.views:
+            self._set_status("Import photos first.")
+            return
+        avail = self._local_llm_available()
+        if not avail:
+            msg = "AI hints aren't available on this computer. Import hints from a file instead."
+            self._set_status(msg)
+            return
+        llm_only = all(v.get("processed") for v in self.project.views)
+        self.start_analysis(run_llm=True, llm_only=llm_only, include_side=bool(self.llm_include_side_check.isChecked()))
+
+    def _update_next_availability(self) -> None:
+        if self.step == 1:
+            self.next_btn.setEnabled(bool(self.project.views))
+
+    def _local_llm_available(self) -> bool:
+        script = Path.cwd() / "scripts" / "analyze_views_llm.py"
+        repo_root = Path.cwd()
+        for parent in Path(__file__).resolve().parents:
+            if (parent / "scripts" / "analyze_views_llm.py").is_file():
+                script = parent / "scripts" / "analyze_views_llm.py"
+                repo_root = parent
+                break
+        py = repo_root / ".tmp" / "tools" / "mlx-vlm-env" / "bin" / "python"
+        self._llm_script = script
+        self._llm_py = py
+        self._llm_root = repo_root
+        return script.is_file() and py.is_file()
+
+    def run_local_llm(self, *, apply: bool = True, refresh: bool = True, include_side: bool = False) -> dict[str, Any] | str:
+        """Synchronous LLM-hints runner (kept for tests/API callers)."""
+        if not self._local_llm_available():
+            msg = "AI hints aren't available on this computer. Import hints from a file instead."
+            self._set_status(msg)
+            return msg
+        selected = select_llm_views(self.project, include_side)
+        if not selected:
+            msg = "No processed top/bottom photos for AI hints."
+            self._set_status(msg)
+            return msg
+        manifest_path = self.project.dir / "llm_manifest.json"
+        manifest = {"views": {}}
+        for v in selected:
+            entry: dict[str, Any] = {"path": v.get("llm_input") or v.get("photo")}
+            if v.get("llm_input") and v.get("llm_content_norm"):
+                entry["content_norm"] = v["llm_content_norm"]
+            manifest["views"][v["name"]] = entry
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        out_json = self.project.dir / "llm_view_hints.json"
+        env = dict(os.environ)
+        cache = self._llm_root / ".tmp" / "tools" / "hf-cache"
+        if cache.is_dir():
+            env.setdefault("HF_HOME", str(cache))
+        try:
+            proc = subprocess.run(
+                [str(self._llm_py), str(self._llm_script), "--manifest", str(manifest_path), "--out", str(out_json)],
+                cwd=str(self._llm_root), env=env, capture_output=True, text=True, timeout=300,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            msg = f"AI hints failed: {exc}"
+            self._set_status(msg)
+            return msg
+        if proc.returncode != 0 or not out_json.is_file():
+            msg = f"AI hints failed: {(proc.stderr or proc.stdout)[-240:]}"
+            self._set_status(msg)
+            return msg
+        if apply:
+            try:
+                data = json.loads(out_json.read_text(encoding="utf-8"))
+                applied = self.project.apply_llm_hints(data)
+            except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                msg = f"AI hints could not be applied: {exc}"
+                self._set_status(msg)
+                return msg
+            self.last_llm_applied = applied
+            self.project.compute_guidance()
+            self.project.save()
+            if refresh:
+                self._refresh_all()
+                self._set_status(
+                    f"AI hints applied: {applied.get('features', 0)} labels, "
+                    f"{applied.get('ignored', 0)} items hidden."
+                )
+            return applied
+        return str(out_json)
+
+    def choose_hints_file(self) -> None:
+        if self._busy:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Import AI hints", str(Path.home()), "JSON hints (*.json);;All files (*)")
+        if path:
+            self.import_hints_file(path)
+
+    def import_hints_file(self, path: str | Path) -> None:
+        if self._busy:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            self._set_status(f"Could not read hints: {exc}")
+            return
+        try:
+            applied = self.project.apply_llm_hints(data)
+        except (TypeError, ValueError, KeyError) as exc:
+            self._set_status(f"Invalid hints file: {exc}")
+            return
+        self.project.compute_guidance()
+        self.project.save()
+        self.last_llm_applied = applied
+        self._refresh_all()
+        self._set_status(f"AI hints applied: {applied.get('features', 0)} labels, {applied.get('ignored', 0)} items hidden.")
+
+    def _refresh_analyze_page(self) -> None:
+        avail = self._local_llm_available()
+        if avail:
+            self.ai_hint_note.setText(
+                "Names parts and hides unrelated objects in top/bottom photos. Runs automatically during Analyze."
+            )
+        else:
+            self.ai_hint_note.setText(
+                "AI hints aren't available on this computer. Import hints from a file instead."
+            )
+        with QSignalBlocker(self.analyze_list):
+            self.analyze_list.clear()
+            cur = self._current_view()
+            for v in self.project.views:
+                status = "✓" if v.get("processed") else "…"
+                warn = "⚠" if v.get("status", "").startswith("review") or v.get("method") in ("rectangle_fallback", "llm_bbox_fallback") else ""
+                dup = " · duplicate?" if v.get("duplicate_of") else ""
+                item = QListWidgetItem(f"{status} {v['role'].upper()} · {v['name']}{dup} {warn}".strip())
+                item.setData(Qt.ItemDataRole.UserRole, v["id"])
+                self.analyze_list.addItem(item)
+                if cur is not None and v["id"] == cur["id"]:
+                    self.analyze_list.setCurrentItem(item)
+        self.analyze_remove_btn.setEnabled(bool(self.project.views) and not self._busy)
+        self._refresh_analyze_selection()
+
+    def _on_analyze_item(self, row: int) -> None:
+        item = self.analyze_list.item(row)
+        if item is None:
+            return
+        self._selected_view_id = str(item.data(Qt.ItemDataRole.UserRole))
+        self._refresh_analyze_selection()
+
+    def _refresh_analyze_selection(self) -> None:
+        v = self._current_view()
+        if v is None:
+            self.analyze_title.setText("No photo selected")
+            self.analyze_preview.set_source(None)
+            self.analyze_checklist.setText("Import and analyze photos first.")
+            self.analyze_notes.setText("")
+            return
+        self.analyze_title.setText(f"{v['role'].upper()} · {v['name']}")
+        use_clean = self._preview_cleaned
+        if use_clean:
+            path = v.get("llm_input") or v.get("plane_image") or v.get("photo")
+        else:
+            try:
+                path = self.project.oriented_photo_path(v["id"])
+            except Exception:
+                path = v.get("photo")
+        self.analyze_preview.set_source(path if path and Path(path).is_file() else v.get("photo"))
+        with QSignalBlocker(self.cleaned_btn), QSignalBlocker(self.original_btn):
+            self.cleaned_btn.setChecked(use_clean)
+            self.original_btn.setChecked(not use_clean)
+        with QSignalBlocker(self.role_combo), QSignalBlocker(self.rotate_combo), QSignalBlocker(self.flip_check):
+            idx = self.role_combo.findData(v.get("role", "top"))
+            self.role_combo.setCurrentIndex(max(0, idx))
+            idxr = self.rotate_combo.findData(int(v.get("rotation_deg", 0) or 0) % 360)
+            self.rotate_combo.setCurrentIndex(max(0, idxr))
+            self.flip_check.setChecked(bool(v.get("flip_h")))
+        m = v.get("metrics") or {}
+        pre = v.get("preprocess") or {}
+        nverts = len(v.get("outline_mm") or [])
+        concave = m.get("outline_concave")
+        fusion = m.get("outline_fusion") or {}
+        quality = float(((m.get("view_quality") or {}).get("overall") or 0.0))
+        quality_txt = "Good" if quality >= 0.6 else ("OK" if quality >= 0.3 else "Check photo")
+        view_line = f"View: {str(v['role']).capitalize()} ({'manual' if v.get('role_source') == 'manual' else 'auto'})"
+        if v.get("llm_role") and v.get("llm_role") != v.get("role"):
+            view_line += f" · AI suggested {str(v['llm_role']).capitalize()}"
+        shape_line = f"Outline: {nverts} points"
+        if concave is not None:
+            shape_line += f" · {concave} concave"
+        if v.get("outline_source") == "fused_top_bottom" or fusion.get("fused"):
+            shape_line += " · fused top+bottom"
+        if v.get("shared_outline"):
+            shape_line += " · shared"
+        checklist = [f"Photo quality: {quality_txt}", view_line, shape_line]
+        self.analyze_checklist.setText("\n".join(checklist))
+        notes = []
+        if v.get("duplicate_of"):
+            notes.append("Duplicate photo — remove one copy.")
+        if str(v.get("status", "")).startswith("review_outline") or v.get("method") in ("rectangle_fallback", "llm_bbox_fallback"):
+            notes.append("Low-confidence outline — adjust points in Outline.")
+        if v.get("hints") and v["hints"].get("notes"):
+            notes.append("AI note: " + str(v["hints"].get("notes"))[:160])
+        sa = v.get("side_analysis") if v.get("role") in SIDE_ROLES else None
+        if isinstance(sa, dict) and sa.get("status") == "ok":
+            segs = sa.get("segments") or []
+            seg_txt = ", ".join(f"{s.get('label')} {float(s.get('height_mm', 0.0)):.1f} mm" for s in segs[:4])
+            if seg_txt:
+                notes.append("Measured heights: " + seg_txt)
+        elif isinstance(sa, dict) and sa.get("status") == "no_matching_connectors":
+            notes.append("No connectors assigned to this wall yet.")
+        self.analyze_notes.setText("\n".join(notes))
+
+    def set_preview_mode(self, *, cleaned: bool) -> None:
+        self._preview_cleaned = bool(cleaned)
+        self._refresh_analyze_selection()
+
+    def apply_role_transform(self) -> None:
+        if self._busy:
+            return
+        v = self._current_view()
+        if v is None:
+            return
+        role = str(self.role_combo.currentData() or v["role"])
+        rot = int(self.rotate_combo.currentData() or 0)
+        flip = bool(self.flip_check.isChecked())
+        try:
+            self.project.apply_view_role_transform(v["id"], role, rot, flip)
+        except (KeyError, ValueError) as exc:
+            self._set_status(str(exc))
+            return
+        self._refresh_all()
+        self._set_status(f"{v['name']}: {str(role).capitalize()}, {rot}°" + (", flipped" if flip else "") + ".")
+
+    # ------------------------------------------------------- step 3 outline --
+    def _refresh_outline_page(self) -> None:
+        # rebuild tabs
+        while self.outline_tabs_layout.count():
+            item = self.outline_tabs_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        rows = self._outline_views()
+        if not rows:
+            self.outline_title.setText("No plan view")
+            self.outline_info.setText("Import/assign a top or bottom photo in Analyze.")
+            self.outline_canvas.set_image(None)
+            return
+        current = self._outline_view_id
+        if current is None or not any(v["id"] == current for _k, v in rows):
+            current = rows[0][1]["id"]
+        self._outline_view_id = current
+        for key, v in rows:
+            label = "Top + Bottom" if key == "top_bottom" else key.capitalize()
+            btn = make_button(label, variant="outline", size="small")
+            btn.setCheckable(True)
+            btn.setProperty("role", "scope")
+            btn.setChecked(v["id"] == current)
+            btn.clicked.connect(lambda _c=False, vid=v["id"]: self.select_outline_view(vid))
+            self.outline_tabs_layout.addWidget(btn)
+        self._load_outline_view(current)
+
+    def select_outline_view(self, view_id: str) -> None:
+        self._outline_view_id = str(view_id)
+        self._refresh_outline_page()
+
+    def _load_outline_view(self, view_id: str) -> None:
+        try:
+            v = self.project.view(view_id)
+        except KeyError:
+            return
+        adapter = ViewState(self.project, v)
+        adapter.shape_edit_mode = True
+        adapter.planes_edit_mode = False
+        self._outline_adapter = adapter
+        self.outline_canvas.state = adapter
+        self.outline_canvas.show_uncut_reference = False
+        img = v.get("plane_image") or ""
+        img_rect: tuple[float, float, float, float] | None = None
+        pad = 0.0
+        padded = v.get("padded_plane_image") or ""
+        origin = v.get("padded_origin_mm") or []
+        size = v.get("padded_size_mm") or []
+        if (
+            v.get("role") in PLAN_ROLES
+            and padded
+            and Path(padded).is_file()
+            and len(origin) == 2
+            and len(size) == 2
+        ):
+            img = padded
+            x0, y0 = float(origin[0]), float(origin[1])
+            img_rect = (x0, y0, x0 + float(size[0]), y0 + float(size[1]))
+            lw, lh = adapter.board_dims()
+            pad = max(abs(x0), abs(y0), abs((x0 + float(size[0])) - lw), abs((y0 + float(size[1])) - lh), 12.0)
+        pad = max(pad, PLANE_PAD_MM)
+        self.outline_canvas.set_view_pad_mm(pad)
+        self.outline_canvas.set_image(img if img and Path(img).is_file() else None, rect_mm=img_rect)
+        self.outline_canvas.refresh_geometry(reset_view=True)
+        self.outline_add_btn.setChecked(False)
+        role = v["role"]
+        m = v.get("metrics") or {}
+        nt = len(v.get("outline_mm") or [])
+        self.outline_title.setText(f"Board outline · {role.upper()}")
+        txt = f"{nt} points"
+        if m.get("outline_concave") is not None:
+            txt += f" · {m.get('outline_concave')} concave"
+        self.outline_info.setText(txt)
+        if role in PLAN_ROLES:
+            role_views = self.project.views_for_role(role)
+            plan_views = [x for x in self.project.views if x.get("role") in PLAN_ROLES]
+            other = "BOTTOM" if role == "top" else "TOP"
+            other_count = len(self.project.views_for_role("bottom" if role == "top" else "top"))
+            suffix = f" · {role_views.index(v) + 1}/{len(role_views)}" if len(role_views) > 1 else ""
+            self.outline_title.setText(f"Board outline · {role.upper()}{suffix}")
+            if len(plan_views) > 1:
+                self.outline_title.setText(f"Board outline · {role.upper()}{suffix} · shared")
+                self.top_bottom_note.setText(f"Shared with {other.lower().capitalize()} — edits apply to both sides.")
+            elif other_count == 0:
+                self.top_bottom_note.setText(f"Only {role.upper()} — add a {other.lower()} photo to share the outline.")
+            else:
+                self.top_bottom_note.setText("Edits apply to the shared outline.")
+        else:
+            self.top_bottom_note.setText("Side profile — drag points to match the photo edges.")
+        self.outline_hint.setText("Click edge to add · drag to move · Delete removes")
+        with QSignalBlocker(self.width_edit), QSignalBlocker(self.depth_edit), QSignalBlocker(self.height_edit), QSignalBlocker(self.base_z_edit), QSignalBlocker(self.thickness_edit):
+            self.width_edit.setText(f"{self.project.width_mm:g}")
+            self.depth_edit.setText(f"{self.project.depth_mm:g}")
+            self.height_edit.setText(f"{self.project.height_mm:g}")
+            self.base_z_edit.setText(f"{self.project.board_top_z_mm:g}")
+            self.thickness_edit.setText(f"{self.project.board_thickness_mm:g}")
+        self._refresh_outline_point_fields()
+        self._refresh_outline_measurements(v)
+        self.outline_canvas.update()
+
+    def _refresh_outline_point_fields(self) -> None:
+        st = self._outline_adapter
+        if st is None:
+            return
+        idx = st.selected_shape_vertex
+        has = idx is not None and 0 <= idx < len(st.shape_draft)
+        for ed, val in ((self.pt_x, st.shape_draft[idx][0] if has else None), (self.pt_y, st.shape_draft[idx][1] if has else None)):
+            ed.setEnabled(has)
+            with QSignalBlocker(ed):
+                ed.setText(f"{float(val):.3f}" if val is not None else "")
+        self.outline_delete_btn.setEnabled(has and len(st.shape_draft) > 3)
+        if not has:
+            self.outline_point_title.setText("Click a point on the outline.")
+            self.outline_selected_edges.setText("")
+            return
+        n = len(st.shape_draft)
+        i_prev, i_next = (idx - 1) % n, (idx + 1) % n
+        self.outline_point_title.setText(f"Point V{idx + 1}")
+        curv = st.shape_draft[idx]
+        prev = st.shape_draft[i_prev]
+        nxt = st.shape_draft[i_next]
+
+        def _edge_text(a: list[float], b: list[float], ai: int, bi: int) -> str:
+            dx, dy = float(b[0]) - float(a[0]), float(b[1]) - float(a[1])
+            return f"V{ai + 1}→V{bi + 1}  {math.hypot(dx, dy):.2f} mm  (Δ {dx:.2f}, {dy:.2f})"
+
+        if n >= 3:
+            self.outline_selected_edges.setText(
+                _edge_text(prev, curv, i_prev, idx) + "\n" + _edge_text(curv, nxt, idx, i_next)
+            )
+        else:
+            self.outline_selected_edges.setText("")
+
+    def _refresh_outline_measurements(self, v: dict[str, Any] | None = None, poly: list[list[float]] | None = None) -> None:
+        if poly is None:
+            st = self._outline_adapter
+            if st is not None and v is not None and str(st.view.get("id")) == str(v.get("id")):
+                poly = [[float(p[0]), float(p[1])] for p in st.shape_draft]
+            elif v is not None:
+                poly = [[float(p[0]), float(p[1])] for p in (v.get("outline_mm") or [])]
+            else:
+                poly = []
+        meas = measure_outline_mm(poly or [])
+        self.outline_measure_label.setText(
+            f"Outline extents: {float(meas['width_mm']):.2f} × {float(meas['height_mm']):.2f} mm · "
+            f"perimeter {float(meas['perimeter_mm']):.2f} mm"
+        )
+        edges = meas.get("edges_mm") or []
+        if edges:
+            n = len(edges)
+            parts = [f"V{i + 1}→V{(i + 1) % n + 1} {float(length):.2f}" for i, length in enumerate(edges)]
+            self.outline_edges_label.setText("All edges (mm): " + " · ".join(parts))
+        else:
+            self.outline_edges_label.setText("")
+
+    def _on_outline_add_toggled(self, checked: bool) -> None:
+        st = self._outline_adapter
+        if st is None:
+            return
+        st.shape_add_mode = bool(checked)
+        self.outline_canvas.update()
+
+    def _outline_escape(self) -> None:
+        st = self._outline_adapter
+        if st is None:
+            return
+        st.shape_add_mode = False
+        with QSignalBlocker(self.outline_add_btn):
+            self.outline_add_btn.setChecked(False)
+        st.selected_shape_vertex = None
+        self._refresh_outline_point_fields()
+        self.outline_canvas.update()
+
+    def _on_outline_canvas_changed(self, kind: str) -> None:
+        if self._updating or self._outline_adapter is None or self._outline_view_id is None:
+            return
+        st = self._outline_adapter
+        if kind == "selection":
+            self._refresh_outline_point_fields()
+            return
+        if kind == "shape":
+            v = self.project.view(self._outline_view_id)
+            try:
+                self.project.update_outline(v["id"], st.shape_draft)
+            except ValueError as exc:
+                self._set_status(str(exc))
+                return
+            self.project.save()
+            self._refresh_outline_point_fields()
+            self._refresh_outline_info_light(v)
+            self._refresh_outline_measurements(v)
+            self.outline_canvas.update()
+            self._refresh_guidance()
+
+    def _refresh_outline_info_light(self, v: dict[str, Any]) -> None:
+        m = v.get("metrics") or {}
+        nt = len(v.get("outline_mm") or [])
+        txt = f"{nt} points"
+        if m.get("outline_concave") is not None:
+            txt += f" · {m.get('outline_concave')} concave"
+        self.outline_info.setText(txt)
+
+    def _on_outline_point_edited(self) -> None:
+        st = self._outline_adapter
+        if st is None or self._outline_view_id is None:
+            return
+        idx = st.selected_shape_vertex
+        if idx is None or idx >= len(st.shape_draft):
+            return
+        try:
+            x, y = float(self.pt_x.text().replace(",", ".")), float(self.pt_y.text().replace(",", "."))
+        except ValueError:
+            self._set_status("Point coordinates must be numbers.")
+            return
+        xmin, ymin, xmax, ymax = st.outline_edit_bounds()
+        if not (math.isfinite(x) and math.isfinite(y)) or not (xmin - 1e-6 <= x <= xmax + 1e-6 and ymin - 1e-6 <= y <= ymax + 1e-6):
+            self._set_status(
+                f"Point must stay within X {xmin:.1f}…{xmax:.1f} mm, Y {ymin:.1f}…{ymax:.1f} mm (padded photo margin)."
+            )
+            return
+        st.shape_draft[idx] = [round(x, 4), round(y, 4)]
+        try:
+            self.project.update_outline(self._outline_view_id, st.shape_draft)
+        except ValueError as exc:
+            self._set_status(str(exc))
+            return
+        self.project.save()
+        self._refresh_outline_point_fields()
+        self._refresh_outline_measurements(self.project.view(self._outline_view_id))
+        self.outline_canvas.update()
+        self._refresh_guidance()
+
+    def _delete_outline_selection(self) -> None:
+        st = self._outline_adapter
+        if st is None or self._outline_view_id is None:
+            return
+        idx = st.selected_shape_vertex
+        if idx is None or idx >= len(st.shape_draft) or len(st.shape_draft) <= 3:
+            return
+        st.shape_draft.pop(idx)
+        st.selected_shape_vertex = min(idx, len(st.shape_draft) - 1)
+        try:
+            self.project.update_outline(self._outline_view_id, st.shape_draft)
+        except ValueError as exc:
+            self._set_status(str(exc))
+            return
+        self.project.save()
+        self._refresh_outline_point_fields()
+        self._refresh_outline_info_light(self.project.view(self._outline_view_id))
+        self._refresh_outline_measurements(self.project.view(self._outline_view_id))
+        self.outline_canvas.update()
+
+    def apply_dimensions(self) -> None:
+        def parse(ed: QLineEdit) -> float | None:
+            try:
+                val = float(ed.text().replace(",", "."))
+            except ValueError:
+                return None
+            return val if math.isfinite(val) else None
+
+        w, d, h, z, th = (parse(x) for x in (self.width_edit, self.depth_edit, self.height_edit, self.base_z_edit, self.thickness_edit))
+        if w is None or d is None or h is None or z is None or th is None or min(w, d, h, th) <= 0 or z < 0:
+            self._set_status("Board size and thickness must be greater than 0.")
+            return
+        self.project.rebuild_geometry(width_mm=w, depth_mm=d, height_mm=h, board_top_z_mm=z, board_thickness_mm=th)
+        self.project.compute_guidance()
+        self.project.save()
+        self._refresh_all()
+        top = self.project.top_view()
+        meas = (top or {}).get("outline_measurements") or {}
+        if meas:
+            self._set_status(
+                f"Board size {w:g} × {d:g} mm applied · outline "
+                f"{float(meas['width_mm']):.2f} × {float(meas['height_mm']):.2f} mm."
+            )
+        else:
+            self._set_status(f"Board size {w:g} × {d:g} mm applied, height {h:g} mm, PCB {th:g} mm.")
+
+    # -------------------------------------------------- step 4 parts/holes --
+    def _refresh_parts_page(self) -> None:
+        with QSignalBlocker(self.edit_view_combo):
+            self.edit_view_combo.clear()
+            for v in self._role_views():
+                self.edit_view_combo.addItem(f"{v['role'].upper()} · {v['name']}", v["id"])
+            if self._edit_view_id:
+                idx = self.edit_view_combo.findData(self._edit_view_id)
+                if idx >= 0:
+                    self.edit_view_combo.setCurrentIndex(idx)
+        if self._edit_scope == "holes":
+            top = self.project.top_view()
+            if top is not None:
+                self._edit_view_id = top["id"]
+                idx = self.edit_view_combo.findData(top["id"])
+                if idx >= 0:
+                    with QSignalBlocker(self.edit_view_combo):
+                        self.edit_view_combo.setCurrentIndex(idx)
+                self.edit_view_combo.setEnabled(False)
+            else:
+                self.edit_view_combo.setEnabled(False)
+        else:
+            self.edit_view_combo.setEnabled(True)
+            if not self._edit_view_id or not any(v["id"] == self._edit_view_id for v in self.project.views):
+                self._edit_view_id = self.project.views[0]["id"] if self.project.views else None
+        with QSignalBlocker(self.parts_scope_btn), QSignalBlocker(self.holes_scope_btn):
+            self.parts_scope_btn.setChecked(self._edit_scope == "parts")
+            self.holes_scope_btn.setChecked(self._edit_scope == "holes")
+        self._load_edit_view()
+        if self._edit_scope == "parts":
+            self.edit_add_btn.setText("+ Add part")
+            self.edit_add_btn.setEnabled(self._edit_adapter is not None and self._edit_adapter.planes_edit_mode)
+            self.edit_uncut_check.setVisible(True)
+            self.edit_uncut_check.setEnabled(True)
+            self.edit_hint.setText("Drag to move · corner handles resize · green = board edge, dashed = uncut reference.")
+            self.part_box.show()
+            self.parts_list_box.show()
+            self.hole_box.hide()
+            self.edit_title.setText("Part")
+            self._refresh_parts_list()
+        else:
+            self.edit_uncut_check.setVisible(False)
+            self.edit_add_btn.setText("+ Add hole")
+            self.edit_add_btn.setEnabled(self._edit_adapter is not None and self._edit_adapter.view.get("role") == "top")
+            self.edit_hint.setText("Drag holes to move · Delete removes")
+            self.part_box.hide()
+            self.parts_list_box.hide()
+            self.hole_box.show()
+            self.edit_title.setText("Hole")
+
+    def _load_edit_view(self) -> None:
+        if self._edit_scope == "holes":
+            v = self.project.top_view()
+        else:
+            v = None
+            if self._edit_view_id:
+                try:
+                    v = self.project.view(self._edit_view_id)
+                except KeyError:
+                    v = None
+            if v is None:
+                v = self._current_view()
+        if v is None:
+            self._edit_adapter = None
+            self.edit_canvas.set_image(None)
+            self._refresh_edit_inspector()
+            return
+        self._edit_view_id = v["id"]
+        adapter = ViewState(self.project, v)
+        if self._edit_scope == "parts":
+            adapter.shape_edit_mode = False
+            adapter.planes_edit_mode = True
+            adapter.plane_draft = [dict(f) for f in (v.get("features") or [])]
+        else:
+            adapter.shape_edit_mode = False
+            adapter.planes_edit_mode = False
+            adapter.selected_hole_id = None
+            adapter.hole_add_mode = False
+            adapter.hole_dirty = False
+        self._edit_adapter = adapter
+        self.edit_canvas.state = adapter
+        img = v.get("plane_image") or ""
+        img_rect: tuple[float, float, float, float] | None = None
+        if self._edit_scope == "parts":
+            self.edit_canvas.show_uncut_reference = bool(self.edit_uncut_check.isChecked())
+            padded = v.get("padded_plane_image") or ""
+            origin = v.get("padded_origin_mm") or []
+            size = v.get("padded_size_mm") or []
+            if padded and Path(padded).is_file() and len(origin) == 2 and len(size) == 2:
+                img = padded
+                x0, y0 = float(origin[0]), float(origin[1])
+                img_rect = (x0, y0, x0 + float(size[0]), y0 + float(size[1]))
+                lw, lh = adapter.board_dims()
+                pad = max(abs(x0), abs(y0), abs((x0 + float(size[0])) - lw), abs((y0 + float(size[1])) - lh), 12.0)
+                self.edit_canvas.set_view_pad_mm(pad)
+            else:
+                self.edit_canvas.set_view_pad_mm(12.0)
+        else:
+            self.edit_canvas.show_uncut_reference = False
+            self.edit_canvas.set_view_pad_mm(0.0)
+        self.edit_canvas.set_image(img if img and Path(img).is_file() else None, rect_mm=img_rect)
+        self.edit_canvas.refresh_geometry(reset_view=True)
+        self._refresh_edit_inspector()
+        self._update_parts_list_buttons()
+
+    def _refresh_parts_list(self) -> None:
+        if not hasattr(self, "parts_list"):
+            return
+        selected_keys: set[str] = set()
+        for item in self.parts_list.selectedItems():
+            data = item.data(Qt.ItemDataRole.UserRole) or {}
+            selected_keys.update(str(k) for k in data.get("member_keys") or [])
+        parts = self.project.joint_parts(include_disabled=True)
+        with QSignalBlocker(self.parts_list):
+            self.parts_list.clear()
+            for rep in parts:
+                both = bool(rep.get("seen_from_both_sides"))
+                disabled = bool(rep.get("disabled"))
+                tag = "TOP+BOTTOM" if both else str(rep.get("side", "?")).upper()
+                linked_roles = sorted({str(x.get("role")) for x in (rep.get("assigned_side_views") or []) if x.get("role")})
+                suffix = f" · linked {','.join(linked_roles)}" if linked_roles else ""
+                manual = " · manual" if rep.get("manual_joined") else ""
+                off = " · DISABLED" if disabled else ""
+                members = int(rep.get("member_count") or 1)
+                txt = f"{rep.get('label', 'Part')} · {tag} · {members} view{'s' if members != 1 else ''}{suffix}{manual}{off}"
+                item = QListWidgetItem(txt)
+                if disabled:
+                    item.setForeground(QColor("#64748b"))
+                keys = [str(k) for k in (rep.get("member_keys") or [])]
+                item.setData(Qt.ItemDataRole.UserRole, {
+                    "member_keys": keys,
+                    "id": rep.get("id"),
+                    "label": rep.get("label"),
+                    "kind": rep.get("kind"),
+                    "side": rep.get("side"),
+                    "seen_from_both_sides": both,
+                    "disabled": disabled,
+                    "assigned_side_views": rep.get("assigned_side_views") or [],
+                })
+                tip_lines = [
+                    f"{rep.get('label', '')} ({rep.get('kind', '')})",
+                    f"id: {rep.get('id', '')}",
+                    f"members: {', '.join(keys)}",
+                    f"views: {', '.join(str(v) for v in (rep.get('seen_in_views') or []))}",
+                ]
+                if rep.get("member_labels"):
+                    tip_lines.append(f"labels: {', '.join(str(x) for x in rep.get('member_labels') or [])}")
+                if linked_roles:
+                    tip_lines.append(f"assigned side views: {', '.join(linked_roles)}")
+                if disabled:
+                    tip_lines.append("disabled: excluded from cutouts/3D/exports")
+                item.setToolTip("\n".join(tip_lines))
+                self.parts_list.addItem(item)
+                if selected_keys and set(keys) & selected_keys:
+                    item.setSelected(True)
+        self._update_parts_list_buttons()
+
+    def _selected_part_rows(self) -> list[dict[str, Any]]:
+        if not hasattr(self, "parts_list"):
+            return []
+        return [dict(item.data(Qt.ItemDataRole.UserRole) or {}) for item in self.parts_list.selectedItems()]
+
+    def _update_parts_list_buttons(self) -> None:
+        if not hasattr(self, "parts_join_btn"):
+            return
+        rows = self._selected_part_rows()
+        all_keys = {str(k) for row in rows for k in (row.get("member_keys") or [])}
+        any_multi = any(len(row.get("member_keys") or []) > 1 for row in rows)
+        has_view = bool(self._edit_view_id or (self._edit_adapter is not None and self._edit_adapter.view.get("id")))
+        active_rows = [r for r in rows if not r.get("disabled")]
+        self.parts_join_btn.setEnabled(len(active_rows) >= 2 and len(all_keys) >= 2)
+        self.parts_split_btn.setEnabled(any_multi)
+        self.parts_assign_btn.setEnabled(bool(active_rows) and has_view)
+        self.parts_wall_btn.setEnabled(bool(active_rows))
+        if hasattr(self, "parts_remove_btn"):
+            self.parts_remove_btn.setEnabled(bool(rows))
+            self.parts_toggle_btn.setEnabled(bool(rows))
+            all_disabled = bool(rows) and all(bool(r.get("disabled")) for r in rows)
+            self.parts_toggle_btn.setText("Enable" if all_disabled else "Disable")
+
+    def _focus_part_in_current_view(self, member_keys: list[str]) -> None:
+        if self._edit_adapter is None or self._edit_scope != "parts":
+            return
+        vid = str(self._edit_view_id or self._edit_adapter.view.get("id") or "")
+        local_id = None
+        for key in member_keys:
+            if key.startswith(vid + ":"):
+                local_id = key.split(":", 1)[1]
+                break
+        if local_id is None:
+            return
+        for f in self._edit_adapter.plane_draft:
+            if str(f.get("id")) == local_id:
+                if f.get("disabled"):
+                    self._edit_adapter.selected_plane_id = None
+                    self._refresh_edit_inspector()
+                    self.edit_canvas.update()
+                    return
+                self._edit_adapter.selected_plane_id = local_id
+                self._refresh_edit_inspector()
+                self.edit_canvas.update()
+                return
+
+    def _on_parts_list_selection(self) -> None:
+        self._update_parts_list_buttons()
+        rows = self._selected_part_rows()
+        if len(rows) == 1:
+            self._focus_part_in_current_view([str(k) for k in (rows[0].get("member_keys") or [])])
+
+    def _on_parts_list_activated(self) -> None:
+        rows = self._selected_part_rows()
+        if not rows:
+            return
+        keys = [str(k) for k in (rows[0].get("member_keys") or [])]
+        if not keys or self._edit_scope != "parts":
+            return
+        vid = keys[0].split(":", 1)[0]
+        if vid != self._edit_view_id:
+            try:
+                self.project.view(vid)
+            except KeyError:
+                return
+            self._edit_view_id = vid
+            with QSignalBlocker(self.edit_view_combo):
+                idx = self.edit_view_combo.findData(vid)
+                if idx >= 0:
+                    self.edit_view_combo.setCurrentIndex(idx)
+            self._refresh_parts_page()
+            self._on_parts_list_selection()
+
+    def join_selected_parts(self) -> None:
+        rows = self._selected_part_rows()
+        keys = [str(k) for row in rows for k in (row.get("member_keys") or [])]
+        if len(rows) < 2 or len(keys) < 2:
+            self._set_status("Select two or more components to join.")
+            return
+        self.project.join_part_keys(keys)
+        self.project.project_cutouts()
+        self.project.save()
+        self._refresh_parts_page()
+        self._refresh_guidance()
+        self._set_status(f"Joined {len(rows)} parts.")
+
+    def split_selected_part(self) -> None:
+        rows = self._selected_part_rows()
+        if len(rows) != 1:
+            self._set_status("Select one merged component to split.")
+            return
+        keys = [str(k) for k in (rows[0].get("member_keys") or [])]
+        if len(keys) < 2:
+            self._set_status("Selected component has only one part.")
+            return
+        self.project.split_part_keys(keys)
+        self.project.project_cutouts()
+        self.project.save()
+        self._refresh_parts_page()
+        self._refresh_guidance()
+        self._set_status(f"Split into {len(keys)} parts.")
+
+    def assign_selected_to_current_view(self) -> None:
+        rows = self._selected_part_rows()
+        if not rows:
+            self._set_status("Select a component first.")
+            return
+        target_vid = str(self._edit_view_id or (self._edit_adapter.view.get("id") if self._edit_adapter else "") or "")
+        if not target_vid:
+            self._set_status("Choose a target view first.")
+            return
+        target = self.project.view(target_vid)
+        keys = [str(k) for k in (rows[0].get("member_keys") or [])]
+        try:
+            result = self.project.assign_part_to_view(keys, target_vid, wall=target["role"] if target["role"] not in PLAN_ROLES else None)
+        except ValueError as exc:
+            self._set_status(str(exc))
+            return
+        self.project.project_cutouts()
+        self.project.save()
+        self._refresh_parts_page()
+        self._refresh_guidance()
+        self._focus_part_in_current_view([str(result.get("member_key") or "")])
+        self._set_status(
+            f"Copied {rows[0].get('label', 'component')} to {target['role'].capitalize()} view"
+            + ("" if not result.get("unchanged") else " (already present)")
+            + "."
+        )
+
+    def set_selected_part_wall(self) -> None:
+        rows = self._selected_part_rows()
+        keys = [str(k) for row in rows for k in (row.get("member_keys") or [])]
+        if not keys:
+            self._set_status("Select a component first.")
+            return
+        wall = self.parts_wall_combo.currentData() or None
+        self.project.set_part_wall(keys, wall)
+        self.project.project_cutouts()
+        self.project.save()
+        self._refresh_parts_page()
+        self._refresh_guidance()
+        self._set_status(
+            f"{rows[0].get('label', 'Component')}: wall {wall.capitalize() if wall else 'Auto'}."
+        )
+
+    def remove_selected_parts(self) -> None:
+        rows = self._selected_part_rows()
+        keys = [str(k) for row in rows for k in (row.get("member_keys") or [])]
+        if not rows or not keys:
+            self._set_status("Select a component to remove.")
+            return
+        labels = ", ".join(str(r.get("label", "component")) for r in rows[:3])
+        self.project.remove_part_keys(keys)
+        self._refresh_parts_page()
+        self._refresh_guidance()
+        self._set_status(f"Removed {labels}.")
+
+    def toggle_selected_parts_disabled(self) -> None:
+        rows = self._selected_part_rows()
+        keys = [str(k) for row in rows for k in (row.get("member_keys") or [])]
+        if not rows or not keys:
+            self._set_status("Select a component to disable or enable.")
+            return
+        all_disabled = all(bool(r.get("disabled")) for r in rows)
+        target_disabled = not all_disabled
+        self.project.set_parts_disabled(keys, target_disabled)
+        self._refresh_parts_page()
+        self._refresh_guidance()
+        self._set_status(
+            (f"Disabled {len(rows)} part{'s' if len(rows) != 1 else ''} — hidden from cutouts, 3D and exports."
+             if target_disabled
+             else f"Enabled {len(rows)} part{'s' if len(rows) != 1 else ''}.")
+        )
+
+    def _on_uncut_toggled(self, checked: bool) -> None:
+        self.edit_canvas.show_uncut_reference = bool(checked) and self._edit_scope == "parts"
+        self.edit_canvas.update()
+
+    def _on_edit_view_combo(self) -> None:
+        if self._edit_scope != "parts":
+            return
+        vid = self.edit_view_combo.currentData()
+        if vid:
+            self._edit_view_id = str(vid)
+            self._load_edit_view()
+            self._refresh_parts_page()
+
+    def set_edit_scope(self, scope: str) -> None:
+        self._edit_scope = "holes" if scope == "holes" else "parts"
+        self._refresh_parts_page()
+
+    def add_edit_item(self) -> None:
+        st = self._edit_adapter
+        if st is None:
+            return
+        if self._edit_scope == "parts":
+            v = self.project.view(self._edit_view_id or st.view["id"])
+            local_w, local_h = st.board_dims()
+            used = {str(f.get("id")) for f in st.plane_draft}
+            n = len(st.plane_draft) + 1
+            while f"N{n}" in used:
+                n += 1
+            w = min(8.0, local_w * 0.8)
+            h = min(5.0, local_h * 0.6)
+            f = {
+                "id": f"N{n}", "kind": "connector", "label": "Connector",
+                "x_mm": round((local_w - w) / 2.0, 3), "y_mm": round((local_h - h) / 2.0, 3),
+                "w_mm": round(w, 3), "h_mm": round(h, 3), "height_mm": 6.0, "z_mm": 0.0,
+                "confidence": 1.0, "source": "manual", "confirmed": True, "color": "#f97316",
+            }
+            st.plane_draft.append(f)
+            st.selected_plane_id = f["id"]
+            st.plane_dirty = True
+            self.project.update_features(v["id"], st.plane_draft)
+            self.project.project_cutouts()
+            self.project.save()
+            self._refresh_edit_inspector()
+            self.f_label.setFocus()
+            self.f_label.selectAll()
+            self.edit_canvas.update()
+        else:
+            st.hole_add_mode = not st.hole_add_mode
+            self.edit_canvas.setFocus()
+            self.edit_add_btn.setText("Click inside board…" if st.hole_add_mode else "+ Add hole")
+            self.edit_canvas.update()
+
+    def _on_hole_added(self) -> None:
+        st = self._edit_adapter
+        if st is None:
+            return
+        self._sync_holes_from_adapter()
+        self._refresh_edit_inspector()
+        self.edit_canvas.update()
+
+    def _edit_escape(self) -> None:
+        st = self._edit_adapter
+        if st is None:
+            return
+        st.hole_add_mode = False
+        st.selected_hole_id = None
+        st.selected_plane_id = None
+        self._refresh_edit_inspector()
+        self.edit_canvas.update()
+
+    def _on_edit_error(self, message: str) -> None:
+        self.edit_error.setText(message)
+        self.edit_error.show()
+
+    def _clear_edit_error(self) -> None:
+        self.edit_error.hide()
+        self.edit_error.setText("")
+
+    def delete_edit_selection(self) -> None:
+        st = self._edit_adapter
+        if st is None:
+            return
+        if self._edit_scope == "parts":
+            pid = st.selected_plane_id
+            if not pid:
+                return
+            v = self.project.view(self._edit_view_id or st.view["id"])
+            self.project.remove_part_keys([f"{v['id']}:{pid}"])
+            self._refresh_parts_page()
+            self._refresh_guidance()
+            self._set_status("Removed component.")
+        else:
+            hid = st.selected_hole_id
+            if not hid:
+                return
+            st.hole_draft = [h for h in st.hole_draft if h.id != hid]
+            st.selected_hole_id = None
+            self._sync_holes_from_adapter()
+            self._refresh_edit_inspector()
+            self.edit_canvas.update()
+
+    def _sync_holes_from_adapter(self) -> None:
+        st = self._edit_adapter
+        top = self.project.top_view()
+        if st is None or top is None:
+            return
+        holes = []
+        for h in st.hole_draft:
+            holes.append({
+                "id": h.id, "x_mm": round(float(h.x_mm), 4), "y_mm": round(float(h.y_mm), 4),
+                "diameter_mm": round(float(h.diameter_mm), 4), "confidence": 1.0,
+                "source": h.source, "kind": "hole",
+                "evidence": {"label": "manual" if h.source == "manual" else "edited"},
+                "accepted": True,
+            })
+        self.project.update_plan_holes(holes)
+
+    def _on_edit_canvas_changed(self, kind: str) -> None:
+        if self._updating or self._edit_adapter is None:
+            return
+        st = self._edit_adapter
+        if kind == "selection":
+            self._refresh_edit_inspector()
+            self.edit_canvas.update()
+            return
+        if kind == "plane":
+            f = st.selected_plane()
+            if f is not None:
+                f["confirmed"] = True
+                if str(f.get("source", "")) in ("cv", "vlm+cv"):
+                    f["source"] = "manual"
+            v = self.project.view(self._edit_view_id or st.view["id"])
+            try:
+                self.project.update_features(v["id"], st.plane_draft)
+            except ValueError as exc:
+                self._on_edit_error(str(exc))
+                return
+            self.project.project_cutouts()
+            self.project.save()
+            self._refresh_edit_inspector()
+            self.edit_canvas.update()
+            return
+        if kind == "hole":
+            self._sync_holes_from_adapter()
+            self._refresh_edit_inspector()
+            self.edit_canvas.update()
+
+    def _refresh_edit_inspector(self) -> None:
+        st = self._edit_adapter
+        if st is None:
+            return
+        if self._edit_scope == "parts":
+            f = st.selected_plane()
+            has = f is not None
+            for w in (self.f_label, self.f_kind, self.f_x, self.f_y, self.f_w, self.f_h, self.f_height):
+                w.setEnabled(has)
+            if has:
+                with QSignalBlocker(self.f_label):
+                    self.f_label.setText(str(f.get("label", "")))
+                with QSignalBlocker(self.f_kind):
+                    idx = self.f_kind.findData(str(f.get("kind", "connector")))
+                    self.f_kind.setCurrentIndex(max(0, idx))
+                for ed, key in ((self.f_x, "x_mm"), (self.f_y, "y_mm"), (self.f_w, "w_mm"), (self.f_h, "h_mm"), (self.f_height, "height_mm")):
+                    with QSignalBlocker(ed):
+                        ed.setText(f"{float(f.get(key, 0.0)):.3f}")
+                outline = st.board_outline()
+                corners = [(float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0))),
+                           (float(f.get("x_mm", 0.0)) + float(f.get("w_mm", 0.0)), float(f.get("y_mm", 0.0))),
+                           (float(f.get("x_mm", 0.0)) + float(f.get("w_mm", 0.0)), float(f.get("y_mm", 0.0)) + float(f.get("h_mm", 0.0))),
+                           (float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0)) + float(f.get("h_mm", 0.0)))]
+                outside = any(not st.point_in_board(x, y) for x, y in corners)
+                extra = []
+                if f.get("wall"):
+                    extra.append(f"Exits {str(f.get('wall')).capitalize()} wall")
+                if str(f.get("height_source") or "") == "side_view":
+                    extra.append("Height measured from side photos")
+                elif str(f.get("height_source") or "") == "manual":
+                    extra.append("Height set manually")
+                if f.get("assigned_from"):
+                    extra.append("Linked to another view")
+                member_key = f"{st.view.get('id')}:{f.get('id')}"
+                group = next((g for g in self.project.joint_parts() if member_key in (g.get("member_keys") or [])), None)
+                if group is not None and int(group.get("member_count") or 1) > 1:
+                    extra.append(
+                        "Seen from top and bottom" if group.get("seen_from_both_sides")
+                        else f"Seen in {len(group.get('member_keys') or [])} views"
+                    )
+                self.f_meta.setText(
+                    f"{f.get('id')}"
+                    + (" · Overhangs board edge" if outside else "")
+                    + (("\n" + "\n".join(extra)) if extra else "")
+                )
+            else:
+                for ed in (self.f_label, self.f_x, self.f_y, self.f_w, self.f_h, self.f_height):
+                    with QSignalBlocker(ed):
+                        ed.setText("")
+                self.f_meta.setText("Select a box on the canvas or click + Add part.")
+            self.edit_delete_btn.setEnabled(has)
+        else:
+            h = st.selected_hole()
+            has = h is not None
+            for ed in (self.h_x, self.h_y, self.h_d):
+                ed.setEnabled(has)
+            if has:
+                for ed, val in ((self.h_x, h.x_mm), (self.h_y, h.y_mm), (self.h_d, h.diameter_mm)):
+                    with QSignalBlocker(ed):
+                        ed.setText(f"{float(val):.3f}")
+                self.h_meta.setText(f"Hole {h.id} · {h.source}")
+            else:
+                for ed in (self.h_x, self.h_y, self.h_d):
+                    with QSignalBlocker(ed):
+                        ed.setText("")
+                self.h_meta.setText("Select a hole or click + Add hole.")
+            self.edit_delete_btn.setEnabled(has)
+
+    def _on_part_edited(self) -> None:
+        st = self._edit_adapter
+        f = st.selected_plane() if st is not None else None
+        if st is None or f is None or self._edit_scope != "parts":
+            return
+        lw, lh = st.board_dims()
+        try:
+            vals = {k: float(ed.text().replace(",", ".")) for k, ed in (("x_mm", self.f_x), ("y_mm", self.f_y), ("w_mm", self.f_w), ("h_mm", self.f_h), ("height_mm", self.f_height))}
+        except ValueError:
+            self._on_edit_error("Part values must be numbers.")
+            return
+        lim = OVERHANG_LIMIT_MM
+        if (
+            any(not math.isfinite(v) for v in vals.values())
+            or vals["w_mm"] < 0.2 or vals["h_mm"] < 0.2 or vals["height_mm"] < 0
+            or vals["x_mm"] < -lim or vals["y_mm"] < -lim
+            or vals["x_mm"] + vals["w_mm"] > lw + lim
+            or vals["y_mm"] + vals["h_mm"] > lh + lim
+        ):
+            self._on_edit_error(
+                f"Keep the part within {lim:g} mm of the board edge; width/depth at least 0.2 mm, height ≥ 0. "
+                "Connectors may overhang the PCB edge."
+            )
+            return
+        self._clear_edit_error()
+        height_changed = abs(float(f.get("height_mm", 0.0)) - float(vals.get("height_mm", 0.0))) > 1e-6
+        f.update({k: round(v, 4) for k, v in vals.items()})
+        f["label"] = self.f_label.text().strip()[:40] or "Part"
+        f["kind"] = str(self.f_kind.currentData() or "connector")
+        f["confirmed"] = True
+        if height_changed:
+            f["height_source"] = "manual"
+        if str(f.get("source", "")) in ("cv", "vlm+cv", "projected"):
+            f["source"] = "manual"
+        v = self.project.view(self._edit_view_id or st.view["id"])
+        try:
+            self.project.update_features(v["id"], st.plane_draft)
+        except ValueError as exc:
+            self._on_edit_error(str(exc))
+            return
+        self.project.project_cutouts()
+        self.project.save()
+        self._refresh_edit_inspector()
+        self.edit_canvas.update()
+
+    def _on_hole_edited(self) -> None:
+        st = self._edit_adapter
+        h = st.selected_hole() if st is not None else None
+        if st is None or h is None or self._edit_scope != "holes":
+            return
+        lw, lh = st.board_dims()
+        try:
+            x, y, d = float(self.h_x.text().replace(",", ".")), float(self.h_y.text().replace(",", ".")), float(self.h_d.text().replace(",", "."))
+        except ValueError:
+            self._on_edit_error("Hole values must be numbers.")
+            return
+        if not all(math.isfinite(v) for v in (x, y, d)) or d < 0.2 or d > 100 or not (0 <= x <= lw and 0 <= y <= lh) or not st.point_in_board(x, y):
+            self._on_edit_error(f"Hole must be inside board; Ø 0.2–100 mm.")
+            return
+        self._clear_edit_error()
+        h.x_mm, h.y_mm, h.diameter_mm = round(x, 4), round(y, 4), round(d, 4)
+        self._sync_holes_from_adapter()
+        self._refresh_edit_inspector()
+        self.edit_canvas.update()
+
+    # ------------------------------------------------------- step 5 export --
+    def _scene_data(self) -> dict[str, Any]:
+        top = self.project.top_view()
+        top_outline = (top or {}).get("outline_mm") or []
+        return {
+            "width_mm": self.project.width_mm,
+            "depth_mm": self.project.depth_mm,
+            "height_mm": self.project.height_mm,
+            "board_thickness_mm": self.project.board_thickness_mm,
+            "board_top_z_mm": self.project.board_top_z_mm,
+            "outline_mm": top_outline,
+            "views": self.project.views,
+            "parts": self.project.joint_parts(),
+            "connectors": self.project.all_connectors(),
+            "top_connectors": self.project.top_connectors(),
+            "holes": (top.get("board") or {}).get("holes", []) if top else [],
+            "side_measurements": self.project.side_measurements,
+            "thickness_measured_mm": self.project.thickness_measured_mm,
+        }
+
+    def _refresh_export_page(self) -> None:
+        top = self.project.top_view()
+        top_holes = len((top.get("board") or {}).get("holes") or []) if top else 0
+        conns = self.project.all_connectors()
+        parts = self.project.joint_parts()
+        n_top_parts = sum(1 for f in parts if f.get("side") == "top")
+        n_bot_parts = sum(1 for f in parts if f.get("side") == "bottom")
+        bottom = next((v for v in self.project.views if v["role"] == "bottom"), None)
+        both = top is not None and bottom is not None
+        fused = bool(((top or {}).get("metrics") or {}).get("outline_fusion", {}).get("fused"))
+        roles_have = {v["role"] for v in self.project.views}
+        side_cal = [v for v in self.project.views if v.get("role") in ("front", "back", "left", "right") and (v.get("side_analysis") or {}).get("status") == "ok"]
+        n_measured = sum(1 for p in parts if p.get("height_source") == "side_view")
+        checks = [
+            ("✓" if top is not None else "!") + f" Top outline: {len(top.get('outline_mm') or []) if top else 0} points",
+            ("✓" if both and fused else "•") + (" Bottom outline: shared with Top" if both and fused else (" Add a Bottom photo" if top is not None else " Add a Top photo")),
+            "•" + f" PCB thickness: {self.project.board_thickness_mm:g} mm",
+            ("✓" if self.project.top_connectors() else "!") + f" Top connectors: {len(self.project.top_connectors())} (all sides: {len(conns)})",
+            ("✓" if parts else "!") + f" Parts: {n_top_parts} top / {n_bot_parts} bottom",
+            "•" + f" Holes: {top_holes}",
+            ("✓" if {"front", "right"} <= roles_have else "•") + f" Side views: {', '.join(sorted(roles_have & {'front', 'right', 'left', 'back'})) or 'none'}",
+            ("✓" if side_cal else "•") + f" Connector heights: {n_measured} measured" + (f" from {len(side_cal)} side view{'s' if len(side_cal) != 1 else ''}" if side_cal else ""),
+        ]
+        self.export_checks.setText("\n".join(checks))
+        self.export_summary.setText(
+            f"Board {self.project.width_mm:g} × {self.project.depth_mm:g} mm · enclosure height {self.project.height_mm:g} mm · "
+            f"{len(self.project.views)} photo{'s' if len(self.project.views) != 1 else ''} · PCB {self.project.board_thickness_mm:g} mm"
+        )
+        self._refresh_3d()
+        self._refresh_export_2d()
+        self.set_export_preview(self._export_preview_mode)
+
+    def _refresh_3d(self) -> None:
+        data = self._scene_data()
+        self.export_3d.set_project_scene(data if self.project.views else None)
+        self.export_3d.show_enclosure = bool(self.enclosure_check.isChecked())
+
+    def _refresh_export_2d(self) -> None:
+        data = self._scene_data()
+        labels = {"top": "Top", "bottom": "Bottom", "front": "Front", "back": "Back", "left": "Left", "right": "Right"}
+        role_counts: dict[str, int] = {}
+        for v in self.project.views:
+            role_counts[str(v.get("role", ""))] = role_counts.get(str(v.get("role", "")), 0) + 1
+        entries: list[tuple[str, str, str]] = []
+        for v in self.project.views:
+            role = str(v.get("role", ""))
+            if role not in labels:
+                continue
+            suffix = f" · {v.get('name', '')}" if role_counts.get(role, 0) > 1 else ""
+            entries.append((str(v["id"]), role, f"{labels[role]}{suffix}"))
+        prev = self.export_2d_plane_combo.currentData()
+        with QSignalBlocker(self.export_2d_plane_combo):
+            self.export_2d_plane_combo.clear()
+            for vid, _role, text in entries:
+                self.export_2d_plane_combo.addItem(text, vid)
+            ids = [vid for vid, _r, _t in entries]
+            prefer = self.export_2d.selected_view_id() or prev
+            top_v = self.project.top_view()
+            if prev and prev in ids:
+                self.export_2d_plane_combo.setCurrentIndex(self.export_2d_plane_combo.findData(prev))
+            elif prefer and prefer in ids:
+                self.export_2d_plane_combo.setCurrentIndex(self.export_2d_plane_combo.findData(prefer))
+            elif top_v is not None and str(top_v["id"]) in ids:
+                self.export_2d_plane_combo.setCurrentIndex(self.export_2d_plane_combo.findData(str(top_v["id"])))
+            elif entries:
+                self.export_2d_plane_combo.setCurrentIndex(0)
+        vid = str(self.export_2d_plane_combo.currentData() or self.export_2d.view_id or "")
+        self.export_2d.set_project_scene(data if self.project.views else None, view_id=vid or None)
+
+    def _on_export_2d_role(self) -> None:
+        vid = str(self.export_2d_plane_combo.currentData() or "")
+        if not vid:
+            return
+        try:
+            v = self.project.view(vid)
+        except KeyError:
+            return
+        self.export_2d.set_role(str(v.get("role", "top")), view_id=vid)
+
+    def _on_enclosure_toggled(self, checked: bool) -> None:
+        self.export_3d.show_enclosure = bool(checked)
+        self.export_3d.update()
+
+    def set_export_preview(self, mode: str) -> None:
+        is3d = mode != "2d"
+        self._export_preview_mode = "3d" if is3d else "2d"
+        with QSignalBlocker(self.preview_3d_btn), QSignalBlocker(self.preview_2d_btn):
+            self.preview_3d_btn.setChecked(is3d)
+            self.preview_2d_btn.setChecked(not is3d)
+        self.export_stack.setCurrentIndex(0 if is3d else 1)
+        for w in (self.view_iso_btn, self.view_top_btn, self.view_bottom_btn, self.enclosure_check):
+            w.setVisible(is3d)
+        self.export_2d_plane_combo.setVisible(not is3d)
+        if is3d:
+            self.export_3d.update()
+        else:
+            if self.export_2d_plane_combo.count() == 0:
+                self._refresh_export_2d()
+            self.export_2d.update()
+
+    def choose_export_dir(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Export vector files", str(self.project.dir / "export"))
+        if path:
+            self.export_to(path)
+
+    def export_to(self, out_dir: str | Path) -> dict[str, Any]:
+        try:
+            files = self.project.export_all(out_dir)
+        except Exception as exc:  # noqa: BLE001
+            self.export_status.setText(f"Export failed: {exc}")
+            return {}
+        self.export_result = files
+        self.project.compute_guidance()
+        self.project.save()
+        planes = files.get("planes") or {}
+        folder = Path(out_dir).name or str(out_dir)
+        self.export_status.setText(f"Exported {len(planes)} views to {folder}.")
+        self.export_status.setToolTip(str(out_dir))
+        self.status_label.setText("")
+        self.open_export_btn.show()
+        self._refresh_export_page()
+        return files
+
+    def _open_export_folder(self) -> None:
+        target = Path(self.export_result.get("project_json", self.project.dir)).parent
+        if target.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))

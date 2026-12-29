@@ -1,0 +1,30 @@
+# Virtual environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Builds and generated output
+dist/
+build/
+outputs/
+*.spec
+
+# Local scratch/session data
+.tmp/
+*.tmp
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.opencode/
+
+# Local camera photos (sample fixture lives in fixtures/real/)
+/IMG_*.jpg

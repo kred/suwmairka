@@ -1,0 +1,203 @@
+# PCB Rebuild
+
+PCB Rebuild turns photos of a populated or bare PCB into dimensionally calibrated geometry for CAD and enclosure work. It runs entirely on your machine as a Python library, CLI, and native PySide6 desktop app.
+
+The pipeline uses deterministic computer vision (OpenCV, NumPy, SciPy, Pillow) for calibration, outline tracing, hole detection, part boxes, and exports. Optional local vision-language model hints can suggest labels and coarse boxes, but they never supply final coordinates or dimensions.
+
+![PCB Rebuild desktop app — Outline step](docs/assets/qt-app-flow-outline.jpg)
+
+## Features
+
+- **Calibrated board geometry** from a top-down photo and two independent caliper spans, with automatic perspective correction and board detection.
+- **Detailed outline tracing** from the solder-mask contour, including concave cut-outs. Top and bottom photos of the same board can be fused into one shared, mirrored outline.
+- **Hole detection and refinement** with candidate evidence, review controls, and manual add/edit/delete.
+- **Part and connector boxes** with editable labels, kinds, sizes, heights, and cross-view linking across top, bottom, and side views.
+- **Multi-view projects** for top, bottom, front, back, left, and right photos, including side-view connector cutouts and vertical height calibration.
+- **Editable shared geometry**: drag points and boxes on the padded rectified photo, enter exact millimetre values, join/split/disable/remove linked parts, and adjust board size, thickness, and enclosure height.
+- **3D and 2D validation previews** before export.
+- **CAD exports**: SVG, DXF, OBJ, and project JSON, plus `ports.json` for enclosure wall cut-outs.
+- **Native desktop workflow**: Photos → Analyze → Outline → Parts & holes → Export. No browser engine, local HTTP server, or network calls are used by the app.
+
+| Photos | Outline |
+| --- | --- |
+| ![Photos step](docs/assets/qt-app-flow-photos.jpg) | ![Outline step](docs/assets/qt-app-flow-outline.jpg) |
+
+| Parts & holes | 2D validation / export |
+| --- | --- |
+| ![Parts step](docs/assets/qt-app-flow-parts.jpg) | ![2D export preview](docs/assets/qt-app-flow-export-2d.jpg) |
+
+## Requirements
+
+- Python 3.12 or 3.13
+- [uv](https://github.com/astral-sh/uv) (recommended) or pip
+- For the desktop app: the `desktop` extra (`PySide6-Essentials`)
+- For packaging: `uv` and PyInstaller in a project-local build environment
+
+## Install
+
+```bash
+# Core library, CLI, native desktop app, and test tools
+uv sync --extra desktop --extra dev
+```
+
+Or with pip:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[desktop,dev]"
+```
+
+## Quick start
+
+### Desktop app
+
+```bash
+.venv/bin/pcbrebuild app          # or: .venv/bin/pcbrebuild-desktop
+```
+
+1. **Photos** — add photos of the same board, check quality/duplicate warnings, assign a plane label, and rotate/flip photos upright if needed.
+2. **Analyze** — run the non-blocking analysis. Review cleaned and original images, override roles, and optionally run or import local AI hints.
+3. **Outline** — verify or edit the shared board outline, adjust board width/depth/thickness, and check calculated edge lengths.
+4. **Parts & holes** — review detected components and holes, edit linked parts across views, and fix overhangs or cut-outs.
+5. **Export** — inspect the 3D/2D preview and write SVG, DXF, OBJ, and JSON files.
+
+### Command line
+
+```bash
+# Generate a synthetic demo board with ground truth
+.venv/bin/pcbrebuild synth --out outputs/synth --cases standard_100x65
+
+# Reconstruct from a photo: each measurement is x1,y1,x2,y2,length_mm
+.venv/bin/pcbrebuild reconstruct outputs/synth/standard_100x65/photo.jpg \
+  --measure "width=229.43,308.33,1193.63,154.00,100" \
+  --measure "height=229.43,308.33,328.85,946.00,65" \
+  --out outputs/standard
+
+# Capture-quality guide with suggested caliper spans
+.venv/bin/pcbrebuild guide fixtures/real/IMG_20261225_104626330_HDR.jpg \
+  --out outputs/guide/demo
+
+# Run the synthetic acceptance benchmark
+.venv/bin/pcbrebuild benchmark --out outputs/benchmark
+```
+
+Useful reconstruction options: `--corners "x,y; x,y; x,y; x,y"` (manual TL, TR, BR, BL), `--spec manifest.json`, `--rotate 90`, `--shape auto|rectangle|polygon`, `--ppm 20`, `--no-holes`. Run `pcbrebuild reconstruct --help` for all options.
+
+### Python
+
+```python
+from PIL import Image
+import numpy as np
+
+from pcbrebuild.models import Measurement
+from pcbrebuild.pipeline import reconstruct
+
+image = np.asarray(Image.open("board.jpg").convert("RGB"))
+measurements = [
+    Measurement("width", (120, 140), (980, 130), 100.0),
+    Measurement("height", (120, 140), (150, 720), 65.0),
+]
+rec = reconstruct(image, measurements, out_dir="outputs/my_board")
+print(rec.board.width_mm, rec.board.height_mm)
+```
+
+## Output files
+
+### Single-photo reconstruction
+
+| File | Contents |
+| --- | --- |
+| `report.json` | Board dimensions, corners, calibration diagnostics, edge support, holes, candidate evidence, part boxes, and processing diagnostics. |
+| `outline.svg` | Millimetre SVG with `BOARD_OUTLINE` and `HOLES` layers. |
+| `board.dxf` | R2010 DXF in millimetres, CAD Y-up, closed outline polyline and circles. |
+| `proposal_preview.svg` | Annotated outline and hole proposal for review. |
+| `rectified.png` | Raw rectified board image at the requested px/mm. |
+| `rectified_enhanced.png`, `rectified_edges.png`, `analysis_sheet.jpg` | Cleaned image, edge map, and review sheet. |
+| `straightening_proof.jpg`, `hole_candidates_sheet.jpg` | Perspective/rotation proof and hole-candidate review sheet. |
+| `preview_rectified.png`, `preview_photo.png` | Overlays on the rectified board and source photo. |
+| `enclosure.obj` (when planes exist) | PCB slab, holes, and extruded part boxes in millimetres. |
+
+### Multi-view project export
+
+`Export vector files…` writes:
+
+- `planes/<role>_<id>.svg` and `.dxf` — outline, connectors/cut-outs, features, holes, and labels per view.
+- `ports.json` — connector positions, heights, enclosure walls, and wall cut-outs.
+- `enclosure_project.obj` — PCB/plane sheets, connector volumes, and mounting holes.
+- `project.json` — editable project model used by the desktop app.
+- `index.json` — summary of exported files.
+
+## Optional local AI hints
+
+The deterministic pipeline does not require any model download. On macOS with Apple Silicon, optional helper scripts can run a local MLX vision-language model to propose semantics only:
+
+- `scripts/analyze_views_llm.py` — role, ignored-element, connector label, and outline-candidate hints for the multi-view workflow.
+- `scripts/detect_planes_llm.py` — part label and coarse-box hints for the single-photo part model.
+- `scripts/guided_hints.py` — tiled OCR/reference-designator hints from a rectified board.
+
+Hints are validated, snapped, or merged against deterministic geometry and remain unconfirmed until reviewed. The app's **Run AI hints** action expects a local environment at `.tmp/tools/mlx-vlm-env`; **Import hints…** works with exported JSON without that environment. See each script's `--help` for its interface.
+
+## Accuracy and limitations
+
+- **Calibration** requires two spans with independent directions (typically board width and height). One or parallel spans leave an aspect-ratio ambiguity and are rejected.
+- **Photos matter**: photograph the board roughly overhead, sharply focused, well lit, and mostly filling the frame. Review corner placement on populated or cluttered boards.
+- **Holes and parts** are best-effort detections with review controls; populated boards can produce false candidates.
+- **3D geometry** for parts uses editable box approximations and heuristic/side-view heights, not full ECAD models or metrology.
+- **Not a fabrication sign-off**: verify critical dimensions independently before manufacturing.
+- **Portability**: the desktop app is developed and tested on macOS; the source and PyInstaller build script support Linux and Windows, but those bundles are not tested in this repository.
+
+Detailed design notes are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Development
+
+```bash
+# Run tests (Qt tests use the offscreen platform)
+QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q
+
+# Run benchmark
+.venv/bin/pcbrebuild benchmark --out outputs/benchmark
+
+# Native app smoke test (writes smoke.json + screenshots)
+QT_QPA_PLATFORM=offscreen PCBREBUILD_SMOKE_SAVE_DIR=.tmp/qt_smoke/saved \
+  .venv/bin/python -m pcbrebuild.qtapp.app --smoke .tmp/qt_smoke
+
+# Build a standalone bundle for the current OS
+.venv/bin/python scripts/build_desktop_app.py
+```
+
+A few tests use optional local camera photos in the repository root (`IMG_20261229_*.jpg`) when present and are skipped on a clean checkout. The committed test fixtures are under `fixtures/`.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and contribution guidelines.
+
+## Project layout
+
+```text
+src/pcbrebuild/
+  geometry.py       homography and metric calibration solver
+  outline.py        board corner/edge detection
+  shape.py          outline tracing and polygon helpers
+  rectify.py        perspective rectification
+  imaging.py        enhancement, edge maps, proof artifacts
+  features.py       hole detection and candidate evidence
+  planes.py         part-box detection and hint merging
+  plane_project.py  multi-view project model, editing, and exports
+  pipeline.py       single-photo reconstruction pipeline
+  export.py         SVG, DXF, OBJ, and preview rendering
+  guide.py          capture helper and measurement guide
+  hints.py          optional OCR hint contract and reconciliation
+  synth.py          synthetic photo/ground-truth generator
+  benchmark.py      acceptance benchmark harness
+  cli.py            command-line interface
+  qtapp/            native PySide6 desktop application
+scripts/            packaging and optional local-model helpers
+tests/              pytest suite
+fixtures/           real-photo fixtures and licensed validation images
+docs/               architecture notes, screenshots, roadmap
+```
+
+## License and attribution
+
+PCB Rebuild is released under the [MIT License](LICENSE).
+
+The third-party PCB photos under `fixtures/validation/real_pcbs/` keep their original licenses (Public Domain, CC0, or CC BY 2.0); see [fixtures/validation/real_pcbs/ATTRIBUTION.md](fixtures/validation/real_pcbs/ATTRIBUTION.md). Optional model weights are not redistributed in this repository.

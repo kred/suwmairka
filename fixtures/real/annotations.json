@@ -1,0 +1,278 @@
+{
+  "file": "fixtures/real/IMG_20261225_104626330_HDR.jpg",
+  "sha256": "cc3c55f0dd02510a9acac1abac34cb2aab6bbe8b7cd24b6fcb37382852cdb211",
+  "camera": "sample PCB photo; EXIF orientation 6, 4080\u00d73060 stored -> 3060\u00d74080 after orientation",
+  "exif_orientation": 6,
+  "oriented_size_px": [
+    3060,
+    4080
+  ],
+  "description": "Sample photo of a populated PCB in an open enclosure on a cutting mat.",
+  "auto_detection_expected": "Green solder-mask outline detection; manual corner review recommended",
+  "cutting_mat_grid": {
+    "assumption": "Standard 1 cm (10 mm) printed cutting-mat grid; nominal, not caliper-verified.",
+    "square_mm": 10.0,
+    "method": "White grid lines located with Hough median parameters in the top-left clean grid area; intersections computed from line equations, rounded to 0.1 px. Annotation uncertainty is roughly 0.3-0.4 mm.",
+    "intersections_px": {
+      "1,1": [
+        264.9,
+        225.4
+      ],
+      "1,2": [
+        470.7,
+        228.1
+      ],
+      "1,3": [
+        670.0,
+        230.6
+      ],
+      "1,4": [
+        874.6,
+        233.2
+      ],
+      "1,5": [
+        1080.8,
+        235.8
+      ],
+      "2,1": [
+        244.2,
+        407.3
+      ],
+      "2,2": [
+        450.5,
+        412.5
+      ],
+      "2,3": [
+        651.0,
+        417.6
+      ],
+      "2,4": [
+        857.1,
+        422.8
+      ],
+      "2,5": [
+        1063.1,
+        428.0
+      ],
+      "3,1": [
+        222.4,
+        599.3
+      ],
+      "3,2": [
+        429.3,
+        605.6
+      ],
+      "3,3": [
+        631.3,
+        611.8
+      ],
+      "3,4": [
+        839.1,
+        618.1
+      ],
+      "3,5": [
+        1045.1,
+        624.4
+      ],
+      "4,1": [
+        199.7,
+        799.0
+      ],
+      "4,2": [
+        407.4,
+        805.2
+      ],
+      "4,3": [
+        611.1,
+        811.3
+      ],
+      "4,4": [
+        820.8,
+        817.6
+      ],
+      "4,5": [
+        1026.7,
+        823.8
+      ],
+      "5,1": [
+        177.4,
+        995.0
+      ],
+      "5,2": [
+        385.8,
+        1002.3
+      ],
+      "5,3": [
+        591.0,
+        1009.5
+      ],
+      "5,4": [
+        802.4,
+        1016.9
+      ],
+      "5,5": [
+        1008.3,
+        1024.1
+      ]
+    },
+    "calibration_corners_px": [
+      [
+        264.9,
+        225.4
+      ],
+      [
+        1080.8,
+        235.8
+      ],
+      [
+        1008.3,
+        1024.1
+      ],
+      [
+        177.4,
+        995.0
+      ]
+    ],
+    "calibration_nominal_mm": [
+      40.0,
+      40.0
+    ],
+    "calibration_measurements": [
+      {
+        "label": "grid half width",
+        "p1": [
+          264.9,
+          225.4
+        ],
+        "p2": [
+          670.0,
+          230.6
+        ],
+        "length_mm": 20.0
+      },
+      {
+        "label": "grid half height",
+        "p1": [
+          264.9,
+          225.4
+        ],
+        "p2": [
+          222.4,
+          599.3
+        ],
+        "length_mm": 20.0
+      }
+    ],
+    "reference_points": [
+      {
+        "name": "grid r3 c3",
+        "px": [
+          631.3,
+          611.8
+        ],
+        "mm": [
+          20.0,
+          20.0
+        ]
+      },
+      {
+        "name": "grid r3 c4",
+        "px": [
+          839.1,
+          618.1
+        ],
+        "mm": [
+          30.0,
+          20.0
+        ]
+      },
+      {
+        "name": "grid r2 c5",
+        "px": [
+          1063.1,
+          428.0
+        ],
+        "mm": [
+          40.0,
+          10.0
+        ]
+      },
+      {
+        "name": "grid r5 c2",
+        "px": [
+          385.8,
+          1002.3
+        ],
+        "mm": [
+          10.0,
+          40.0
+        ]
+      },
+      {
+        "name": "grid r4 c4",
+        "px": [
+          820.8,
+          817.6
+        ],
+        "mm": [
+          30.0,
+          30.0
+        ]
+      }
+    ]
+  },
+  "pcb_manual": {
+    "note": "User-supplied caliper dimensions for the nominal rectangular envelope of the whole PCB, ignoring corner cuts: longer edge 55 mm, shorter edge 18 mm. Corners are image-inspected approximate envelope points on the real photo; the spans are placed from TL to TR (55 mm) and TL to BL (18 mm). No hole ground truth was supplied; two mounting holes are clearly visible (bottom-left and top-right/edge), with others obscured/unclear.",
+    "corners_px": [
+      [
+        712.0,
+        1514.0
+      ],
+      [
+        2267.0,
+        1141.0
+      ],
+      [
+        2342.0,
+        1684.0
+      ],
+      [
+        769.0,
+        2041.0
+      ]
+    ],
+    "measurements": [
+      {
+        "label": "longer edge 55 mm (envelope)",
+        "p1": [
+          712.0,
+          1514.0
+        ],
+        "p2": [
+          2267.0,
+          1141.0
+        ],
+        "length_mm": 55.0
+      },
+      {
+        "label": "shorter edge 18 mm (envelope)",
+        "p1": [
+          712.0,
+          1514.0
+        ],
+        "p2": [
+          769.0,
+          2041.0
+        ],
+        "length_mm": 18.0
+      }
+    ],
+    "approx_envelope_mm": [
+      55.0,
+      18.0
+    ],
+    "visible_true_hole_like_features_expected": 2,
+    "hole_ground_truth": "not annotated; populated board creates many false positives with the bare-board detector",
+    "corner_method": "Fitted on real image: top line through top edges of three PCB lobes, left edge fitted to straight left boundary, bottom line fitted to straight bottom edge, right edge aligned to board right boundary under S1 connector. Corners are the nominal 55 x 18 mm uncut rectangle; some actual board corners are cut away."
+  }
+}
