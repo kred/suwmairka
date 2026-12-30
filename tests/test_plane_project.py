@@ -105,7 +105,7 @@ def test_connector_boxes_project_to_wall_cutouts_and_exports(tmp_path: Path) -> 
     right = proj.view("V2")
     assert len(front["features"]) == 2 and len(right["features"]) == 1
     f_usb = next(f for f in front["features"] if f["label"].startswith("USB-A"))
-    assert f_usb["source"] == "projected" and math.isclose(f_usb["x_mm"], 29.0) and math.isclose(f_usb["w_mm"], 14.0)
+    assert f_usb["source"] == "projected" and math.isclose(f_usb["x_mm"], 55.0 - 29.0 - 14.0) and math.isclose(f_usb["w_mm"], 14.0)
     assert math.isclose(f_usb["h_mm"], 12.0) and math.isclose(f_usb["y_mm"], 0.0)
     f_usbc = next(f for f in front["features"] if f["label"].startswith("USB-C"))
     assert math.isclose(f_usbc["y_mm"], 12.0 - 3.2, abs_tol=1e-3)
@@ -120,7 +120,7 @@ def test_connector_boxes_project_to_wall_cutouts_and_exports(tmp_path: Path) -> 
     assert set(by_label) == {"USB-A", "USB-C", "JST"}
     assert by_label["USB-A"]["top_center_mm"] == [36.0, 3.0]
     assert by_label["USB-A"]["wall"] == "front" and by_label["JST"]["wall"] == "right"
-    assert by_label["USB-A"]["wall_rect_mm"][0] == 29.0
+    assert by_label["USB-A"]["wall_rect_mm"][0] == 12.0
 
     top_svg = ET.parse(files["planes"]["top"]["svg"]).getroot()
     ns = "{http://www.w3.org/2000/svg}"

@@ -211,14 +211,15 @@ def test_bottom_side_connector_projects_to_wall_cutout_and_ports(tmp_path: Path)
     cut = back_cuts[0]
     assert cut["side"] == "bottom" and cut["label"].startswith("Bottom JST")
     assert cut["wall"] == "back"
-    # Back wall local x = W - (x+w) = 55 - (41+4) = 10; bottom connectors anchor at wall base.
-    assert cut["x_mm"] == pytest.approx(10.0) and cut["w_mm"] == pytest.approx(4.0)
-    assert cut["y_mm"] == pytest.approx(12.0 - 6.0) and cut["h_mm"] == pytest.approx(6.0)
+    # Back wall is unmirrored relative to top x: physical x=41..45 -> back u=41..45.
+    assert cut["x_mm"] == pytest.approx(41.0) and cut["w_mm"] == pytest.approx(4.0)
+    # Bottom-mounted cutout sits below the PCB slab (board top + thickness).
+    assert cut["y_mm"] == pytest.approx(12.0 + 1.6) and cut["h_mm"] == pytest.approx(6.0)
     ports = build_ports_export(proj)["ports"]
     bottom_port = next(p for p in ports if p["label"] == "Bottom JST")
     assert bottom_port["side"] == "bottom" and bottom_port["wall"] == "back"
     assert bottom_port["top_rect_mm"] == pytest.approx([41.0, 10.0, 4.0, 6.0])
-    assert bottom_port["wall_rect_mm"] == pytest.approx([10.0, 6.0, 4.0, 6.0])
+    assert bottom_port["wall_rect_mm"] == pytest.approx([41.0, 13.6, 4.0, 6.0])
     top_port = next(p for p in ports if p["label"] == "USB-A")
     assert top_port["side"] == "top" and top_port["wall"] == "front"
 
@@ -525,7 +526,7 @@ def test_drag_edits_sync_linked_top_bottom_and_side_views(tmp_path: Path) -> Non
     bottom_feat = next(f for f in bottom["features"] if f["id"] == "B1")
     assert bottom_feat["x_mm"] == pytest.approx(55.0 - 14.0 - 12.0)
     front_cut = next(f for f in front["features"] if "USB-C" in str(f.get("label")) and not f.get("disabled"))
-    assert front_cut["x_mm"] == pytest.approx(14.0)
+    assert front_cut["x_mm"] == pytest.approx(55.0 - 14.0 - 12.0)
     assert front_cut["w_mm"] == pytest.approx(12.0)
     assert front_cut["y_mm"] == pytest.approx(12.0 - 3.2)
     assert front_cut["h_mm"] == pytest.approx(3.2)
@@ -556,7 +557,7 @@ def test_drag_edits_sync_linked_top_bottom_and_side_views(tmp_path: Path) -> Non
     assert top_feat["x_mm"] == pytest.approx(55.0 - 30.0 - 12.0)
     assert top_feat["y_mm"] == pytest.approx(0.5)
     front_cut = next(f for f in front["features"] if "USB-C" in str(f.get("label")) and not f.get("disabled"))
-    assert front_cut["x_mm"] == pytest.approx(13.0)
+    assert front_cut["x_mm"] == pytest.approx(55.0 - 13.0 - 12.0)
 
     # 4. Drag the front-wall cutout: linked plan members (top + mirrored bottom) move.
     ff = [dict(f) for f in front["features"]]
@@ -568,8 +569,8 @@ def test_drag_edits_sync_linked_top_bottom_and_side_views(tmp_path: Path) -> Non
     proj.update_features(front["id"], ff)
     top_feat = next(f for f in top["features"] if f["id"] == "C1")
     bottom_feat = next(f for f in bottom["features"] if f["id"] == "B1")
-    assert top_feat["x_mm"] == pytest.approx(20.0) and top_feat["w_mm"] == pytest.approx(10.0)
-    assert bottom_feat["x_mm"] == pytest.approx(55.0 - 20.0 - 10.0)
+    assert top_feat["x_mm"] == pytest.approx(55.0 - 20.0 - 10.0) and top_feat["w_mm"] == pytest.approx(10.0)
+    assert bottom_feat["x_mm"] == pytest.approx(20.0)
     assert bottom_feat["w_mm"] == pytest.approx(10.0)
 
     # 5. SideConn already auto-projects onto the nearest (right) wall; placing it
@@ -665,11 +666,13 @@ def test_side_view_vertical_edits_do_not_shift_plan_axes_or_overlap(tmp_path: Pa
     proj.project_cutouts()
     top_before = {f["id"]: (f["x_mm"], f["y_mm"], f["w_mm"], f["h_mm"], f["height_mm"]) for f in top["features"]}
     bottom_before = {f["id"]: (f["x_mm"], f["y_mm"], f["w_mm"], f["h_mm"], f["height_mm"]) for f in bottom["features"]}
-    front_sorted = sorted(front["features"], key=lambda f: float(f["x_mm"]))
-    assert len(front_sorted) == 2
+    assert len(front["features"]) == 2
+    usbc_front_id = next(
+        str(f["id"]) for f in front["features"] if "USB-C" in str(f.get("label"))
+    )
     # Move the front component vertically (y axis = z/height in front view) by +3 mm.
     ff = [dict(f) for f in front["features"]]
-    target = next(f for f in ff if str(f["id"]) == str(front_sorted[0]["id"]))
+    target = next(f for f in ff if str(f["id"]) == usbc_front_id)
     y_before = float(target["y_mm"])
     target["y_mm"] = y_before + 3.0
     proj.update_features(front["id"], ff)
@@ -683,7 +686,7 @@ def test_side_view_vertical_edits_do_not_shift_plan_axes_or_overlap(tmp_path: Pa
 
     # Vertical resize (height change) updates height only; top x/y/w/d stay fixed.
     ff = [dict(f) for f in front["features"]]
-    target = next(f for f in ff if str(f["id"]) == str(front_sorted[0]["id"]))
+    target = next(f for f in ff if str(f["id"]) == usbc_front_id)
     old_h = float(target["h_mm"])
     target["h_mm"] = old_h - 0.8
     target["y_mm"] = float(target["y_mm"]) + 0.8
@@ -698,13 +701,14 @@ def test_side_view_vertical_edits_do_not_shift_plan_axes_or_overlap(tmp_path: Pa
 
     # Horizontal move in front still mirrors to top/bottom x (shared 3D x axis).
     ff = [dict(f) for f in front["features"]]
-    target = next(f for f in ff if str(f["id"]) == str(front_sorted[0]["id"]))
+    target = next(f for f in ff if str(f["id"]) == usbc_front_id)
     x0 = float(target["x_mm"])
     target["x_mm"] = x0 + 2.0
     proj.update_features(front["id"], ff)
     top_c1 = next(f for f in top["features"] if f["id"] == "C1")
     bottom_b1 = next(f for f in bottom["features"] if f["id"] == "B1")
-    assert float(top_c1["x_mm"]) == pytest.approx(top_before["C1"][0] + 2.0)
+    # Front local u is mirrored: nudging the front box right moves physical top x left.
+    assert float(top_c1["x_mm"]) == pytest.approx(top_before["C1"][0] - 2.0)
     assert float(bottom_b1["x_mm"]) == pytest.approx(55.0 - float(top_c1["x_mm"]) - float(top_c1["w_mm"]))
     # Other top connectors untouched (no accidental overlap with C3).
     assert next(f for f in top["features"] if f["id"] == "C3")["x_mm"] == pytest.approx(top_before["C3"][0])
@@ -740,9 +744,9 @@ def test_obj_plane_sheets_mirror_back_and_left_like_wall_projection(tmp_path: Pa
             groups.setdefault(cur, []).append((x, y, z))
     back_v = groups["PLANE_back"]
     left_v = groups["PLANE_left"]
-    # Back local x 0..10 maps to physical x 45..55 (mirrored); left local x 0..10 maps to y 8..18.
-    assert min(p[0] for p in back_v) == pytest.approx(45.0)
-    assert max(p[0] for p in back_v) == pytest.approx(55.0)
+    # Back local x 0..10 is unmirrored physical x 0..10; left local x 0..10 maps to y 8..18.
+    assert min(p[0] for p in back_v) == pytest.approx(0.0)
+    assert max(p[0] for p in back_v) == pytest.approx(10.0)
     assert min(p[1] for p in left_v) == pytest.approx(8.0)
     assert max(p[1] for p in left_v) == pytest.approx(18.0)
 
@@ -1025,8 +1029,9 @@ def test_side_only_part_can_be_placed_on_a_plan_view(tmp_path: Path) -> None:
     ])
     side_row = next(p for p in proj.joint_parts(include_side_only=True, include_side_members=True) if p["label"] == "Wall cutout")
     res = proj.set_part_view_placement(side_row["member_keys"], bottom["id"], True)
-    # Front x=12..22 maps into the mirrored bottom local frame: 55 - 12 - 10 = 33.
-    assert res["feature"]["x_mm"] == pytest.approx(33.0)
+    # Front local u=12..22 is mirrored physical x=55-22..55-12 = 33..43; bottom
+    # (flipx) maps that back to local x=12.
+    assert res["feature"]["x_mm"] == pytest.approx(12.0)
     assert res["feature"]["w_mm"] == pytest.approx(10.0)
     rows = proj.joint_parts(include_side_members=True)
     merged = next(p for p in rows if p["label"] == "Wall cutout")

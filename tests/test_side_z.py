@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 from PIL import Image, ImageDraw
 
 from suwmairka.plane_project import PlaneProject
@@ -154,8 +156,8 @@ def test_bottom_side_connector_is_measured_below_the_slab(tmp_path: Path) -> Non
     im = Image.new("RGB", (1200, 420), (238, 236, 232))
     dr = ImageDraw.Draw(im)
     dr.rectangle([100, 260, 1100, int(260 + 1.6 * scale) - 1], fill=(45, 95, 70))
-    # Back wall mirrored: top-frame x=40..50 -> back u = 100 - 50 .. 100 - 40 = 50..60.
-    dr.rectangle([int(100 + 50 * scale), 276, int(100 + 60 * scale), 276 + int(3.0 * scale)], fill=(70, 120, 195))
+    # Back wall is unmirrored: top-frame x=40..50 -> back u = 40..50.
+    dr.rectangle([int(100 + 40 * scale), 276, int(100 + 50 * scale), 276 + int(3.0 * scale)], fill=(70, 120, 195))
     im.save(side)
     proj.add_photo(side, role="back")
     proj.view("V3")["role_source"] = "manual"
@@ -220,3 +222,117 @@ def test_back_role_with_manual_90_rotation_stays_upright_and_unstretched(tmp_pat
     red_w = int(np.where(red)[1].max() - np.where(red)[1].min() + 1)
     red_h = int(np.where(red)[0].max() - np.where(red)[0].min() + 1)
     assert 0.8 < red_w / float(red_h) < 1.25  # original red block is square
+
+
+def test_front_wall_is_mirrored_relative_to_top_and_back_is_not(tmp_path: Path) -> None:
+    proj = PlaneProject(tmp_path / "p", width_mm=55, depth_mm=18, height_mm=12)
+    img = tmp_path / "blank.png"
+    Image.new("RGB", (440, 144), (230, 230, 225)).save(img)
+    top = proj.add_photo(img, role="top")
+    front = proj.add_photo(img, role="front")
+    back = proj.add_photo(img, role="back")
+    top.update({
+        "processed": True, "outline_mm": [[0, 0], [55, 0], [55, 18], [0, 18]],
+        "plane_image": str(img), "image_px": [440, 144],
+        "method": "calibrated_plan", "status": "ok",
+    })
+    for v in (front, back):
+        v.update({
+            "processed": True, "outline_mm": [[0, 0], [55, 0], [55, 12], [0, 12]],
+            "plane_image": str(img), "image_px": [440, 144],
+            "method": "paper_foreground", "status": "ok", "features": [],
+        })
+    top["features"] = proj._retag_features(top, [
+        {"id": "C1", "kind": "connector", "label": "USB-C", "x_mm": 9.0, "y_mm": 0.0, "w_mm": 11.0, "h_mm": 5.0, "height_mm": 3.0, "source": "cv"},
+        {"id": "C2", "kind": "connector", "label": "USB-A", "x_mm": 28.0, "y_mm": 0.0, "w_mm": 17.0, "h_mm": 5.0, "height_mm": 4.0, "source": "cv"},
+    ])
+    proj.project_cutouts()
+    f = {x["label"].replace(" cutout", ""): x for x in front["features"]}
+    # Front looks from -y toward +y: physical right (USB-A) appears on the left.
+    assert f["USB-A"]["x_mm"] == pytest.approx(55.0 - 28.0 - 17.0)
+    assert f["USB-C"]["x_mm"] == pytest.approx(55.0 - 9.0 - 11.0)
+    # Moving the same physical connectors to the back wall keeps physical left on the left.
+    proj.set_part_wall([f"{top['id']}:C1", f"{top['id']}:C2"], "back")
+    b = {x["label"].replace(" cutout", ""): x for x in back["features"]}
+    assert b["USB-C"]["x_mm"] == pytest.approx(9.0)
+    assert b["USB-A"]["x_mm"] == pytest.approx(28.0)
+
+
+def test_side_view_anchors_pcb_slab_and_ignores_wires_below(tmp_path: Path) -> None:
+    proj, _ = _manual_top_project(tmp_path, width=100.0, depth=65.0)
+    # Front edge photo: slab at y=260..276; connectors above; extra battery/wires below.
+    scale = 10.0
+    im = Image.new("RGB", (1200, 420), (238, 236, 232))
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([100, 260, 1100, int(260 + 1.6 * scale) - 1], fill=(45, 95, 70))
+    dr.rectangle([int(100 + 10 * scale), 220, int(100 + 30 * scale), 260], fill=(195, 85, 70))
+    dr.rectangle([int(100 + 60 * scale), 240, int(100 + 70 * scale), 260], fill=(70, 120, 195))
+    # Dangling battery/wires below the board (narrower than the slab band) must
+    # not expand the wall-height mapping.
+    dr.rectangle([100, 276, 500, 390], fill=(38, 42, 48))
+    side = tmp_path / "front.png"
+    im.save(side)
+    proj.add_photo(side, role="front")
+    proj.view("V2")["role_source"] = "manual"
+    proj.process_all()
+    v = proj.view("V2")
+    assert v.get("side_geometry_version") == 2
+    sa = v.get("side_analysis") or {}
+    assert sa.get("status") == "ok"
+    slab_top, slab_bottom = sa["slab_rows_px"]
+    assert slab_top == pytest.approx(260, abs=2.0)
+    # The slab top maps to the board-top line y = H - board_top_z (bottom of the wall frame).
+    bx0, by0, bx1, by1 = (float(x) for x in v["source_bbox_px"])
+    ox, oy, ox2, oy2 = (float(x) for x in v["plane_content_rect_px"])
+    target_h = float(v["image_px"][1])
+    y_plane_slab_top = oy + (slab_top - by0) * (oy2 - oy) / max(1e-9, by1 - by0)
+    assert y_plane_slab_top == pytest.approx(target_h, abs=4.0)
+    # The plane mapping is uniform (no vertical squeeze): source px scale x == y.
+    sx = (ox2 - ox) / max(1e-9, bx1 - bx0)
+    sy = (oy2 - oy) / max(1e-9, by1 - by0)
+    assert sx == pytest.approx(sy, rel=1e-2)
+    segs = {s["label"]: s for s in sa.get("segments") or []}
+    assert abs(segs["USB-A"]["height_mm"] - 4.0) < 0.5
+    assert abs(segs["USB-C"]["height_mm"] - 2.0) < 0.5
+    # Projected cutouts sit at the bottom of the wall frame, matching the photo.
+    cut = next(f for f in v["features"] if "USB-C" in str(f.get("label")))
+    assert cut["y_mm"] + cut["h_mm"] == pytest.approx(float(proj.height_mm), abs=0.1)
+
+
+def test_migrate_side_geometry_clears_legacy_z_squeeze_and_stale_cutouts(tmp_path: Path) -> None:
+    proj, _ = _manual_top_project(tmp_path)
+    side = tmp_path / "front.png"
+    _front_side_image(side)
+    proj.add_photo(side, role="front")
+    proj.view("V2")["role_source"] = "manual"
+    proj.process_all()
+    v = proj.view("V2")
+    # Simulate a legacy project: old version, stale squeezed Z guide transform,
+    # and an orphaned confirmed projected cutout from the old mapping.
+    v.pop("side_geometry_version", None)
+    v["guides"] = {
+        "X": {"p1": [0.0, 10.5], "p2": [100.0, 10.5], "length_mm": None},
+        "Z": {"p1": [50.0, 6.0], "p2": [50.0, 18.0], "length_mm": None},
+    }
+    v["guide_transform"] = [[1.0, 0.0, 0.0], [0.0, 0.3125, 10.0], [0.0, 0.0, 1.0]]
+    top_key = f"{proj.top_view()['id']}:{proj.top_view()['features'][0]['id']}"
+    v["features"] = proj._retag_features(v, [
+        {"id": "F999", "kind": "connector", "label": "Stale cutout", "x_mm": 40.0, "y_mm": 2.0, "w_mm": 10.0, "h_mm": 4.0, "height_mm": 4.0, "source": "projected", "confirmed": True, "wall": "front"},
+        {"id": "F998", "kind": "connector", "label": "Kept confirmed cutout", "x_mm": 70.0, "y_mm": 10.4, "w_mm": 20.0, "h_mm": 1.6, "height_mm": 1.6, "source": "projected", "confirmed": True, "wall": "front", "assigned_from": top_key, "projected_from": top_key, "source_part_keys": [top_key]},
+    ])
+    proj.save()
+    data = json.loads((proj.dir / "project.json").read_text())
+    reloaded = PlaneProject.from_dict(data, proj.dir)
+    assert reloaded.migrate_side_geometry() is True
+    rv = reloaded.view("V2")
+    assert rv.get("side_geometry_version") == 2
+    assert "guide_transform" not in rv
+    assert "Z" not in (rv.get("guides") or {})
+    assert not any(f.get("label") == "Stale cutout" for f in rv.get("features") or [])
+    kept = next((f for f in rv.get("features") or [] if f.get("label") == "Kept confirmed cutout"), None)
+    assert kept is not None and float(kept["y_mm"]) == pytest.approx(10.4)
+    # Fresh cutouts are generated from the remaining plan connector with the slab-anchored mapping.
+    cuts = [f for f in rv.get("features") or [] if f.get("source") == "projected"]
+    assert cuts
+    assert all(float(f["y_mm"]) + float(f["h_mm"]) <= 20.1 for f in cuts)
+    assert rv.get("padded_plane_image") and Path(rv["padded_plane_image"]).is_file()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -1509,6 +1510,40 @@ def test_holes_list_candidates_and_plan_hole_normalization(qapp, tmp_path: Path)
         assert win.holes_list.count() == 3
         assert any(h["id"] == "H9" for h in top["board"]["holes"])
         assert not win.edit_error.isVisible()
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_project_window_migrates_legacy_squeezed_side_views(qapp, tmp_path: Path) -> None:
+    from test_side_z import _front_side_image, _manual_top_project
+    from suwmairka.plane_project import PlaneProject
+
+    proj, _ = _manual_top_project(tmp_path / "seed")
+    side = tmp_path / "front.png"
+    _front_side_image(side)
+    proj.add_photo(side, role="front")
+    proj.view("V2")["role_source"] = "manual"
+    proj.process_all()
+    # Persist as a legacy project with the old squeezed Z-guide transform.
+    v = proj.view("V2")
+    v.pop("side_geometry_version", None)
+    v["guide_transform"] = [[1.0, 0.0, 0.0], [0.0, 0.3125, 10.0], [0.0, 0.0, 1.0]]
+    v["guides"] = {"Z": {"p1": [50.0, 10.4], "p2": [50.0, 12.0], "length_mm": None}}
+    work = tmp_path / "work"
+    (work / "project").mkdir(parents=True)
+    shutil.copytree(proj.dir, work / "project", dirs_exist_ok=True)
+    win = ProjectWindow(work, auto_llm=False)
+    win.show()
+    qapp.processEvents()
+    try:
+        front = win.project.view("V2")
+        assert front.get("side_geometry_version") == 2
+        assert "guide_transform" not in front
+        assert "Z" not in (front.get("guides") or {})
+        # The front cutouts were regenerated from the plan connectors.
+        assert any(f.get("source") == "projected" for f in front.get("features") or [])
+        assert win._edit_adapter is not None or not win.project.views[0].get("processed")
     finally:
         win.close()
         win.deleteLater()

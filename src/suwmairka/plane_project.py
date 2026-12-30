@@ -21,6 +21,7 @@ view, ...). This module handles:
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -68,6 +69,7 @@ from .shape import (
 )
 
 SCHEMA = "suwmairka.plane_project.v1"
+SIDE_GEOMETRY_VERSION = 2
 PLANE_PAD_MM = 20.0
 OUTLINE_EDIT_MARGIN_MM = PLANE_PAD_MM
 ROLES = ("top", "bottom", "front", "back", "left", "right")
@@ -428,6 +430,47 @@ def _rotate_norm_bbox(box: Sequence[float], k: int, flip_h: bool = False) -> lis
     return [max(0.0, min(xs)), max(0.0, min(ys)), min(1.0, max(xs)), min(1.0, max(ys))]
 
 
+def _detect_side_slab_band(
+    mask: np.ndarray, bbox: Sequence[int], *, expected_thickness_px: float,
+) -> tuple[int, int, int] | None:
+    """Locate the PCB edge slab band in a side-view foreground mask.
+
+    Returns (top_row, bottom_row, thickness_px) for the contiguous full-width
+    band around the widest silhouette row, choosing the band closest to the
+    expected board thickness when several thresholds fit.
+    """
+    x0, y0, x1, y1 = (int(v) for v in bbox)
+    m = mask > 0
+    if x1 < x0 or y1 < y0:
+        return None
+    row_ext = np.zeros(max(1, y1 - y0 + 1), dtype=np.float32)
+    for idx, y in enumerate(range(y0, y1 + 1)):
+        xs = np.where(m[y])[0]
+        if len(xs):
+            row_ext[idx] = float(xs.max() - xs.min() + 1)
+    max_ext = float(row_ext.max()) if row_ext.size else 0.0
+    if max_ext <= 0:
+        return None
+    peak = int(row_ext.argmax())
+    best: tuple[float, int, int, int] | None = None
+    for th in (0.84, 0.88, 0.90, 0.92, 0.94, 0.96, 0.98):
+        idx_band = np.where(row_ext >= th * max_ext)[0]
+        if not len(idx_band):
+            continue
+        for run in np.split(idx_band, np.where(np.diff(idx_band) > 1)[0] + 1):
+            if not (run[0] <= peak <= run[-1]):
+                continue
+            length = int(run[-1] - run[0] + 1)
+            if length < 2:
+                continue
+            score = abs(float(length) - float(expected_thickness_px))
+            if best is None or score < best[0]:
+                best = (score, int(run[0] + y0), int(run[-1] + y0), length)
+    if best is None:
+        return None
+    return best[1], best[2], best[3]
+
+
 def _process_side_view(
     image_rgb: np.ndarray,
     role: str,
@@ -438,6 +481,8 @@ def _process_side_view(
     rotation_deg: int = 0,
     outline_bbox_norm: Sequence[float] | None = None,
     flip_h: bool = False,
+    board_thickness_mm: float = 1.6,
+    board_top_z_mm: float = 0.0,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     img = np.asarray(image_rgb, dtype=np.uint8)[..., :3]
@@ -464,7 +509,7 @@ def _process_side_view(
         except (TypeError, ValueError):
             pass
     x0, y0, x1, y1 = bbox
-    bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+    bw, bh = max(1, x1 - x0 + 1), max(1, y1 - y0 + 1)
     local_w, local_h = plane_dims(role, W, D, H)
     mask = seg["mask"]
     # Build a polygon from the significant foreground pixels (convex envelope +
@@ -482,37 +527,84 @@ def _process_side_view(
                 poly_px = [(float(px), float(py)) for px, py in approx]
     if not poly_px:
         poly_px = [(0.0, 0.0), (float(Wimg), 0.0), (float(Wimg), float(Himg)), (0.0, float(Himg))]
-    # Crop a padded bbox so the outline has some margin and the canvas image
-    # matches local plane mm coordinates (independently normalized x/y).
+    # Crop a padded bbox so the outline has some margin; plane_content_rect_px
+    # maps this crop into the plane image (possibly extending outside it).
     pad_x = max(2.0, 0.04 * bw)
     pad_y = max(2.0, 0.04 * bh)
     cx0, cy0 = max(0.0, x0 - pad_x), max(0.0, y0 - pad_y)
     cx1, cy1 = min(float(Wimg), x1 + pad_x), min(float(Himg), y1 + pad_y)
-    cw, ch = max(1.0, cx1 - cx0), max(1.0, cy1 - cy0)
-    # Preserve the camera image aspect ratio: fit the crop uniformly into the
-    # side plane frame instead of stretching x/y independently (a wrong
-    # quarter-turn or a tall side photo must not become a flattened mess).
-    # The silhouette is bottom-aligned to the wall base.
+    source_bbox_px = [int(round(cx0)), int(round(cy0)), int(round(cx1)), int(round(cy1))]
     target_w = 1100
     target_h = max(120, int(round(target_w * local_h / max(1e-6, local_w))))
-    fit_scale = min(target_w / cw, target_h / ch)
-    draw_w = max(1, min(target_w, int(round(cw * fit_scale))))
-    draw_h = max(1, min(target_h, int(round(ch * fit_scale))))
-    offset_x = (target_w - draw_w) // 2
-    offset_y = target_h - draw_h
-    mm_per_src_x = (draw_w / cw) * local_w / target_w
-    mm_per_src_y = (draw_h / ch) * local_h / target_h
-    poly_mm = [
-        [offset_x * local_w / target_w + (px - cx0) * mm_per_src_x,
-         offset_y * local_h / target_h + (py - cy0) * mm_per_src_y]
-        for px, py in poly_px
-    ]
-    outline = normalize_polygon_mm(poly_mm, local_w, local_h)
-    # Save a cleaned view crop uniformly fitted into the local plane frame.
-    crop = img[int(round(cy0)):int(round(cy1)), int(round(cx0)):int(round(cx1))]
-    crop_resized = cv2.resize(crop, (draw_w, draw_h), interpolation=cv2.INTER_AREA)
-    plane_img = np.full((target_h, target_w, 3), (238, 238, 234), dtype=np.uint8)
-    plane_img[offset_y:offset_y + draw_h, offset_x:offset_x + draw_w] = crop_resized
+    expected_slab_px = max(2.0, float(board_thickness_mm) * (bw / max(1e-6, local_w)))
+    band = _detect_side_slab_band(mask, bbox, expected_thickness_px=expected_slab_px)
+    slab_calibrated = False
+    if band is not None:
+        slab_top, slab_bottom, slab_len = band
+        ratio = slab_len / max(1e-6, expected_slab_px)
+        # A uniform rectangle block has no measurable PCB slab band: keep the
+        # aspect-preserving fallback for those images.
+        slab_calibrated = slab_len < 0.55 * bh and 0.45 <= ratio <= 1.9
+    if slab_calibrated:
+        # Physically calibrated wall frame: preserve camera pixel aspect, map
+        # the assembly width to the wall length, and anchor the PCB slab top to
+        # the board-top line (y = H - board_top_z).  Board slab/battery/wires
+        # then extend below the wall frame and stay visible in the padded canvas.
+        src_w = max(1.0, float(x1 - x0 + 1))
+        sx = target_w / src_w
+        z_ref = max(0.0, min(float(local_h), float(board_top_z_mm)))
+        base_y_mm = float(local_h) - z_ref
+        base_y_px = base_y_mm * target_h / max(1e-6, local_h)
+        M = np.array([
+            [sx, 0.0, -float(x0) * sx],
+            [0.0, sx, base_y_px - float(slab_top) * sx],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        plane_img = cv2.warpAffine(
+            img, M[:2], (target_w, target_h), flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=(238, 238, 234),
+        )
+        bx0, by0, bx1, by1 = source_bbox_px
+        plane_content_rect = [
+            round((float(bx0) - x0) * sx, 3),
+            round(base_y_px + (float(by0) - slab_top) * sx, 3),
+            round((float(bx1) - x0) * sx, 3),
+            round(base_y_px + (float(by1) - slab_top) * sx, 3),
+        ]
+        mm_per_src_px = local_w / src_w
+        poly_mm = [
+            [(px - x0) * mm_per_src_px,
+             base_y_mm + (py - slab_top) * mm_per_src_px]
+            for px, py in poly_px
+        ]
+        outline = normalize_polygon_mm(poly_mm, local_w, local_h)
+        scale_note = (
+            "side photo uniformly scaled to the wall width and anchored at the measured PCB slab top; "
+            "board slab/battery extend below the wall frame in the padded canvas"
+        )
+    else:
+        # Fallback for uncalibrated silhouettes (e.g. a plain rectangular block):
+        # preserve the camera image aspect ratio and bottom-align the crop.
+        cw, ch = max(1.0, cx1 - cx0), max(1.0, cy1 - cy0)
+        fit_scale = min(target_w / cw, target_h / ch)
+        draw_w = max(1, min(target_w, int(round(cw * fit_scale))))
+        draw_h = max(1, min(target_h, int(round(ch * fit_scale))))
+        offset_x = (target_w - draw_w) // 2
+        offset_y = target_h - draw_h
+        mm_per_src_x = (draw_w / cw) * local_w / target_w
+        mm_per_src_y = (draw_h / ch) * local_h / target_h
+        poly_mm = [
+            [offset_x * local_w / target_w + (px - cx0) * mm_per_src_x,
+             offset_y * local_h / target_h + (py - cy0) * mm_per_src_y]
+            for px, py in poly_px
+        ]
+        outline = normalize_polygon_mm(poly_mm, local_w, local_h)
+        crop = img[int(round(cy0)):int(round(cy1)), int(round(cx0)):int(round(cx1))]
+        crop_resized = cv2.resize(crop, (draw_w, draw_h), interpolation=cv2.INTER_AREA)
+        plane_img = np.full((target_h, target_w, 3), (238, 238, 234), dtype=np.uint8)
+        plane_img[offset_y:offset_y + draw_h, offset_x:offset_x + draw_w] = crop_resized
+        plane_content_rect = [int(offset_x), int(offset_y), int(offset_x + draw_w), int(offset_y + draw_h)]
+        scale_note = "side silhouette uniformly fitted (aspect preserved, bottom aligned) to the wall envelope; horizontal scale follows role envelope dimension, vertical height is the editable project height"
     plane_path = out_dir / "plane.png"
     Image.fromarray(plane_img).save(plane_path)
     return {
@@ -522,10 +614,10 @@ def _process_side_view(
         "outline_mm": outline,
         "plane_image": str(plane_path),
         "image_px": [target_w, target_h],
-        "source_bbox_px": [int(cx0), int(cy0), int(cx1), int(cy1)],
-        "plane_content_rect_px": [int(offset_x), int(offset_y), int(offset_x + draw_w), int(offset_y + draw_h)],
+        "source_bbox_px": source_bbox_px,
+        "plane_content_rect_px": plane_content_rect,
         "llm_bbox_used": used_llm_bbox,
-        "scale_note": "side silhouette uniformly fitted (aspect preserved, bottom aligned) to the wall envelope; horizontal scale follows role envelope dimension, vertical height is the editable project height",
+        "scale_note": scale_note,
     }
 
 
@@ -1020,9 +1112,11 @@ class PlaneProject:
         x, y = float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0))
         w, h = float(f.get("w_mm", 0.0)), float(f.get("h_mm", 0.0))
         if wall == "front":
-            return x, x + w, W
-        if wall == "back":
+            # Looking from the front edge (top-view top, -y looking +y), screen
+            # right is physical -x, so front local u is horizontally mirrored.
             return W - (x + w), W - x, W
+        if wall == "back":
+            return x, x + w, W
         if wall == "right":
             return y, y + h, D
         return D - (y + h), D - y, D  # left
@@ -1030,9 +1124,12 @@ class PlaneProject:
     def _side_vertical_rect(self, height_mm: float, side: str, local_h: float) -> tuple[float, float]:
         """Return (y_mm, h_mm) on a side plane for a component height/side."""
         ch = max(0.2, min(float(local_h), float(height_mm or 2.0)))
-        if str(side) == "bottom":
-            return max(0.0, float(local_h) - ch), ch
         z_ref = max(0.0, min(float(local_h), float(self.board_top_z_mm)))
+        if str(side) == "bottom":
+            # Side planes use y=H-z; bottom-mounted parts sit below the PCB
+            # slab (board top + board thickness) and extend downward.
+            base = float(local_h) - z_ref + max(0.2, float(self.board_thickness_mm))
+            return base, ch
         ch = max(0.2, min(ch, max(0.2, float(local_h) - z_ref)))
         cy = max(0.0, float(local_h) - (z_ref + ch))
         return cy, ch
@@ -1367,6 +1464,8 @@ class PlaneProject:
             img, role, self.width_mm, self.depth_mm, self.height_mm, out_dir,
             rotation_deg=rot, outline_bbox_norm=v.get("_llm_outline_bbox_norm"),
             flip_h=bool(v.get("flip_h")),
+            board_thickness_mm=self.board_thickness_mm,
+            board_top_z_mm=self.board_top_z_mm,
         )
         preserved_side = [
             f for f in (v.get("features") or [])
@@ -1387,6 +1486,7 @@ class PlaneProject:
                 "features": feats,
                 "source_bbox_px": result["source_bbox_px"],
                 "plane_content_rect_px": result.get("plane_content_rect_px"),
+                "side_geometry_version": SIDE_GEOMETRY_VERSION,
                 "metrics": {"confidence": result["confidence"], "method": result["method"], "llm_bbox_used": result.get("llm_bbox_used", False)},
             }
         )
@@ -1468,49 +1568,22 @@ class PlaneProject:
                 if len(yy):
                     col_rows[x] = (int(yy.min()), int(yy.max()))
             # Detect the exposed PCB edge slab row band from the horizontal
-            # silhouette width profile.  Rows crossing the board edge span the
-            # whole wall length; above/below them only connectors/components
-            # cover parts of the width.  Pick the contiguous band around the
-            # widest row whose thickness best matches the expected PCB slab.
+            # silhouette width profile.  Use the same band helper and uniform
+            # scale as side-view processing so measured heights and projected
+            # cutouts agree with the plane image.
             slab_top = slab_bottom = None
             slab_t_px = 0.0
-            row_ext = prof["row_extent"]
-            if row_ext.size:
-                max_row_ext = float(row_ext.max())
-                if max_row_ext > 0:
-                    peak_i = int(np.argmax(row_ext))
-                    expected_t_px = max(2.0, (float(self.board_thickness_mm) / g_sy) * max(scale, 1e-6))
-                    best_band: tuple[float, int, int, int] | None = None
-                    for th in (0.84, 0.88, 0.90, 0.92, 0.94, 0.96, 0.98):
-                        idx_band = np.where(row_ext >= th * max_row_ext)[0]
-                        for run in np.split(idx_band, np.where(np.diff(idx_band) > 1)[0] + 1) if len(idx_band) else []:
-                            if not (run[0] <= peak_i <= run[-1]):
-                                continue
-                            length = int(run[-1] - run[0] + 1)
-                            if length < 2:
-                                continue
-                            # Prefer a band close to expected slab thickness; if
-                            # none is close, the widest-band fallback still yields
-                            # a baseline from the thickest consistent run.
-                            score = abs(float(length) - expected_t_px)
-                            if best_band is None or score < best_band[0]:
-                                best_band = (score, int(run[0] + y0), int(run[-1] + y0), length)
-                    if best_band is not None:
-                        _, slab_top, slab_bottom, length = best_band
-                        slab_t_px = float(length)
+            expected_t_px = max(2.0, float(self.board_thickness_mm) * max(scale, 1e-6))
+            band = _detect_side_slab_band(mask, (x0, y0, x1, y1), expected_thickness_px=expected_t_px)
+            if band is not None:
+                top_row, bottom_row, length = band
+                ratio = length / max(1e-6, expected_t_px)
+                if length < 0.55 * bh and 0.45 <= ratio <= 1.9:
+                    slab_top, slab_bottom = top_row, bottom_row
+                    slab_t_px = float(length)
 
             scale_bbox = scale
             scale_consistency = 1.0
-            # Refine scale from the measured slab thickness when it lies in a
-            # plausible ratio to the nominal PCB thickness (reduces error from
-            # silhouette bbox endpoints, which can miss reflective connector ends).
-            if slab_t_px > 0 and self.board_thickness_mm > 0 and "Z" not in (v.get("guides") or {}):
-                refined = slab_t_px / max(1e-9, float(self.board_thickness_mm) / g_sy)
-                if 0.55 * scale <= refined <= 1.6 * scale:
-                    scale = float(refined)
-                    scale_consistency = scale / max(1e-6, scale_bbox)
-                    if not (0.85 <= scale_consistency <= 1.15):
-                        scale_consistency = 0.0
 
             segments: list[dict[str, Any]] = []
             for c in wall_conns:
@@ -1737,14 +1810,34 @@ class PlaneProject:
         frame_x0, frame_y0 = -pad_mm, -pad_mm
         frame_x1, frame_y1 = local_w + pad_mm, local_h + pad_mm
         outline = view.get("outline_mm") or []
+        calibrated = int(view.get("side_geometry_version") or 1) >= SIDE_GEOMETRY_VERSION
+        if calibrated:
+            # Show the full oriented source photo in the wall frame so the
+            # Analyze clean preview matches the original composition (no blank
+            # letterbox and no squeeze); include the nominal wall in case the
+            # photo does not cover the whole frame.
+            corners = np.array([[0.0, 0.0, 1.0], [float(w_src), 0.0, 1.0],
+                                [float(w_src), float(h_src), 1.0], [0.0, float(h_src), 1.0]])
+            mapped = (A @ corners.T).T
+            src_x = mapped[:, 0] / max(1e-9, ppm_x)
+            src_y = mapped[:, 1] / max(1e-9, ppm_y)
+            if not is_identity(T):
+                pts = np.column_stack([src_x, src_y])
+                mapped_mm = (T[:2, :2] @ pts.T) + T[:2, 2:3]
+                src_x, src_y = mapped_mm[0], mapped_mm[1]
+            frame_x0 = min(0.0, float(src_x.min()))
+            frame_y0 = min(0.0, float(src_y.min()))
+            frame_x1 = max(local_w, float(src_x.max()))
+            frame_y1 = max(local_h, float(src_y.max()))
         if len(outline) >= 2:
             try:
                 pts = np.asarray(outline, dtype=np.float64).reshape(-1, 2)
                 if np.all(np.isfinite(pts)):
-                    frame_x0 = min(frame_x0, float(pts[:, 0].min()) - pad_mm)
-                    frame_y0 = min(frame_y0, float(pts[:, 1].min()) - pad_mm)
-                    frame_x1 = max(frame_x1, float(pts[:, 0].max()) + pad_mm)
-                    frame_y1 = max(frame_y1, float(pts[:, 1].max()) + pad_mm)
+                    margin = 0.5 if calibrated else pad_mm
+                    frame_x0 = min(frame_x0, float(pts[:, 0].min()) - margin)
+                    frame_y0 = min(frame_y0, float(pts[:, 1].min()) - margin)
+                    frame_x1 = max(frame_x1, float(pts[:, 0].max()) + margin)
+                    frame_y1 = max(frame_y1, float(pts[:, 1].max()) + margin)
             except (TypeError, ValueError):
                 pass
         size_w = max(1.0, frame_x1 - frame_x0)
@@ -1834,6 +1927,118 @@ class PlaneProject:
             if self._capture_view_padded_signature(v) != before:
                 changed = True
         return changed
+
+    def migrate_side_geometry(self) -> bool:
+        """Reprocess legacy side views with slab-anchored, non-squeezed geometry.
+
+        Older projects mapped the whole side silhouette into the wall height and
+        may carry stale vertical Z-guide transforms that crushed the image.  The
+        new processing keys off the measured PCB slab; stale side guides are
+        re-seeded from plan-view guides only (never the old Z squeeze).  Manual
+        and still-linked confirmed cutouts are kept; orphaned auto cutouts are
+        regenerated from the plan parts.
+        """
+        stale: list[dict[str, Any]] = []
+        for v in self.views:
+            if str(v.get("role", "")) not in SIDE_ROLES or not v.get("processed"):
+                continue
+            if int(v.get("side_geometry_version") or 1) >= SIDE_GEOMETRY_VERSION:
+                continue
+            has_pipeline_geometry = bool(v.get("side_analysis") or (v.get("metrics") or {}).get("side_calibration"))
+            if has_pipeline_geometry and v.get("photo") and Path(str(v["photo"])).is_file():
+                stale.append(v)
+        if not stale:
+            return False
+        plan_guides = [
+            v for v in self.views
+            if str(v.get("role", "")) in PLAN_ROLES and v.get("guides")
+        ]
+        plan_keys: set[str] = set()
+        role_view: dict[str, str] = {}
+        for pv in self.plan_views():
+            role = str(pv.get("role", ""))
+            role_view.setdefault(role, str(pv.get("id", "")))
+            if role == "top":
+                role_view["top"] = str(pv.get("id", ""))
+            for f in pv.get("features") or []:
+                if isinstance(f, dict):
+                    plan_keys.add(f"{pv.get('id')}:{f.get('id')}")
+
+        def _links_plan(f: dict[str, Any]) -> bool:
+            links = {str(f.get("assigned_from") or ""), str(f.get("projected_from") or "")}
+            links.update(str(k) for k in (f.get("source_part_keys") or []))
+            for link in links:
+                if not link:
+                    continue
+                if link in plan_keys:
+                    return True
+                if ":" in link:
+                    prefix, fid = link.split(":", 1)
+                    vid = role_view.get(prefix)
+                    if vid and f"{vid}:{fid}" in plan_keys:
+                        return True
+            return False
+
+        snapshots: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for v in stale:
+            snap = copy.deepcopy(v)
+            preserved = []
+            for f in v.get("features") or []:
+                if not isinstance(f, dict):
+                    continue
+                src = str(f.get("source") or "")
+                if src == "manual":
+                    preserved.append(f)
+                elif (src == "assigned" or bool(f.get("confirmed"))) and _links_plan(f):
+                    preserved.append(f)
+            v.pop("guides", None)
+            v.pop("guide_transform", None)
+            v["features"] = preserved
+            snapshots.append((v, snap))
+        reprocessed: list[dict[str, Any]] = []
+        for v, snap in snapshots:
+            try:
+                self.process_view(str(v["id"]), force=True)
+                reprocessed.append(self.view(str(v["id"])))
+            except Exception:  # noqa: BLE001
+                v.clear()
+                v.update(snap)
+                continue
+        if not reprocessed:
+            return False
+        top_exists = any(
+            x.get("role") == "top" and x.get("plane_image") and Path(x["plane_image"]).is_file()
+            for x in self.plan_views()
+        )
+        plan_mode = self.plan_alignment()
+        for v in reprocessed:
+            role = str(v.get("role", ""))
+            allowed = ROLE_LOCAL_AXES.get(role, {})
+            seeds: dict[str, dict[str, Any]] = {}
+            for pv in plan_guides:
+                prole = str(pv.get("role", ""))
+                for axis, g in (pv.get("guides") or {}).items():
+                    if axis in seeds or axis not in allowed or axis not in ROLE_LOCAL_AXES.get(prole, {}):
+                        continue
+                    try:
+                        seeds[axis] = project_guide(
+                            pv, prole, v, role, axis, g,
+                            width_mm=self.width_mm, depth_mm=self.depth_mm, height_mm=self.height_mm,
+                            plan_mode=plan_mode, top_exists=top_exists,
+                        )
+                    except ValueError:
+                        pass
+            if seeds:
+                self._apply_view_guides(str(v["id"]), seeds)
+        self.analyze_side_views()
+        self.project_cutouts()
+        self.compute_guidance()
+        try:
+            self._build_llm_inputs()
+        except Exception:  # noqa: BLE001
+            pass
+        self.save()
+        return True
 
     @staticmethod
     def _capture_view_padded_signature(view: dict[str, Any]) -> tuple[Any, ...]:
@@ -1959,7 +2164,7 @@ class PlaneProject:
             cleaned, role,
             width_mm=self.width_mm, depth_mm=self.depth_mm,
             height_mm=self.height_mm, thickness_mm=self.board_thickness_mm,
-            current=T_old,
+            current=T_old, board_top_z_mm=self.board_top_z_mm,
         )
         new_guides = transform_guides(cleaned, C) if cleaned else {}
         if not is_identity(C):
@@ -2316,9 +2521,9 @@ class PlaneProject:
         x0, y0 = float(group.get("x_mm", 0.0)), float(group.get("y_mm", 0.0))
         w, d = float(group.get("w_mm", 0.0)), float(group.get("h_mm", 0.0))
         if role == "front":
-            x0, w = u0, along
-        elif role == "back":
             x0, w = W - (u0 + along), along
+        elif role == "back":
+            x0, w = u0, along
         elif role == "right":
             y0, d = u0, along
         elif role == "left":
@@ -2356,9 +2561,9 @@ class PlaneProject:
         x0, y0 = float(phys["x0"]), float(phys["y0"])
         w, d = float(phys["w"]), float(phys["d"])
         if role == "front":
-            cx, cw = x0, w
-        elif role == "back":
             cx, cw = W - (x0 + w), w
+        elif role == "back":
+            cx, cw = x0, w
         elif role == "right":
             cx, cw = y0, d
         else:  # left
@@ -2452,9 +2657,9 @@ class PlaneProject:
                         # own width and vertical placement (which may be tuned).
                         role = str(tv.get("role", ""))
                         if role == "front":
-                            shift = dx
-                        elif role == "back":
                             shift = -dx
+                        elif role == "back":
+                            shift = dx
                         elif role == "right":
                             shift = dy
                         else:  # left
@@ -2996,7 +3201,7 @@ class PlaneProject:
                 along = max(0.2, float(sf.get("w_mm", 1.0)))
                 height = max(0.2, float(sf.get("height_mm", sf.get("h_mm", 2.0)) or 2.0))
                 if srole in ("front", "back"):
-                    x0 = u0 if srole == "front" else W - (u0 + along)
+                    x0 = W - (u0 + along) if srole == "front" else u0
                     w = along
                     d = max(0.2, min(D, along))
                     y0 = (D - d) / 2.0
@@ -3088,9 +3293,9 @@ class PlaneProject:
         x0, y0 = float(top_box.get("x_mm", 0.0)), float(top_box.get("y_mm", 0.0))
         w, d = float(top_box.get("w_mm", 1.0)), float(top_box.get("h_mm", 1.0))
         if wall_role == "front":
-            cx, cw = x0, w
-        elif wall_role == "back":
             cx, cw = W - (x0 + w), w
+        elif wall_role == "back":
+            cx, cw = x0, w
         elif wall_role == "right":
             cx, cw = y0, d
         else:
@@ -4679,9 +4884,9 @@ class PlaneProject:
                 x0, y0 = float(c["x_mm"]), float(c["y_mm"])
                 w, d = float(c["w_mm"]), float(c["h_mm"])
                 if role == "front":
-                    cx, cw = x0, w
-                elif role == "back":
                     cx, cw = self.width_mm - (x0 + w), w
+                elif role == "back":
+                    cx, cw = x0, w
                 elif role == "right":
                     cx, cw = y0, d
                 else:  # left
@@ -5205,11 +5410,10 @@ def export_project_obj(project: PlaneProject, path: str | Path) -> Path:
                 mapped = transform_plan_points([[u, v]], plan_mode, W, D)[0]
                 return mapped[0], mapped[1], bot_z
             if role == "front":
-                return fu * W, 0.0, H * (1.0 - fv)
+                # Front local u is mirrored relative to top-view physical x.
+                return (1.0 - fu) * W, 0.0, H * (1.0 - fv)
             if role == "back":
-                # Back/left views are mirrored in local x by the wall
-                # projection convention (see project_cutouts/assign_part_to_view).
-                return (1.0 - fu) * W, D, H * (1.0 - fv)
+                return fu * W, D, H * (1.0 - fv)
             if role == "left":
                 return 0.0, (1.0 - fu) * D, H * (1.0 - fv)
             return W, fu * D, H * (1.0 - fv)

@@ -130,6 +130,7 @@ def compute_guide_correction(
     height_mm: float,
     thickness_mm: float,
     current: np.ndarray | None = None,
+    board_top_z_mm: float = 0.0,
 ) -> np.ndarray:
     """Return an incremental axis scale/translation matrix in local plane mm.
 
@@ -165,7 +166,12 @@ def compute_guide_correction(
                 target = max(0.05, min(float(thickness_mm), float(height_mm)))
                 scale = target / span
                 lo = min(p1[li], p2[li])
-                offset = (float(height_mm) - target) - lo * scale
+                # Side planes use y=H-z: the board top line is y = H - board_top_z
+                # and the PCB slab extends downward from it (outside the wall
+                # frame, visible in the padded canvas).
+                z_ref = max(0.0, min(float(height_mm), float(board_top_z_mm)))
+                board_top_y = float(height_mm) - z_ref
+                offset = board_top_y - lo * scale
             else:
                 target = reference_length(axis, width_mm, depth_mm, thickness_mm)
                 scale = target / span
@@ -229,9 +235,9 @@ def _guide_axis_to_global(
         if role == "bottom":
             return _plan_point_to_top(point, role, plan_mode, width_mm, depth_mm, top_exists)[0] if top_exists else value
         if role == "front":
-            return value
-        if role == "back":
             return width_mm - value
+        if role == "back":
+            return value
     elif axis == "Y":
         if role == "top":
             return value
@@ -256,9 +262,9 @@ def _global_axis_to_guide(
         if role == "bottom":
             return width_mm - value if (top_exists and plan_mode in ("flipx", "rot180")) else value
         if role == "front":
-            return value
-        if role == "back":
             return width_mm - value
+        if role == "back":
+            return value
     elif axis == "Y":
         if role == "top":
             return value

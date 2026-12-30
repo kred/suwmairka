@@ -241,9 +241,9 @@ def test_new_guide_is_shared_to_matching_views_from_geometry(tmp_path: Path) -> 
     # Bottom receives the mirror of the top endpoints (flipx plan alignment).
     assert bottom["guides"]["X"]["p1"][0] == pytest.approx(55.0 - top["guides"]["X"]["p1"][0])
     assert bottom["guides"]["X"]["p2"][0] == pytest.approx(55.0 - top["guides"]["X"]["p2"][0])
-    # Front gets the same physical X span at the calculated outline centre height.
-    assert front["guides"]["X"]["p1"][0] == pytest.approx(top["guides"]["X"]["p1"][0])
-    assert front["guides"]["X"]["p2"][0] == pytest.approx(top["guides"]["X"]["p2"][0])
+    # Front is horizontally mirrored relative to the top view, at outline centre height.
+    assert front["guides"]["X"]["p1"][0] == pytest.approx(55.0 - top["guides"]["X"]["p1"][0])
+    assert front["guides"]["X"]["p2"][0] == pytest.approx(55.0 - top["guides"]["X"]["p2"][0])
     assert front["guides"]["X"]["p1"][1] == pytest.approx(6.0)
     # Seeding from applied geometry is an identity calibration in the other views.
     assert view_guide_matrix(front) == pytest.approx(np.eye(3))
@@ -306,8 +306,8 @@ def test_project_guide_maps_plan_and_side_axes() -> None:
         {"p1": [0.0, 3.0], "p2": [55.0, 3.0], "length_mm": None},
         width_mm=55, depth_mm=18, height_mm=12,
     )
-    assert moved_front["p1"] == pytest.approx([0.0, 6.0])
-    assert moved_front["p2"] == pytest.approx([55.0, 6.0])
+    assert moved_front["p1"] == pytest.approx([55.0, 6.0])
+    assert moved_front["p2"] == pytest.approx([0.0, 6.0])
     # Z guide shared from front -> right keeps vertical positions and uses right outline centre x.
     moved_z = project_guide(
         front, "front", {"outline_mm": [[3, 0], [15, 0], [15, 12], [3, 12]]}, "right", "Z",
@@ -453,3 +453,27 @@ def test_side_view_padded_photo_and_old_project_migration(tmp_path: Path) -> Non
         pts = [[27.5, 6.0]]
         norm = plane_to_preview_norm(migrated, pts, 55.0, 12.0, use_clean=clean)
         assert np.allclose(preview_norm_to_plane(migrated, norm, 55.0, 12.0, use_clean=clean), pts, atol=0.05)
+
+
+def test_z_guide_blank_length_anchors_pcb_slab_below_board_top() -> None:
+    guides = validate_guides(
+        {"Z": {"p1": [50.0, 12.0], "p2": [50.0, 13.6], "length_mm": None}}, "front",
+    )
+    C = compute_guide_correction(
+        guides, "front", width_mm=55.0, depth_mm=18.0, height_mm=12.0,
+        thickness_mm=1.6, board_top_z_mm=0.0,
+    )
+    # A guide drawn on the slab (y=12..13.6 below the board-top line) is already calibrated.
+    assert C == pytest.approx(np.eye(3))
+    moved = transform_guides(guides, C)
+    assert moved["Z"]["p1"][1] == pytest.approx(12.0)
+    assert moved["Z"]["p2"][1] == pytest.approx(13.6)
+    # A guide drawn elsewhere is moved onto the slab interval, not squeezed into the wall frame.
+    off = validate_guides({"Z": {"p1": [50.0, 10.0], "p2": [50.0, 11.6], "length_mm": None}}, "front")
+    C2 = compute_guide_correction(
+        off, "front", width_mm=55.0, depth_mm=18.0, height_mm=12.0,
+        thickness_mm=1.6, board_top_z_mm=0.0,
+    )
+    moved2 = transform_guides(off, C2)
+    assert moved2["Z"]["p1"][1] == pytest.approx(12.0)
+    assert moved2["Z"]["p2"][1] == pytest.approx(13.6)

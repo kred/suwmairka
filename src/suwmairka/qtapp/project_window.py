@@ -1754,6 +1754,7 @@ class ProjectWindow(QMainWindow):
             self._edit_view_id = None
         self._edit_loaded_key = None
         try:
+            self.project.migrate_side_geometry()
             self.project.ensure_all_padded_views()
         except Exception:  # noqa: BLE001
             pass
