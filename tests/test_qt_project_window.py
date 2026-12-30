@@ -548,12 +548,12 @@ def test_parts_view_shows_full_padded_photo_without_cutout_clipping(qapp, tmp_pa
         assert win.edit_canvas.view_pad_mm >= 12.0
         hole_rect = win.edit_canvas.image_rect_mm
         assert hole_rect is not None and hole_rect[0] < 0 and hole_rect[1] < 0
-        # The full-photo option stays visible as a locked-on indicator for consistency.
-        assert win.edit_uncut_check.isVisible()
+        # The parts-only full-photo option hides in Holes so no dead control appears.
+        assert not win.edit_uncut_check.isVisible()
         assert not win.edit_uncut_check.isEnabled()
         assert win.edit_uncut_check.isChecked()
         assert "full photo" in win.edit_uncut_check.toolTip().lower()
-        assert "mirror" not in win.edit_hint.text().lower()
+        assert "drag holes" in win.edit_hint.text().lower()
         # Returning to Parts restores the user's full-photo preference.
         win.set_edit_scope("parts")
         qapp.processEvents()
@@ -695,7 +695,7 @@ def test_outline_bottom_photo_tab_loads_and_edits_shared_mirrored_outline(qapp, 
         win.deleteLater()
 
 
-def test_parts_list_join_split_and_assign_to_current_view(qapp, tmp_path: Path, monkeypatch) -> None:
+def test_parts_list_join_split_and_place_on_views(qapp, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("SUWMAIRKA_DISABLE_AUTO_LLM", "1")
     make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
     top = tmp_path / "top.jpg"
@@ -715,14 +715,14 @@ def test_parts_list_join_split_and_assign_to_current_view(qapp, tmp_path: Path, 
         win.go_step(3)
         win.set_edit_scope("parts")
         qapp.processEvents()
-        assert win.parts_list.count() == len(win.project.joint_parts()) >= 2
-        assert win.parts_join_btn is not None and win.parts_assign_btn is not None
+        assert win.parts_list.count() == len(
+            win.project.joint_parts(include_disabled=True, include_side_only=True, include_side_members=True)
+        ) >= 2
+        assert win.parts_join_btn is not None and "bottom" in win.parts_view_btns
         # Select two detected components and join them manually.
         win.parts_list.clearSelection()
-        first = win.parts_list.item(0)
-        second = win.parts_list.item(1)
-        first.setSelected(True)
-        second.setSelected(True)
+        win.parts_list.item(0).setSelected(True)
+        win.parts_list.item(1).setSelected(True)
         qapp.processEvents()
         before = win.parts_list.count()
         win.join_selected_parts()
@@ -732,9 +732,7 @@ def test_parts_list_join_split_and_assign_to_current_view(qapp, tmp_path: Path, 
         # Split the manually joined component back into its members.
         joined_row = next(
             win.parts_list.item(i) for i in range(win.parts_list.count())
-            if (win.parts_list.item(i).data(Qt.ItemDataRole.UserRole) or {}).get("member_keys")
-            and len((win.parts_list.item(i).data(Qt.ItemDataRole.UserRole) or {}).get("member_keys")) >= 2
-            and "manual" in win.parts_list.item(i).text()
+            if (win.parts_list.item(i).data(Qt.ItemDataRole.UserRole) or {}).get("manual_joined")
         )
         win.parts_list.clearSelection()
         joined_row.setSelected(True)
@@ -744,49 +742,50 @@ def test_parts_list_join_split_and_assign_to_current_view(qapp, tmp_path: Path, 
         assert win.project.manual_splits
         assert win.parts_list.count() > before - 1
 
-        # Assign the first top/bottom component into the currently displayed view.
+        # Place the top/bottom part on Bottom via the view chip.
         bottom_v = next(v for v in win.project.views if v["role"] == "bottom")
         win._edit_view_id = bottom_v["id"]
         win._refresh_parts_page()
         qapp.processEvents()
-        win.parts_list.clearSelection()
-        target_row = None
-        for i in range(win.parts_list.count()):
-            item = win.parts_list.item(i)
-            data = item.data(Qt.ItemDataRole.UserRole) or {}
-            if any(str(k).startswith("V1:") for k in data.get("member_keys") or []):
-                target_row = item
-                break
-        assert target_row is not None
-        target_row.setSelected(True)
+
+        def select_top_row() -> None:
+            win.parts_list.clearSelection()
+            for i in range(win.parts_list.count()):
+                item = win.parts_list.item(i)
+                data = item.data(Qt.ItemDataRole.UserRole) or {}
+                if any(str(k).startswith("V1:") for k in data.get("member_keys") or []):
+                    item.setSelected(True)
+                    return
+            raise AssertionError("top part row not found")
+
+        select_top_row()
         qapp.processEvents()
-        win.assign_selected_to_current_view()
-        qapp.processEvents()
+        if not win.parts_view_btns["bottom"].isChecked():
+            win.parts_view_btns["bottom"].click()
+            qapp.processEvents()
         assigned = [f for f in bottom_v["features"] if str(f.get("source")) == "assigned"]
         assert assigned and str(assigned[0].get("assigned_from", "")).startswith("V1:")
-        assert any("TOP+BOTTOM" in win.parts_list.item(i).text() for i in range(win.parts_list.count()))
+        row = win._selected_part_rows()[0]
+        assert "Bottom" in row["views_text"]
 
-        # Assign the same component to the side view and override its wall.
+        # Place the same part on a side view; the chip creates its wall cutout.
         side_v = next(v for v in win.project.views if v["role"] in ("front", "right", "back", "left"))
-        win._edit_view_id = side_v["id"]
-        win._refresh_parts_page()
+        select_top_row()
         qapp.processEvents()
-        win.parts_list.clearSelection()
-        for i in range(win.parts_list.count()):
-            item = win.parts_list.item(i)
-            data = item.data(Qt.ItemDataRole.UserRole) or {}
-            if any(str(k).startswith("V1:") for k in data.get("member_keys") or []):
-                item.setSelected(True)
-                break
+        side_role = side_v["role"]
+        if win.parts_view_btns[side_role].isChecked():
+            win.parts_view_btns[side_role].click()
+            qapp.processEvents()
+            select_top_row()
+            qapp.processEvents()
+        win.parts_view_btns[side_role].click()
         qapp.processEvents()
-        win.assign_selected_to_current_view()
-        qapp.processEvents()
-        side_assigned = [f for f in side_v["features"] if str(f.get("source")) == "assigned"]
-        assert side_assigned and side_assigned[0].get("wall") == side_v["role"]
-        win.parts_wall_combo.setCurrentIndex(win.parts_wall_combo.findData("right"))
-        win.set_selected_part_wall()
-        qapp.processEvents()
-        assert any(v == "right" for v in win.project.part_walls.values())
+        linked_side = [
+            f for f in side_v["features"]
+            if str(f.get("source")) == "assigned"
+            and (str(f.get("assigned_from", "")).startswith("V1:") or side_role in str(f.get("wall", "")))
+        ]
+        assert linked_side and any(f.get("wall") == side_role for f in linked_side)
         assert win.status_label.text()
     finally:
         win.close()
@@ -848,7 +847,7 @@ def test_parts_list_disable_enable_and_remove_redundant_components(qapp, tmp_pat
         qapp.processEvents()
         assert win.parts_toggle_btn.text() == "Enable"
         assert win.parts_list.count() == 2
-        assert any("DISABLED" in win.parts_list.item(i).text() for i in range(win.parts_list.count()))
+        assert any("Hidden" in win.parts_list.item(i).text() for i in range(win.parts_list.count()))
         assert [p["label"] for p in proj.joint_parts()] == ["USB-C / micro-USB"]
         select_label("Redundant blob")
         qapp.processEvents()
@@ -1172,7 +1171,8 @@ def test_parts_canvas_selection_syncs_list_and_joins_side_cutouts(qapp, tmp_path
         row = win._selected_part_rows()[0] if win._selected_part_rows() else (win.parts_list.item(0).data(Qt.ItemDataRole.UserRole) or {})
         assert set(row["member_keys"]) == {f"{top['id']}:F100", f"{front['id']}:F3618", f"{front['id']}:F3737"}
         row_text = win.parts_list.item(0).text()
-        assert "USB-C" in row_text and "TOP+FRONT" in row_text and "F100" in row_text and "F3618" in row_text
+        assert "USB-C" in row_text and "Top, Front" in row_text
+        assert row["roles_tag"] == "TOP+FRONT" and "F100" in row["ids_text"] and "F3618" in row["ids_text"]
         # Selecting a cutout on the photo now highlights the single merged row.
         win.parts_list.clearSelection()
         win._edit_adapter.selected_plane_id = "F3618"
@@ -1276,7 +1276,9 @@ def test_parts_list_ux_states_hints_and_double_click_switch(qapp, tmp_path: Path
         assert row["in_current_view"] is False
         assert row["roles_tag"] == "FRONT" and "F3618" in row["ids_text"]
         assert "double-click" in win.parts_list.item(1).toolTip().lower()
-        assert win.parts_list_summary.text() == "1 of 3 selected"
+        assert win.parts_list_summary.text() == "3 parts · 1 selected"
+        assert win.parts_view_btns["front"].isChecked() and win.parts_view_btns["front"].isEnabled()
+        assert "Side-only" in win.parts_views_hint.text()
         assert "FRONT" in win.part_empty_title.text()
         assert "Double-click" in win.part_empty_hint.text()
         assert win._edit_adapter.selected_plane_id is None
@@ -1293,7 +1295,7 @@ def test_parts_list_ux_states_hints_and_double_click_switch(qapp, tmp_path: Path
         for i in range(win.parts_list.count()):
             win.parts_list.item(i).setSelected(True)
         qapp.processEvents()
-        assert win.parts_list_summary.text() == "3 selected"
+        assert win.parts_list_summary.text() == "3 parts · 3 selected"
         assert win.parts_join_btn.isEnabled() and not win.parts_split_btn.isEnabled()
         assert "Merge" in win.parts_join_btn.toolTip()
         assert "3 parts selected" in win.part_empty_title.text()
@@ -1306,7 +1308,7 @@ def test_parts_list_ux_states_hints_and_double_click_switch(qapp, tmp_path: Path
         assert merged["manual_joined"] is True
         assert merged["in_current_view"] is True
         assert "F100" in merged["ids_text"] and "F3618" in merged["ids_text"]
-        assert "manual" in merged_item.text()
+        assert "Joined manually" in merged_item.toolTip()
         assert win.parts_split_btn.isEnabled() and not win.parts_join_btn.isEnabled()
         assert win._edit_adapter.selected_plane_id == "F3618"
 
@@ -1323,6 +1325,190 @@ def test_parts_list_ux_states_hints_and_double_click_switch(qapp, tmp_path: Path
         win.undo()
         qapp.processEvents()
         assert win.parts_toggle_btn.text() == "Disable"
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_parts_view_chips_place_bottom_and_right_and_draw_part_refreshes_list(qapp, tmp_path: Path) -> None:
+    from suwmairka.plane_project import PlaneProject
+
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    proj: PlaneProject = win.project
+    proj.width_mm, proj.depth_mm, proj.height_mm = 55.0, 18.0, 12.0
+    blank = tmp_path / "blank.png"
+    Image.new("RGB", (440, 144), (200, 200, 195)).save(blank)
+    top = proj.add_photo(blank, role="top")
+    bottom = proj.add_photo(blank, role="bottom")
+    front = proj.add_photo(blank, role="front")
+    right = proj.add_photo(blank, role="right")
+    for v, rect in (
+        (top, [[0, 0], [55, 0], [55, 18], [0, 18]]),
+        (bottom, [[0, 0], [55, 0], [55, 18], [0, 18]]),
+        (front, [[0, 0], [55, 0], [55, 12], [0, 12]]),
+        (right, [[0, 0], [18, 0], [18, 12], [0, 12]]),
+    ):
+        v.update({
+            "processed": True, "outline_mm": rect, "plane_image": str(blank),
+            "image_px": [440, 144], "board": {"outline_mm": rect, "holes": []}, "features": [],
+        })
+    top["plan_alignment"] = bottom["plan_alignment"] = "flipx"
+    top["metrics"] = {"outline_fusion": {"fused": True, "alignment": "flipx", "partner": bottom["id"]}}
+    top["features"] = proj._retag_features(top, [
+        {"id": "C1", "kind": "connector", "label": "USB-C", "x_mm": 10.0, "y_mm": 0.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.0, "source": "cv"},
+    ])
+    proj.project_cutouts()
+    proj.save()
+    win._reload_project_from_disk()
+    top = win.project.view(top["id"])
+    bottom = win.project.view(bottom["id"])
+    front = win.project.view(front["id"])
+    right = win.project.view(right["id"])
+    win.show()
+    qapp.processEvents()
+    try:
+        win.go_step(3)
+        win.set_edit_scope("parts")
+        qapp.processEvents()
+        assert win.parts_list.count() == 1
+        win.parts_list.clearSelection()
+        win.parts_list.item(0).setSelected(True)
+        qapp.processEvents()
+        # The connector auto-projected onto Front; Top and Front chips are checked.
+        assert win.parts_view_btns["top"].isChecked() and win.parts_view_btns["front"].isChecked()
+        assert not win.parts_view_btns["bottom"].isChecked() and not win.parts_view_btns["right"].isChecked()
+
+        # Check Right: adds a placement and keeps the existing auto Front cutout.
+        win.parts_view_btns["right"].click()
+        qapp.processEvents()
+        assert win._edit_adapter is not None and win._edit_adapter.view["id"] == right["id"]
+        assert win._edit_adapter.selected_plane_id is not None
+        assert win.parts_view_btns["right"].isChecked() and win.parts_view_btns["front"].isChecked()
+        assert win._selected_part_rows()[0]["views_text"] == "Top, Front, Right"
+        assert "Placed USB-C on Right" in win.status_label.text()
+        assert len(front["features"]) == 1
+        assert any(f.get("wall") == "right" and f.get("assigned_from") == f"{top['id']}:C1" for f in right["features"])
+
+        # Check Bottom: adds a mirrored linked copy and lists all four views.
+        win.parts_view_btns["bottom"].click()
+        qapp.processEvents()
+        assert win._edit_adapter.view["id"] == bottom["id"] and win._edit_adapter.selected_plane_id is not None
+        assert win._selected_part_rows()[0]["views_text"] == "Top, Bottom, Front, Right"
+        assert any(f.get("assigned_from") == f"{top['id']}:C1" for f in bottom["features"])
+
+        # Uncheck Right: removes only the Right placement.
+        win.parts_view_btns["right"].click()
+        qapp.processEvents()
+        assert not win.parts_view_btns["right"].isChecked() and win.parts_view_btns["front"].isChecked()
+        assert not any("USB-C" in str(f.get("label")) for f in right["features"])
+        assert "Removed USB-C from Right" in win.status_label.text()
+        assert win._selected_part_rows()[0]["views_text"] == "Top, Bottom, Front"
+
+        # Undo restores the right placement; redo removes it again.
+        win.undo()
+        qapp.processEvents()
+        assert win.parts_view_btns["right"].isChecked()
+        assert any("USB-C" in str(f.get("label")) for f in win.project.view(right["id"])["features"])
+        win.redo()
+        qapp.processEvents()
+        assert not win.parts_view_btns["right"].isChecked()
+        assert not any("USB-C" in str(f.get("label")) for f in win.project.view(right["id"])["features"])
+
+        # Unchecking the last side view removes its cutout too.
+        win.parts_view_btns["front"].click()
+        qapp.processEvents()
+        assert not win.parts_view_btns["front"].isChecked()
+        assert not win.project.view(front["id"])["features"]
+        assert win._selected_part_rows()[0]["views_text"] == "Top, Bottom"
+
+        # + Add part adds a box that immediately appears and is selected in the list.
+        win._edit_view_id = top["id"]
+        win._refresh_parts_page()
+        qapp.processEvents()
+        before = win.parts_list.count()
+        win.edit_add_btn.click()
+        qapp.processEvents()
+        assert win.parts_list.count() == before + 1
+        assert win._selected_part_rows() and win._selected_part_rows()[0]["label"] == "Connector"
+        assert win._edit_adapter.selected_plane_id is not None
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_holes_list_candidates_and_plan_hole_normalization(qapp, tmp_path: Path) -> None:
+    from PySide6.QtTest import QTest
+    from suwmairka.plane_project import PlaneProject
+
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    proj: PlaneProject = win.project
+    proj.width_mm, proj.depth_mm, proj.height_mm = 55.0, 18.0, 12.0
+    blank = tmp_path / "blank.png"
+    Image.new("RGB", (440, 144), (200, 200, 195)).save(blank)
+    top = proj.add_photo(blank, role="top")
+    bottom = proj.add_photo(blank, role="bottom")
+    rect = [[0, 0], [55, 0], [55, 18], [0, 18]]
+    top.update({
+        "processed": True, "outline_mm": rect, "plane_image": str(blank), "image_px": [440, 144],
+        "plan_alignment": "flipx", "metrics": {"outline_fusion": {"fused": True, "alignment": "flipx", "partner": bottom["id"]}},
+        "board": {
+            "outline_mm": rect,
+            "holes": [{"id": "H1", "x_mm": 20.0, "y_mm": 9.0, "diameter_mm": 4.0, "source": "detected"}],
+            "hole_candidates": [
+                {"id": "H1", "x_mm": 20.0, "y_mm": 9.0, "diameter_mm": 4.0, "source": "detected", "accepted": True},
+                {"id": "H9", "x_mm": 30.0, "y_mm": 5.0, "diameter_mm": 2.5, "source": "detected", "accepted": False},
+            ],
+        },
+        "features": [],
+    })
+    bottom.update({
+        "processed": True, "outline_mm": rect, "plane_image": str(blank), "image_px": [440, 144],
+        "plan_alignment": "flipx",
+        # Same ID as top H1 but far away in the top frame after mirroring: must survive.
+        "board": {"outline_mm": rect, "holes": [{"id": "H1", "x_mm": 10.0, "y_mm": 4.0, "diameter_mm": 2.0, "source": "detected"}]},
+        "features": [],
+    })
+    proj.save()
+    win._reload_project_from_disk()
+    top = win.project.view(top["id"])
+    bottom = win.project.view(bottom["id"])
+    win.show()
+    qapp.processEvents()
+    try:
+        win.go_step(3)
+        win.set_edit_scope("holes")
+        qapp.processEvents()
+        # Both holes survive normalization with unique IDs, mirrored on both plan views.
+        top_holes = top["board"]["holes"]
+        bottom_holes = bottom["board"]["holes"]
+        assert len(top_holes) == 2 and len(bottom_holes) == 2
+        assert len({str(h["id"]) for h in top_holes}) == 2
+        assert win.holes_list.count() == 2
+        assert win.holes_list_summary.text() == "2 holes"
+        assert "candidate" in win.holes_list_hint.text().lower()
+        assert not win.edit_uncut_check.isVisible() and win.edit_delete_btn.isVisible()
+
+        # Selecting a row in the holes list selects the hole on the canvas/inspector.
+        win.holes_list.clearSelection()
+        win.holes_list.item(0).setSelected(True)
+        qapp.processEvents()
+        selected = win._edit_adapter.selected_hole_id
+        assert selected == top_holes[0]["id"]
+        assert "mirror" in win.h_meta.text()
+
+        # Rejected candidate is visible and clickable on the canvas; accepting adds it to the list.
+        assert win._edit_adapter.show_all_detected is True
+        assert any(str(c.get("id")) == "H9" for c in win._edit_adapter.result.get("hole_candidates") or [])
+        # Candidate H1 overlaps the accepted top H1 and must not be hit/added again.
+        known_pos = win.edit_canvas.to_widget(20.0, 9.0).toPoint()
+        assert win.edit_canvas._candidate_hit(QPointF(known_pos)) is None
+        pos = win.edit_canvas.to_widget(30.0, 5.0).toPoint()
+        assert win.edit_canvas._candidate_hit(QPointF(pos)) is not None
+        QTest.mouseClick(win.edit_canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos)
+        qapp.processEvents()
+        assert win.holes_list.count() == 3
+        assert any(h["id"] == "H9" for h in top["board"]["holes"])
+        assert not win.edit_error.isVisible()
     finally:
         win.close()
         win.deleteLater()

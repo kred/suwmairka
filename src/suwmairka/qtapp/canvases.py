@@ -494,15 +494,31 @@ class BoardCanvas(CanvasBase):
                 best = h
         return best
 
+    def _candidate_overlaps_draft(self, c: dict) -> bool:
+        """True when a detected candidate is already present as an accepted hole.
+
+        Geometry matching (not ID only) prevents ghost rings after plan-hole
+        normalization renames a colliding bottom ID.
+        """
+        try:
+            cx, cy, cd = float(c["x_mm"]), float(c["y_mm"]), float(c["diameter_mm"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        for h in self.state.hole_draft:
+            if math.hypot(cx - h.x_mm, cy - h.y_mm) <= 1.6 and (
+                abs(cd - float(h.diameter_mm)) <= 1.8 or min(cd, float(h.diameter_mm)) <= 1.2
+            ):
+                return True
+        return False
+
     def _candidate_hit(self, pos: QPointF) -> dict | None:
         if not self.state.show_all_detected or not self.state.result:
             return None
         s = max(1e-9, self.scale())
-        draft_ids = {h.id for h in self.state.hole_draft}
         best = None
         best_score = float("inf")
         for c in reversed(self.state.result.get("hole_candidates") or []):
-            if str(c.get("id")) in draft_ids:
+            if self._candidate_overlaps_draft(c):
                 continue
             w = self.to_widget(float(c["x_mm"]), float(c["y_mm"]))
             d = math.hypot(pos.x() - w.x(), pos.y() - w.y())
@@ -534,7 +550,7 @@ class BoardCanvas(CanvasBase):
 
     def find_plane_at(self, pos: QPointF) -> dict | None:
         for plane in reversed(self.state.plane_draft):
-            if plane.get("disabled"):
+            if plane.get("disabled") or plane.get("merged_into"):
                 continue
             if self._plane_rect_widget(plane).contains(pos):
                 return plane
@@ -545,7 +561,7 @@ class BoardCanvas(CanvasBase):
             return
         bounds = QRectF(self.rect())
         for plane in self.state.plane_draft:
-            if plane.get("disabled"):
+            if plane.get("disabled") or plane.get("merged_into"):
                 continue
             rect = self._plane_rect_widget(plane)
             selected = str(plane.get("id")) == self.state.selected_plane_id
@@ -846,10 +862,9 @@ class BoardCanvas(CanvasBase):
             return
         s = self.scale()
         bounds = QRectF(self.rect())
-        draft_ids = {h.id for h in self.state.hole_draft}
         for c in self.state.result.get("hole_candidates") or []:
             cid = str(c.get("id"))
-            if cid in draft_ids:
+            if self._candidate_overlaps_draft(c):
                 continue
             center = self.to_widget(float(c["x_mm"]), float(c["y_mm"]))
             radius = max(3.0, float(c["diameter_mm"]) / 2.0 * s)

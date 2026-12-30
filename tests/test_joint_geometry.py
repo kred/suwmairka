@@ -572,10 +572,13 @@ def test_drag_edits_sync_linked_top_bottom_and_side_views(tmp_path: Path) -> Non
     assert bottom_feat["x_mm"] == pytest.approx(55.0 - 20.0 - 10.0)
     assert bottom_feat["w_mm"] == pytest.approx(10.0)
 
-    # 5. Assign SideConn onto the right wall, then drag it in top view: wall cutout follows y.
+    # 5. SideConn already auto-projects onto the nearest (right) wall; placing it
+    # there is idempotent, and dragging in top view moves that wall cutout.
     side_conn = next(p for p in proj.joint_parts() if p["label"] == "SideConn")
+    side_before = len(right["features"])
     proj.assign_part_to_view(side_conn["member_keys"], right["id"], wall="right")
-    right_assigned = next(f for f in right["features"] if str(f.get("source")) == "assigned")
+    assert len(right["features"]) == side_before
+    right_assigned = next(f for f in right["features"] if "SideConn" in str(f.get("label")))
     assert right_assigned["x_mm"] == pytest.approx(5.0)
     feats = [dict(f) for f in top["features"]]
     for f in feats:
@@ -583,7 +586,7 @@ def test_drag_edits_sync_linked_top_bottom_and_side_views(tmp_path: Path) -> Non
             f["y_mm"] = 7.0
             f["confirmed"] = True
     proj.update_features(top["id"], feats)
-    right_assigned = next(f for f in right["features"] if str(f.get("source")) == "assigned")
+    right_assigned = next(f for f in right["features"] if "SideConn" in str(f.get("label")))
     assert right_assigned["x_mm"] == pytest.approx(7.0)
     assert right_assigned["w_mm"] == pytest.approx(6.0)
     assert right_assigned["h_mm"] == pytest.approx(2.0)
@@ -948,3 +951,126 @@ def test_dragging_auto_grouped_side_duplicate_updates_siblings(tmp_path: Path) -
     assert sibling["h_mm"] == pytest.approx(4.0)
     rows = proj.joint_parts(include_side_only=True, include_side_members=True)
     assert len(rows) == 1 and set(rows[0]["member_keys"]) == {f"{front['id']}:F3618", f"{front['id']}:F3871"}
+
+
+def test_place_part_on_views_adds_removes_and_suppresses_duplicate_cutouts(tmp_path: Path) -> None:
+    from suwmairka.plane_project import build_ports_export
+
+    proj, top, bottom, front, right = _linked_view_project(tmp_path)
+    usbc = next(p for p in proj.joint_parts(include_side_members=True) if p["label"] == "USB-C / micro-USB")
+    # Auto-projected front cutout is already one placement of the part.
+    assert any(k.startswith(f"{front['id']}:") for k in usbc["member_keys"])
+
+    # Place on Right: keeps the existing auto Front cutout (confirmed) and is idempotent.
+    placed = proj.set_part_view_placement(usbc["member_keys"], right["id"], True)
+    assert placed["feature"]["wall"] == "right"
+    assert placed["feature"]["assigned_from"] in usbc["member_keys"]
+    assert placed["feature"]["projected_from"] in usbc["member_keys"]
+    assert len(front["features"]) == 1 and front["features"][0].get("confirmed") is True
+    usbc_right = [f for f in right["features"] if "USB-C" in str(f.get("label"))]
+    assert len(usbc_right) == 1
+    repeat = proj.set_part_view_placement(usbc["member_keys"], right["id"], True)
+    assert repeat.get("unchanged") is True
+    assert len([f for f in right["features"] if "USB-C" in str(f.get("label"))]) == 1
+    # Placing on Bottom is a no-op because this top+bottom part already has a bottom box.
+    bottom_before = len(bottom["features"])
+    noop = proj.set_part_view_placement(usbc["member_keys"], bottom["id"], True)
+    assert noop.get("unchanged") is True and len(bottom["features"]) == bottom_before
+
+    # Add/confirm Front and Right together, then remove Right: only Front stays.
+    proj.set_part_view_placement(usbc["member_keys"], front["id"], True)
+    assert len(front["features"]) == 1
+    assert len([f for f in right["features"] if "USB-C" in str(f.get("label"))]) == 1
+    ports_multi = build_ports_export(proj)["ports"]
+    usbc_multi = next(p for p in ports_multi if p["label"] == "USB-C / micro-USB")
+    assert set(usbc_multi.get("walls") or []) == {"front", "right"}
+    assert {r["role"] for r in (usbc_multi.get("wall_rects_by_view") or [])} == {"front", "right"}
+    removed = proj.set_part_view_placement(usbc["member_keys"], right["id"], False)
+    assert removed["removed_keys"] and not [f for f in right["features"] if "USB-C" in str(f.get("label"))]
+    assert len(front["features"]) == 1
+    proj.set_part_view_placement(usbc["member_keys"], front["id"], False)
+    proj.project_cutouts()
+    assert not front["features"]
+    assert not [f for f in right["features"] if "USB-C" in str(f.get("label"))]
+    ports = build_ports_export(proj)["ports"]
+    usbc_port = next(p for p in ports if p["label"] == "USB-C / micro-USB")
+    assert usbc_port["wall"] is None and "wall_rect_mm" not in usbc_port
+
+    # Checking Right again re-creates exactly one cutout.
+    again = proj.set_part_view_placement(usbc["member_keys"], right["id"], True)
+    assert again["feature"]["wall"] == "right"
+    assert len([f for f in right["features"] if "USB-C" in str(f.get("label"))]) == 1
+
+
+def test_side_only_part_can_be_placed_on_a_plan_view(tmp_path: Path) -> None:
+    proj = PlaneProject(tmp_path / "p", width_mm=55, depth_mm=18, height_mm=12)
+    blank = tmp_path / "blank.png"
+    Image.new("RGB", (440, 144), (200, 200, 195)).save(blank)
+    top = proj.add_photo(blank, role="top")
+    bottom = proj.add_photo(blank, role="bottom")
+    front = proj.add_photo(blank, role="front")
+    for v, rect in (
+        (top, [[0, 0], [55, 0], [55, 18], [0, 18]]),
+        (bottom, [[0, 0], [55, 0], [55, 18], [0, 18]]),
+        (front, [[0, 0], [55, 0], [55, 12], [0, 12]]),
+    ):
+        v.update({
+            "processed": True, "outline_mm": rect, "plane_image": str(blank),
+            "image_px": [440, 144], "board": {"outline_mm": rect, "holes": []}, "features": [],
+        })
+    top["plan_alignment"] = bottom["plan_alignment"] = "flipx"
+    top["metrics"] = {"outline_fusion": {"fused": True, "alignment": "flipx", "partner": bottom["id"]}}
+    front["features"] = proj._retag_features(front, [
+        {"id": "F9", "kind": "connector", "label": "Wall cutout", "x_mm": 12.0, "y_mm": 7.0, "w_mm": 10.0, "h_mm": 4.0, "height_mm": 4.0, "source": "assigned", "confirmed": True, "wall": "front"},
+    ])
+    side_row = next(p for p in proj.joint_parts(include_side_only=True, include_side_members=True) if p["label"] == "Wall cutout")
+    res = proj.set_part_view_placement(side_row["member_keys"], bottom["id"], True)
+    # Front x=12..22 maps into the mirrored bottom local frame: 55 - 12 - 10 = 33.
+    assert res["feature"]["x_mm"] == pytest.approx(33.0)
+    assert res["feature"]["w_mm"] == pytest.approx(10.0)
+    rows = proj.joint_parts(include_side_members=True)
+    merged = next(p for p in rows if p["label"] == "Wall cutout")
+    assert set(merged["member_keys"]) == {f"{front['id']}:F9", res["member_key"]}
+    assert merged.get("has_plan") is True
+    # The existing side cutout's wall is preserved and no duplicate is projected.
+    assert len(front["features"]) == 1
+    assert proj.part_walls.get(res["member_key"]) == "front"
+
+
+def test_joining_same_view_detections_merges_visible_box_and_split_restores(tmp_path: Path) -> None:
+    proj = PlaneProject(tmp_path / "p", width_mm=55, depth_mm=18, height_mm=12)
+    blank = tmp_path / "blank.png"
+    Image.new("RGB", (440, 144), (200, 200, 195)).save(blank)
+    top = proj.add_photo(blank, role="top")
+    top.update({
+        "processed": True, "outline_mm": [[0, 0], [55, 0], [55, 18], [0, 18]],
+        "plane_image": str(blank), "image_px": [440, 144],
+    })
+    top["features"] = proj._retag_features(top, [
+        {"id": "C2", "kind": "component", "label": "Blob A", "x_mm": 30.0, "y_mm": 5.0, "w_mm": 4.0, "h_mm": 4.0, "height_mm": 2.0, "source": "cv"},
+        {"id": "C3", "kind": "component", "label": "Blob B", "x_mm": 33.0, "y_mm": 6.0, "w_mm": 5.0, "h_mm": 3.0, "height_mm": 2.0, "source": "cv"},
+    ])
+    rows = proj.joint_parts(include_side_only=True, include_side_members=True)
+    assert len(rows) == 2
+    keys = [f"{top['id']}:C2", f"{top['id']}:C3"]
+    proj.join_part_keys(keys)
+    feats = {f["id"]: f for f in top["features"]}
+    # Both boxes share the union footprint; only one is painted (merged_into).
+    assert (feats["C2"]["x_mm"], feats["C2"]["y_mm"], feats["C2"]["w_mm"], feats["C2"]["h_mm"]) == pytest.approx((30.0, 5.0, 8.0, 4.0))
+    assert (feats["C3"]["x_mm"], feats["C3"]["y_mm"], feats["C3"]["w_mm"], feats["C3"]["h_mm"]) == pytest.approx((30.0, 5.0, 8.0, 4.0))
+    assert feats["C2"].get("merged_into") is None
+    assert feats["C3"].get("merged_into") == f"{top['id']}:C2"
+    joined = proj.joint_parts(include_side_only=True, include_side_members=True)
+    assert len(joined) == 1
+    assert joined[0]["x_mm"] == pytest.approx(30.0) and joined[0]["w_mm"] == pytest.approx(8.0)
+    # Hidden duplicates are excluded from SVG/DXF/feature-count exports.
+    files = proj.export_all(tmp_path / "export")
+    assert files["planes"]["top"]["features"] == 1
+    svg_text = Path(files["planes"]["top"]["svg"]).read_text()
+    assert "C2" in svg_text and "C3" not in svg_text
+    proj.split_part_keys(keys)
+    feats = {f["id"]: f for f in top["features"]}
+    assert not feats["C2"].get("merged_into") and not feats["C3"].get("merged_into")
+    assert (feats["C2"]["x_mm"], feats["C2"]["y_mm"], feats["C2"]["w_mm"], feats["C2"]["h_mm"]) == pytest.approx((30.0, 5.0, 4.0, 4.0))
+    assert (feats["C3"]["x_mm"], feats["C3"]["y_mm"], feats["C3"]["w_mm"], feats["C3"]["h_mm"]) == pytest.approx((33.0, 6.0, 5.0, 3.0))
+    assert len(proj.joint_parts(include_side_only=True, include_side_members=True)) == 2

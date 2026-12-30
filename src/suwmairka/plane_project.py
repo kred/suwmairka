@@ -729,7 +729,10 @@ class PlaneProject:
         obj.guidance = list(data.get("guidance") or [])
         obj.manual_joins = [[str(k) for k in group] for group in (data.get("manual_joins") or []) if isinstance(group, list)]
         obj.manual_splits = [[str(k) for k in pair] for pair in (data.get("manual_splits") or []) if isinstance(pair, list) and len(pair) >= 2]
-        obj.part_walls = {str(k): str(v) for k, v in (data.get("part_walls") or {}).items() if str(v) in SIDE_ROLES}
+        obj.part_walls = {
+            str(k): str(v) for k, v in (data.get("part_walls") or {}).items()
+            if str(v) in SIDE_ROLES or str(v) == "none"
+        }
         obj.side_measurements = [dict(m) for m in (data.get("side_measurements") or []) if isinstance(m, dict)]
         tm = data.get("thickness_measured_mm")
         obj.thickness_measured_mm = float(tm) if isinstance(tm, (int, float)) else None
@@ -2545,7 +2548,12 @@ class PlaneProject:
         self.save()
 
     def normalize_plan_holes(self) -> bool:
-        """Repair drifted bottom holes without discarding bottom-only detections."""
+        """Merge plan-view holes into one canonical set without dropping extras.
+
+        Holes are matched by geometry (mapped into the top frame) rather than
+        by ID alone, so genuinely different holes that happen to share an ID
+        (e.g. H1 on top and H1 on bottom) are preserved with a unique ID.
+        """
         plan_views = [v for v in self.plan_views() if isinstance(v.get("board"), dict)]
         if len(plan_views) <= 1:
             return False
@@ -2553,34 +2561,45 @@ class PlaneProject:
         top_exists = top is not None and isinstance(top.get("board"), dict)
         mode = self.plan_alignment() if top_exists else "same"
         W, D = self.width_mm, self.depth_mm
-        top_holes = [dict(h) for h in ((top or {}).get("board", {}).get("holes") or []) if isinstance(h, dict)]
-        bottom_views = [v for v in plan_views if v.get("role") == "bottom"]
-        canonical: list[dict[str, Any]] = [dict(h) for h in top_holes]
-        for bv in bottom_views:
-            for raw in (bv.get("board") or {}).get("holes") or []:
+        ordered = [v for v in plan_views if v.get("role") == "top"] + [v for v in plan_views if v.get("role") != "top"]
+        canonical: list[dict[str, Any]] = []
+        origins: list[str] = []
+        used_ids: set[str] = set()
+        for v in ordered:
+            role = str(v.get("role", ""))
+            for raw in (v.get("board") or {}).get("holes") or []:
                 if not isinstance(raw, dict):
                     continue
                 h = dict(raw)
-                mapped = list(transform_plan_points([[float(h.get("x_mm", 0.0)), float(h.get("y_mm", 0.0))]], mode, W, D)[0]) if top_exists else [float(h.get("x_mm", 0.0)), float(h.get("y_mm", 0.0))]
-                h["x_mm"], h["y_mm"] = round(float(mapped[0]), 4), round(float(mapped[1]), 4)
-                hid = str(h.get("id") or "")
+                try:
+                    hx, hy, hd = float(h.get("x_mm", 0.0)), float(h.get("y_mm", 0.0)), float(h.get("diameter_mm", 0.0))
+                except (TypeError, ValueError):
+                    continue
+                if role == "bottom" and top_exists:
+                    mapped = transform_plan_points([[hx, hy]], mode, W, D)[0]
+                    hx, hy = float(mapped[0]), float(mapped[1])
+                h["x_mm"], h["y_mm"] = round(hx, 4), round(hy, 4)
                 match = None
-                for c in canonical:
-                    if hid and str(c.get("id") or "") == hid:
+                for idx, c in enumerate(canonical):
+                    if origins[idx] == str(v.get("id")):
+                        # Distinct holes detected in the same view are never merged.
+                        continue
+                    cx, cy, cd = float(c.get("x_mm", 0.0)), float(c.get("y_mm", 0.0)), float(c.get("diameter_mm", 0.0))
+                    if math.hypot(hx - cx, hy - cy) <= 1.6 and (abs(hd - cd) <= 1.8 or min(hd, cd) <= 1.2):
                         match = c
                         break
-                if match is None:
-                    try:
-                        hx, hy, hd = float(h.get("x_mm", 0.0)), float(h.get("y_mm", 0.0)), float(h.get("diameter_mm", 0.0))
-                        for c in canonical:
-                            cx, cy, cd = float(c.get("x_mm", 0.0)), float(c.get("y_mm", 0.0)), float(c.get("diameter_mm", 0.0))
-                            if math.hypot(hx - cx, hy - cy) <= 1.6 and (abs(hd - cd) <= 1.8 or min(hd, cd) <= 1.2):
-                                match = c
-                                break
-                    except (TypeError, ValueError):
-                        match = None
-                if match is None:
-                    canonical.append(h)
+                if match is not None:
+                    continue
+                hid = str(h.get("id") or "")
+                if not hid or hid in used_ids:
+                    n = 1
+                    while f"H{n}" in used_ids:
+                        n += 1
+                    hid = f"H{n}"
+                    h["id"] = hid
+                used_ids.add(hid)
+                canonical.append(h)
+                origins.append(str(v.get("id")))
         if not canonical:
             return False
         before = [
@@ -2643,6 +2662,46 @@ class PlaneProject:
                 sf["confirmed"] = True
                 if not sf.get("wall"):
                     sf["wall"] = str(sv.get("role", ""))
+        # Joining several detections in the same view should look like one box
+        # on the canvas and in exports.  Keep one visible representative with
+        # the union footprint; extra members stay in the model as hidden
+        # duplicates and become visible again when Split is used.
+        for v in self.views:
+            role = str(v.get("role", ""))
+            members = [
+                f for f in (v.get("features") or [])
+                if isinstance(f, dict) and f"{v['id']}:{f.get('id')}" in merged_set
+            ]
+            if len(members) < 2:
+                continue
+            primary = max(
+                members,
+                key=lambda f: (
+                    1 if f.get("confirmed") else 0,
+                    0 if f.get("merged_into") else 1,
+                    1 if str(f.get("source", "")) in ("manual", "assigned") else 0,
+                    -int(f.get("n", 0) or 0),
+                ),
+            )
+            x0 = min(float(f.get("x_mm", 0.0)) for f in members)
+            y0 = min(float(f.get("y_mm", 0.0)) for f in members)
+            x1 = max(float(f.get("x_mm", 0.0)) + float(f.get("w_mm", 0.0)) for f in members)
+            y1 = max(float(f.get("y_mm", 0.0)) + float(f.get("h_mm", 0.0)) for f in members)
+            w, h = round(x1 - x0, 4), round(y1 - y0, 4)
+            for f in members:
+                f.setdefault("merged_original", {
+                    k: f.get(k) for k in ("x_mm", "y_mm", "w_mm", "h_mm", "height_mm")
+                    if f.get(k) is not None
+                })
+                f["x_mm"], f["y_mm"] = round(x0, 4), round(y0, 4)
+                f["w_mm"], f["h_mm"] = w, h
+                if role in SIDE_ROLES:
+                    f["height_mm"] = h
+                f["confirmed"] = True
+                if f is primary:
+                    f.pop("merged_into", None)
+                else:
+                    f["merged_into"] = f"{v['id']}:{primary.get('id')}"
         self.save()
         return merged
 
@@ -2681,13 +2740,19 @@ class PlaneProject:
                     key, fid, f"{role}:{fid}", f"{role}:{vid}:{fid}",
                 })
         for v in self.views:
-            if v.get("role") not in SIDE_ROLES:
-                continue
             for f in v.get("features") or []:
                 if not isinstance(f, dict):
                     continue
                 key = f"{v['id']}:{f.get('id')}"
-                if key not in key_set:
+                merged_into = str(f.get("merged_into") or "")
+                if key in key_set or merged_into in key_set:
+                    original = f.pop("merged_original", None)
+                    if isinstance(original, dict):
+                        for field in ("x_mm", "y_mm", "w_mm", "h_mm", "height_mm"):
+                            if field in original:
+                                f[field] = original[field]
+                    f.pop("merged_into", None)
+                if v.get("role") not in SIDE_ROLES or key not in key_set:
                     continue
                 if str(f.get("assigned_from") or "") in plan_keys_in_split:
                     f.pop("assigned_from", None)
@@ -2763,7 +2828,7 @@ class PlaneProject:
     def remove_part_keys(self, member_keys: Sequence[str], *, save: bool = True) -> dict[str, Any]:
         """Permanently remove physical component(s) and all linked copies.
 
-        Deleting from the Detected components list removes the top/bottom
+        Deleting from the Parts list removes the top/bottom
         members, assigned/projected side-wall copies, manual join/split/wall
         overrides, then regenerates remaining cutouts.
         """
@@ -2811,6 +2876,19 @@ class PlaneProject:
             "removed_keys": sorted(all_keys),
         }
 
+    def _feature_for_key(self, key: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        if ":" not in str(key):
+            return None
+        vid, fid = str(key).split(":", 1)
+        try:
+            v = self.view(vid)
+        except KeyError:
+            return None
+        for f in v.get("features") or []:
+            if isinstance(f, dict) and str(f.get("id")) == fid:
+                return v, f
+        return None
+
     def assign_part_to_view(
         self,
         member_keys: Sequence[str],
@@ -2818,91 +2896,191 @@ class PlaneProject:
         *,
         wall: str | None = None,
     ) -> dict[str, Any]:
-        """Assign an existing detected component to another view.
+        """Place an existing physical component on another view.
 
-        - top/bottom -> opposite plan view: add (or update) a linked mirrored
-          feature in that view's local frame so it can be inspected/aligned
-          there; the physical-part link is stored as a manual join.
-        - top/bottom -> side view (front/back/left/right): add a linked
-          projected feature on the wall, using the plan horizontal position and
-          the component's height/z (or the requested wall).
+        Idempotent: if the component already has a placement (or linked cutout)
+        in the target view, that placement is reused instead of adding a
+        duplicate.  Plan -> plan placements are mirrored through the measured
+        alignment; plan -> side placements become wall cutouts.  A side-only
+        component can also be placed on a plan view (using its wall coordinate
+        along the known axis and a centered footprint on the unknown axis).
         """
         target = self.view(target_view_id)
         target_role = target["role"]
         if target_role not in ROLES:
             raise ValueError("target view has no valid role")
-        keys = [str(k) for k in member_keys if str(k)]
-        source: tuple[dict[str, Any], dict[str, Any]] | None = None
-        for key in keys:
-            if ":" not in key:
-                continue
-            vid, fid = key.split(":", 1)
-            try:
-                sv = self.view(vid)
-            except KeyError:
-                continue
-            for f in sv.get("features") or []:
-                if str(f.get("id")) == fid:
-                    source = (sv, f)
-                    break
-            if source is not None:
-                break
-        if source is None:
+        _keys, all_keys, _groups, group_ids, local_ids = self._part_group_scope(member_keys)
+        if not all_keys:
             raise ValueError("selected component was not found")
-        sv, sf = source
-        srole = sv["role"]
         W, D, H = self.width_mm, self.depth_mm, self.height_mm
         mode = self.plan_alignment()
 
+        # Existing placement of this physical part in the target view?
         if target_role in PLAN_ROLES:
-            if srole not in PLAN_ROLES:
-                raise ValueError("assign to a top/bottom view needs a top/bottom source component")
-            if target_role == srole:
-                # Already in the requested plan view: ensure the feature exists
-                # (if selected from another view, pick one actually in target).
-                return {"view_id": target["id"], "feature_id": sf.get("id"), "unchanged": True}
-            transform = mode if target_role != srole else "same"
-            mapped = transform_plan_boxes([sf], transform, W, D)[0]
-            existing = next(
-                (f for f in target.get("features") or [] if str(f.get("source")) == "assigned" and str(f.get("assigned_from")) == f"{sv['id']}:{sf.get('id')}"),
-                None,
-            )
-            payload = dict(sf)
-            payload.update({
-                "x_mm": mapped.get("x_mm", 0.0),
-                "y_mm": mapped.get("y_mm", 0.0),
-                "w_mm": mapped.get("w_mm", 1.0),
-                "h_mm": mapped.get("h_mm", 1.0),
-                "assigned_from": f"{sv['id']}:{sf.get('id')}",
-                "source": "assigned",
-                "confirmed": False,
-            })
+            target_members = sorted(k for k in all_keys if k.startswith(target["id"] + ":"))
+            if target_members:
+                found = self._feature_for_key(target_members[0])
+                if found is not None:
+                    return {
+                        "view_id": target["id"], "feature_id": found[1].get("id"),
+                        "member_key": target_members[0], "unchanged": True,
+                        "feature": found[1],
+                    }
+            existing = next((
+                f for f in target.get("features") or []
+                if isinstance(f, dict)
+                and str(f.get("source")) == "assigned"
+                and str(f.get("assigned_from") or "") in all_keys
+            ), None)
+        else:
+            existing = next((
+                f for f in target.get("features") or []
+                if isinstance(f, dict)
+                and (
+                    f"{target['id']}:{f.get('id')}" in all_keys
+                    or self._feature_links_to_group(f, all_keys, group_ids, local_ids)
+                )
+            ), None)
+            if existing is not None and f"{target['id']}:{existing.get('id')}" in all_keys:
+                return {
+                    "view_id": target["id"], "feature_id": existing.get("id"),
+                    "member_key": f"{target['id']}:{existing.get('id')}",
+                    "unchanged": True, "feature": existing,
+                }
+
+        # Find a plan source if one exists (prefer the top view).
+        plan_entries: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        side_entries: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        for key in all_keys:
+            found = self._feature_for_key(key)
+            if found is None:
+                continue
+            sv, sf = found
+            role = str(sv.get("role", ""))
+            if role in PLAN_ROLES:
+                plan_entries.append((key, sv, sf))
+            elif role in SIDE_ROLES:
+                side_entries.append((key, sv, sf))
+        plan_entries.sort(key=lambda item: (0 if item[1].get("role") == "top" else 1, str(item[0])))
+        side_entries.sort(key=lambda item: (0 if item[2].get("confirmed") else 1, str(item[0])))
+
+        source_side_role: str | None = None
+        if target_role in PLAN_ROLES:
+            if plan_entries:
+                source_key, sv, sf = plan_entries[0]
+                srole = str(sv["role"])
+                transform = "same" if target_role == srole else mode
+                mapped = transform_plan_boxes([sf], transform, W, D)[0]
+                payload = {
+                    k: v for k, v in sf.items()
+                    if k not in (
+                        "id", "n", "member_key", "merged_into", "disabled",
+                        "assigned_from", "projected_from", "source_part_keys",
+                        "source", "confirmed", "wall",
+                    )
+                }
+                payload.update({
+                    "x_mm": round(float(mapped.get("x_mm", 0.0)), 4),
+                    "y_mm": round(float(mapped.get("y_mm", 0.0)), 4),
+                    "w_mm": round(float(mapped.get("w_mm", 1.0)), 4),
+                    "h_mm": round(float(mapped.get("h_mm", 1.0)), 4),
+                    "assigned_from": source_key,
+                    "source": "assigned",
+                    "confirmed": False,
+                })
+            elif side_entries:
+                source_key, sv, sf = side_entries[0]
+                srole = str(sv.get("role", ""))
+                source_side_role = srole
+                u0 = float(sf.get("x_mm", 0.0))
+                along = max(0.2, float(sf.get("w_mm", 1.0)))
+                height = max(0.2, float(sf.get("height_mm", sf.get("h_mm", 2.0)) or 2.0))
+                if srole in ("front", "back"):
+                    x0 = u0 if srole == "front" else W - (u0 + along)
+                    w = along
+                    d = max(0.2, min(D, along))
+                    y0 = (D - d) / 2.0
+                else:
+                    y0 = u0 if srole == "right" else D - (u0 + along)
+                    d = along
+                    w = max(0.2, min(W, along))
+                    x0 = (W - w) / 2.0
+                x0 = max(0.0, min(W - 0.2, x0))
+                y0 = max(0.0, min(D - 0.2, y0))
+                w = max(0.2, min(w, W - x0))
+                d = max(0.2, min(d, D - y0))
+                if target_role == "bottom":
+                    mapped = transform_plan_boxes(
+                        [{"x_mm": x0, "y_mm": y0, "w_mm": w, "h_mm": d}], mode, W, D,
+                    )[0]
+                    x0, y0 = float(mapped["x_mm"]), float(mapped["y_mm"])
+                    w, d = float(mapped["w_mm"]), float(mapped["h_mm"])
+                payload = {
+                    "kind": str(sf.get("kind") or "connector"),
+                    "label": str(sf.get("label") or "Connector"),
+                    "x_mm": round(x0, 4), "y_mm": round(y0, 4),
+                    "w_mm": round(w, 4), "h_mm": round(d, 4),
+                    "height_mm": round(height, 4),
+                    "z_mm": float(sf.get("z_mm", 0.0) or 0.0),
+                    "confidence": float(sf.get("confidence", 0.5) or 0.5),
+                    "source": "assigned", "confirmed": False,
+                    "color": str(sf.get("color") or KIND_COLORS.get("connector", "#f97316")),
+                    "assigned_from": source_key,
+                }
+            else:
+                raise ValueError("selected component has no placeable geometry")
             if existing is not None:
                 payload["id"] = existing.get("id")
                 payload["n"] = existing.get("n")
-                payload.pop("member_key", None)
                 updated = self._retag_features(target, [payload])[0]
                 existing.clear()
                 existing.update(updated)
+                feat = existing
                 target_key = f"{target['id']}:{existing.get('id')}"
             else:
-                payload.pop("id", None)
-                payload.pop("n", None)
-                payload.pop("member_key", None)
-                new_feat = self._retag_features(target, [payload])[0]
-                target.setdefault("features", []).append(new_feat)
-                target_key = f"{target['id']}:{new_feat.get('id')}"
-            self.join_part_keys([f"{sv['id']}:{sf.get('id')}", target_key])
-            self.save()
-            return {"view_id": target["id"], "feature_id": existing.get("id") if existing is not None else new_feat.get("id"), "member_key": target_key, "source_key": f"{sv['id']}:{sf.get('id')}", "feature": (existing if existing is not None else new_feat)}
+                feat = self._retag_features(target, [payload])[0]
+                target.setdefault("features", []).append(feat)
+                target_key = f"{target['id']}:{feat.get('id')}"
+            side_keys = [k for k, _sv, _sf in side_entries]
+            self.join_part_keys([source_key, target_key, *side_keys])
+            wall_inherit = source_side_role
+            saw_none = False
+            if wall_inherit is None:
+                for k in sorted(str(k) for k in all_keys):
+                    val = self.part_walls.get(k)
+                    if val in SIDE_ROLES:
+                        wall_inherit = val
+                        break
+                    if val == "none":
+                        saw_none = True
+                if wall_inherit is None and saw_none:
+                    wall_inherit = "none"
+            if wall_inherit is None and side_entries:
+                wall_inherit = str(side_entries[0][1].get("role", ""))
+            if wall_inherit in SIDE_ROLES or wall_inherit == "none":
+                # Preserve existing side-cutout wall when adding a plan placement,
+                # so projection does not drift to another wall after edits/removal.
+                plan_members_now = [str(k) for k in all_keys if self._feature_for_key(str(k)) and str(self._feature_for_key(str(k))[0].get("role", "")) in PLAN_ROLES]
+                if target_key not in plan_members_now:
+                    plan_members_now.append(target_key)
+                if wall_inherit in SIDE_ROLES:
+                    for k in plan_members_now:
+                        self.part_walls[k] = str(wall_inherit)
+                else:
+                    self.part_walls[target_key] = "none"
+                self.project_cutouts()
+                self.save()
+            return {
+                "view_id": target["id"], "feature_id": feat.get("id"),
+                "member_key": target_key, "source_key": source_key, "feature": feat,
+            }
 
-        # Side target.  Work in the physical top frame first.
-        if srole in PLAN_ROLES:
-            top_box = transform_plan_boxes([sf], mode if srole == "bottom" else "same", W, D)[0]
-            src_side = srole
-        else:
-            # Side source: reuse its linked plan geometry if possible.
-            raise ValueError("assign to a side view needs a top/bottom source component")
+        # Side target: requires a plan placement to project from.
+        if not plan_entries:
+            raise ValueError("Place this part on Top or Bottom first, then add side views.")
+        source_key, sv, sf = plan_entries[0]
+        srole = str(sv.get("role", ""))
+        top_box = transform_plan_boxes([sf], mode if srole == "bottom" else "same", W, D)[0]
         wall_role = str(wall or target_role)
         if wall_role not in SIDE_ROLES:
             raise ValueError("wall must be front/back/left/right")
@@ -2917,16 +3095,12 @@ class PlaneProject:
             cx, cw = y0, d
         else:
             cx, cw = D - (y0 + d), d
-        cy, ch = self._side_vertical_rect(float(top_box.get("height_mm", 6.0) or 6.0), src_side, local_h)
+        cy, ch = self._side_vertical_rect(float(top_box.get("height_mm", 6.0) or 6.0), srole, local_h)
         z_ref = max(0.0, min(H, self.board_top_z_mm))
-        bottom_z = 0.0 if src_side == "bottom" else z_ref
+        bottom_z = 0.0 if srole == "bottom" else z_ref
         cx = max(0.0, min(local_w - 0.2, cx))
         cw = max(0.2, min(cw, local_w - cx))
-        source_key = f"{sv['id']}:{sf.get('id')}"
-        existing = next(
-            (f for f in target.get("features") or [] if str(f.get("source")) == "assigned" and str(f.get("assigned_from")) == source_key),
-            None,
-        )
+        plan_keys = sorted(k for k, _sv, _sf in plan_entries)
         payload = {
             "kind": str(sf.get("kind") or "connector"),
             "label": str(sf.get("label") or "Connector"),
@@ -2934,11 +3108,11 @@ class PlaneProject:
             "w_mm": round(cw, 3), "h_mm": round(ch, 3),
             "height_mm": round(ch, 3), "z_mm": round(bottom_z, 3),
             "confidence": float(sf.get("confidence", 0.5) or 0.5),
-            "source": "assigned", "confirmed": False,
+            "source": "assigned", "confirmed": True,
             "color": str(sf.get("color") or KIND_COLORS.get("connector", "#f97316")),
-            "assigned_from": source_key, "wall": wall_role, "side": src_side,
-            "projected_from": str(sf.get("id") or ""),
-            "source_part_keys": [source_key],
+            "assigned_from": source_key, "wall": wall_role, "side": srole,
+            "projected_from": source_key,
+            "source_part_keys": plan_keys,
         }
         if existing is not None:
             payload["id"] = existing.get("id")
@@ -2950,9 +3124,120 @@ class PlaneProject:
         else:
             feat = self._retag_features(target, [payload])[0]
             target.setdefault("features", []).append(feat)
-        self.part_walls[source_key] = wall_role
+        # Adding another side view keeps existing auto-projected cutouts
+        # (confirm them so project_cutouts does not remove them), making the
+        # view chips additive instead of silently moving the wall.
+        for v in self.views:
+            role_v = str(v.get("role", ""))
+            if v.get("id") == target.get("id") or role_v not in SIDE_ROLES:
+                continue
+            for f in v.get("features") or []:
+                if not isinstance(f, dict) or f.get("disabled") or f.get("merged_into"):
+                    continue
+                if str(f.get("source")) != "projected" or f.get("confirmed"):
+                    continue
+                if self._feature_links_to_group(f, all_keys, group_ids, local_ids):
+                    f["confirmed"] = True
+                    if not f.get("wall"):
+                        f["wall"] = role_v
+        for key in plan_keys:
+            self.part_walls[key] = wall_role
+        self.project_cutouts()
         self.save()
-        return {"view_id": target["id"], "feature_id": feat.get("id"), "member_key": f"{target['id']}:{feat.get('id')}", "source_key": source_key, "feature": feat}
+        return {
+            "view_id": target["id"], "feature_id": feat.get("id"),
+            "member_key": f"{target['id']}:{feat.get('id')}", "source_key": source_key,
+            "feature": feat,
+        }
+
+    def set_part_view_placement(
+        self,
+        member_keys: Sequence[str],
+        target_view_id: str,
+        enabled: bool,
+        *,
+        wall: str | None = None,
+    ) -> dict[str, Any]:
+        """Add or remove one placement of a physical part on a view.
+
+        This is the single backend operation behind the UI's view chips:
+        enabling adds a linked placement/cutout (idempotent), disabling removes
+        only that view's placement while keeping the rest of the part intact.
+        Removing the last side placement suppresses automatic re-projection.
+        """
+        target = self.view(target_view_id)
+        if enabled:
+            return self.assign_part_to_view(member_keys, target_view_id, wall=wall)
+        _keys, all_keys, _groups, group_ids, local_ids = self._part_group_scope(member_keys)
+        if not all_keys:
+            return {"view_id": target["id"], "removed_keys": [], "unchanged": True}
+        role = str(target.get("role", ""))
+        removed: list[str] = []
+        kept: list[dict[str, Any]] = []
+        for f in target.get("features") or []:
+            if not isinstance(f, dict):
+                kept.append(f)
+                continue
+            key = f"{target['id']}:{f.get('id')}"
+            linked = key in all_keys or (
+                role in SIDE_ROLES and self._feature_links_to_group(f, all_keys, group_ids, local_ids)
+            )
+            if linked:
+                removed.append(key)
+            else:
+                kept.append(f)
+        if not removed:
+            return {"view_id": target["id"], "removed_keys": [], "unchanged": True}
+        target["features"] = kept
+        removed_set = set(removed)
+        self.manual_joins = [
+            [k for k in group if k not in removed_set]
+            for group in self.manual_joins
+        ]
+        self.manual_joins = [group for group in self.manual_joins if len(group) >= 2]
+        self.manual_splits = [
+            [a, b] for a, b in self.manual_splits
+            if a not in removed_set and b not in removed_set
+        ]
+        for key in removed:
+            self.part_walls.pop(key, None)
+        # Drop stale references to the removed placement from linked features.
+        for v in self.views:
+            for f in v.get("features") or []:
+                if not isinstance(f, dict):
+                    continue
+                srcs = [str(k) for k in (f.get("source_part_keys") or []) if str(k) not in removed_set]
+                if srcs:
+                    f["source_part_keys"] = srcs
+                else:
+                    f.pop("source_part_keys", None)
+                if str(f.get("assigned_from") or "") in removed_set:
+                    f.pop("assigned_from", None)
+                if str(f.get("projected_from") or "") in removed_set:
+                    f.pop("projected_from", None)
+                if str(f.get("merged_into") or "") in removed_set:
+                    f.pop("merged_into", None)
+        remaining_keys = sorted(k for k in all_keys if k not in removed_set and self._feature_for_key(k) is not None)
+        remaining_plan = [k for k in remaining_keys if str(self.view(k.split(":", 1)[0]).get("role", "")) in PLAN_ROLES]
+        remaining_side = [k for k in remaining_keys if str(self.view(k.split(":", 1)[0]).get("role", "")) in SIDE_ROLES]
+        if role in SIDE_ROLES and remaining_plan:
+            if remaining_side:
+                remaining_roles = [
+                    str(self.view(k.split(":", 1)[0]).get("role", "")) for k in remaining_side
+                ]
+                wall_role = next((r for r in remaining_roles if r in SIDE_ROLES), "none")
+                for key in remaining_plan:
+                    self.part_walls[key] = wall_role
+            else:
+                for key in remaining_plan:
+                    self.part_walls[key] = "none"
+        self.project_cutouts()
+        self.compute_guidance()
+        self.save()
+        return {
+            "view_id": target["id"], "removed_keys": removed,
+            "remaining_keys": remaining_keys, "unchanged": False,
+        }
 
     def apply_llm_hints(self, hints: Sequence[dict[str, Any]] | dict[str, Any], *, save: bool = True) -> dict[str, Any]:
         """Merge local-VLM role/connector/outline/ignore hints, then reprocess.
@@ -4182,6 +4467,7 @@ class PlaneProject:
             except KeyError:
                 pass
             return (
+                1 if not m.get("merged_into") else 0,
                 1 if m.get("confirmed") else 0,
                 (1 if self._is_connector_feature(m) else 0) if has_conn else 0,
                 1 if m.get("side") == "top" else 0,
@@ -4200,6 +4486,7 @@ class PlaneProject:
                 ordered_side = sorted(
                     side_members,
                     key=lambda m: (
+                        0 if m.get("merged_into") else 1,
                         1 if m.get("confirmed") else 0,
                         1 if str(m.get("source", "")) in ("assigned", "manual") else 0,
                         round(float(m.get("confidence", 0.0) or 0.0), 3),
@@ -4246,7 +4533,12 @@ class PlaneProject:
             plan_keys = [str(m.get("member_key")) for m in ordered if m.get("member_key")]
             side_ordered = sorted(
                 side_members,
-                key=lambda m: (-role_order.get(str(m.get("view_role", "")), 9), str(m.get("view_id", "")), str(m.get("local_id", ""))),
+                key=lambda m: (
+                    0 if not m.get("merged_into") else 1,
+                    -role_order.get(str(m.get("view_role", "")), 9),
+                    str(m.get("view_id", "")),
+                    str(m.get("local_id", "")),
+                ),
             )
             side_keys = [str(m.get("member_key")) for m in side_ordered if m.get("member_key")]
             all_keys = plan_keys + side_keys
@@ -4301,9 +4593,13 @@ class PlaneProject:
         return out
 
     def set_part_wall(self, member_keys: Sequence[str], wall: str | None) -> None:
-        """Override (or clear) the side wall a physical component is assigned to."""
-        if wall is not None and wall not in SIDE_ROLES:
-            raise ValueError("wall must be front/back/left/right or None")
+        """Override (or clear) the side wall a physical component is assigned to.
+
+        ``wall="none"`` suppresses automatic wall-cutout projection for the
+        selected member keys (used when the user removes a part from side views).
+        """
+        if wall is not None and wall not in SIDE_ROLES and wall != "none":
+            raise ValueError("wall must be front/back/left/right, none, or None")
         changed = False
         for key in member_keys:
             k = str(key)
@@ -4318,12 +4614,17 @@ class PlaneProject:
             self.project_cutouts()
             self.save()
 
-    def _wall_for_part(self, part: dict[str, Any]) -> str:
+    def _wall_for_part(self, part: dict[str, Any]) -> str | None:
         member_keys = [str(k) for k in (part.get("member_keys") or [])]
+        suppressed = False
         for key in member_keys:
             wall = self.part_walls.get(key)
             if wall in SIDE_ROLES:
                 return str(wall)
+            if wall == "none":
+                suppressed = True
+        if suppressed:
+            return None
         return _wall_for_connector(part, self.width_mm, self.depth_mm)
 
     def project_cutouts(self) -> None:
@@ -4359,7 +4660,8 @@ class PlaneProject:
 
             projected: list[dict[str, Any]] = []
             for c in conns:
-                if self._wall_for_part(c) != role:
+                wall = self._wall_for_part(c)
+                if not wall or wall != role:
                     continue
                 c_keys = {str(k) for k in (c.get("member_keys") or [])}
                 if any(
@@ -4500,7 +4802,7 @@ class PlaneProject:
             key = role if role_counts.get(role, 0) == 1 else f"{role}_{v['id']}"
             files["planes"][key] = {
                 "role": role, "view_id": v["id"], "svg": str(svg), "dxf": str(dxf),
-                "features": len(v.get("features") or []), "outline_points": len(v.get("outline_mm") or []),
+                "features": len(view_export.get("features") or []), "outline_points": len(v.get("outline_mm") or []),
             }
         ports = build_ports_export(self)
         ports_path = out / "ports.json"
@@ -4538,7 +4840,10 @@ def export_plane_svg(view: dict[str, Any], path: str | Path) -> Path:
     local_w, local_h = float(view["local_w_mm"]), float(view["local_h_mm"])
     outline = view.get("outline_mm") or rectangle_outline(local_w, local_h)
     holes = (view.get("board") or {}).get("holes") or []
-    features = [f for f in (view.get("features") or []) if isinstance(f, dict) and not f.get("disabled")]
+    features = [
+        f for f in (view.get("features") or [])
+        if isinstance(f, dict) and not f.get("disabled") and not f.get("merged_into")
+    ]
     # Include overhanging parts/connectors in the SVG sheet bounds so they are
     # not clipped out of the vector export.
     xs = [0.0, local_w] + [float(p[0]) for p in outline]
@@ -4650,7 +4955,7 @@ def export_plane_dxf(view: dict[str, Any], path: str | Path) -> Path:
                 dxfattribs={"layer": "HOLES"},
             )
     for f in view.get("features") or []:
-        if not isinstance(f, dict) or f.get("disabled"):
+        if not isinstance(f, dict) or f.get("disabled") or f.get("merged_into"):
             continue
         x, y, w, h = float(f["x_mm"]), float(f["y_mm"]), float(f["w_mm"]), float(f["h_mm"])
         layer = "CONNECTORS" if str(f.get("kind")) == "connector" else "FEATURES"
@@ -4709,13 +5014,17 @@ def build_ports_export(project: PlaneProject) -> dict[str, Any]:
                    else "bottom-mounted connectors are anchored at the wall base.")
             ),
         }
-        # Matching projected cutouts on every side-plane photo of the wall.
+        # Matching cutouts on every side-plane photo (a part may have placements
+        # on more than one wall, e.g. Front and Right).
         wall_rects: list[dict[str, Any]] = []
         member_keys = {str(k) for k in (c.get("member_keys") or [])}
         for v in project.views:
-            if v["role"] != wall:
+            role_v = str(v.get("role", ""))
+            if role_v not in SIDE_ROLES:
                 continue
             for f in v.get("features") or []:
+                if not isinstance(f, dict) or f.get("disabled") or f.get("merged_into"):
+                    continue
                 pf = str(f.get("projected_from") or "")
                 linked = (
                     (pf and (pf == str(c.get("id") or "") or pf in member_keys))
@@ -4724,23 +5033,38 @@ def build_ports_export(project: PlaneProject) -> dict[str, Any]:
                 )
                 if linked:
                     rect = [round(float(f["x_mm"]), 3), round(float(f["y_mm"]), 3), round(float(f["w_mm"]), 3), round(float(f["h_mm"]), 3)]
-                    wall_rects.append({"view_id": v["id"], "view_name": v.get("name", ""), "rect_mm": rect})
+                    wall_rects.append({
+                        "view_id": v["id"], "view_name": v.get("name", ""),
+                        "role": role_v, "wall": role_v, "rect_mm": rect,
+                    })
                     break
-        if not wall_rects:
+        if not wall_rects and wall in SIDE_ROLES:
             # Backward-compatible label fallback for hand-edited features.
             for v in project.views:
                 if v["role"] != wall:
                     continue
                 for f in v.get("features") or []:
+                    if not isinstance(f, dict) or f.get("disabled") or f.get("merged_into"):
+                        continue
                     if str(f.get("label", "")).startswith(str(c.get("label", ""))):
                         rect = [round(float(f["x_mm"]), 3), round(float(f["y_mm"]), 3), round(float(f["w_mm"]), 3), round(float(f["h_mm"]), 3)]
-                        wall_rects.append({"view_id": v["id"], "view_name": v.get("name", ""), "rect_mm": rect})
+                        wall_rects.append({
+                            "view_id": v["id"], "view_name": v.get("name", ""),
+                            "role": str(v["role"]), "wall": str(v["role"]), "rect_mm": rect,
+                        })
                         break
         if wall_rects:
+            wall_rects.sort(key=lambda item: (0 if item["role"] == wall else 1, str(item["view_id"])))
+            if wall not in SIDE_ROLES or not any(item["role"] == wall for item in wall_rects):
+                wall = str(wall_rects[0]["role"])
+                port["wall"] = wall
+            port["walls"] = sorted({str(item["role"]) for item in wall_rects})
             port["wall_rect_mm"] = wall_rects[0]["rect_mm"]
-            if len(wall_rects) > 1:
-                port["wall_rects_by_view"] = wall_rects
-            elif len([v for v in project.views if v["role"] == wall]) > 1:
+            multiple_role_views = any(
+                len([v for v in project.views if v.get("role") == r]) > 1
+                for r in {str(item["role"]) for item in wall_rects}
+            )
+            if len(wall_rects) > 1 or multiple_role_views:
                 port["wall_rects_by_view"] = wall_rects
         ports.append(port)
     return {
@@ -4910,5 +5234,8 @@ def view_export_copy(view: dict[str, Any], W: float, D: float, H: float) -> dict
     """Attach local plane dimensions expected by SVG/DXF exporters."""
     out = dict(view)
     out["local_w_mm"], out["local_h_mm"] = plane_dims(view.get("role", "top"), W, D, H)
-    out["features"] = [f for f in (view.get("features") or []) if isinstance(f, dict) and not f.get("disabled")]
+    out["features"] = [
+        f for f in (view.get("features") or [])
+        if isinstance(f, dict) and not f.get("disabled") and not f.get("merged_into")
+    ]
     return out

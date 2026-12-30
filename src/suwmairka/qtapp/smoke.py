@@ -161,7 +161,7 @@ class SmokeRunner:
         if win._edit_adapter is None or not win._edit_adapter.planes_edit_mode:
             raise SmokeFailure("Parts editor not loaded")
         if not win.parts_list.count():
-            raise SmokeFailure("Detected components list is empty")
+            raise SmokeFailure("Parts list is empty")
         self.summary["screenshots"].append(self.grab("qt-app-flow-parts.png"))
         win.set_edit_scope("holes")
         self.spin(120)

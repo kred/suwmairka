@@ -11,6 +11,7 @@
 - Axis alignment guides with optional caliper lengths for cross-view scale/offset calibration.
 - Optional local vision-language model helpers for semantic hints, kept separate from geometry generation.
 - Validation fixtures and regression tests covering synthetic, real-photo, and multi-view cases.
+- One-row-per-part workflow with Join/Split/Disable/Remove, explicit view-placement chips (including side wall cutouts), and a Holes list with clickable detected candidates.
 
 ## Next
 

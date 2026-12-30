@@ -39,14 +39,20 @@ class ViewState:
         self.view = view
         local_w, local_h = plane_dims(view.get("role", "top"), self.project.width_mm, self.project.depth_mm, self.project.height_mm)
         outline = view.get("outline_mm") or rectangle_outline(local_w, local_h)
+        board = view.get("board") if isinstance(view.get("board"), dict) else {}
         if view.get("role") in PLAN_ROLES:
-            holes = (view.get("board") or {}).get("holes") or []
+            holes = board.get("holes") or []
             self.hole_draft = [
                 HoleDraft(str(h.get("id", f"H{i+1}")), float(h.get("x_mm", 0.0)), float(h.get("y_mm", 0.0)), float(h.get("diameter_mm", 2.0)), str(h.get("source") or "detected"))
                 for i, h in enumerate(holes)
             ]
+            self.result = {
+                "board": dict(board),
+                "hole_candidates": [dict(c) for c in (board.get("hole_candidates") or []) if isinstance(c, dict)],
+            }
         else:
             self.hole_draft = []
+            self.result = {"board": {"outline_kind": "polygon"}}
         self.selected_hole_id = None
         self.hole_add_mode = False
         self.hole_dirty = False
