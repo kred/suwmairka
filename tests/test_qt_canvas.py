@@ -325,8 +325,10 @@ def test_plane3d_preview_draws_straddling_part_above_and_below_pcb(qapp) -> None
     img_cross = render(crossing)
     scale, origin = widget._project_fit()
     bottom_pt, _ = widget._project(17.0, -6.0, -3.0, origin, scale)
+    middle_pt, _ = widget._project(17.0, -6.0, -0.8, origin, scale)
     top_pt, _ = widget._project(17.0, -6.0, 3.0, origin, scale)
     assert orange_near(img_cross, bottom_pt), "crossing part should render below the PCB"
+    assert orange_near(img_cross, middle_pt), "straddling part should be one continuous block through PCB level"
     assert orange_near(img_cross, top_pt), "crossing part should render above the PCB"
 
     top_only = {**part, "side": "top", "height_mm": 4.0}

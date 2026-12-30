@@ -177,7 +177,7 @@ class Plane3DWidget(QWidget):
         # 1. Side of the PCB that is behind the slab from the current camera.
         back_side = "bottom" if above else "top"
         front_side = "top" if above else "bottom"
-        self._paint_parts_group(p, parts, back_side, prox=proj, top_z=top_z, bot_z=bot_z, depth_fn=proj_depth, shade=shade, labels=False)
+        self._paint_parts_group(p, parts, back_side, prox=proj, top_z=top_z, bot_z=bot_z, depth_fn=proj_depth, shade=shade, labels=False, front_pass=False)
 
         # 2. PCB slab (bottom face, sorted edge sides, top face) - true thickness.
         bot_poly = QPolygonF([proj(x, y, bot_z) for x, y in outline])
@@ -246,7 +246,7 @@ class Plane3DWidget(QWidget):
             p.restore()
 
         # 5. Active-side parts (all detected top/bottom features, extruded).
-        self._paint_parts_group(p, parts, front_side, prox=proj, top_z=top_z, bot_z=bot_z, depth_fn=proj_depth, shade=shade, labels=True)
+        self._paint_parts_group(p, parts, front_side, prox=proj, top_z=top_z, bot_z=bot_z, depth_fn=proj_depth, shade=shade, labels=True, front_pass=True)
 
         # 6. Axis triad rotates with the camera.
         ox, oy = 30.0, self.height() - 30.0
@@ -293,6 +293,7 @@ class Plane3DWidget(QWidget):
         depth_fn,
         shade,
         labels: bool,
+        front_pass: bool = True,
     ) -> None:
         if not parts:
             return
@@ -309,14 +310,23 @@ class Plane3DWidget(QWidget):
             if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(w) and math.isfinite(h)):
                 continue
             part_z0, part_z1 = part_z_range(pt, top_z, bot_z)
-            if part_z1 - part_z0 <= 0.02:
+            straddles_pcb = part_z0 < bot_z - 0.02 and part_z1 > top_z + 0.02
+            if straddles_pcb:
+                # A component that spans both PCB faces is one physical block:
+                # paint it once in the foreground pass as a continuous solid
+                # (not clipped into two pieces around the PCB slab).
+                if not front_pass:
+                    continue
+                z0, z1 = part_z0, part_z1
+                height = z1 - z0
+            elif part_z1 - part_z0 <= 0.02:
                 # Flat/keepout feature: draw only on its declared side.
                 if str(pt.get("side", "top")) != side:
                     continue
                 z0 = z1 = top_z if side == "top" else bot_z
                 height = 0.0
             elif side == "top":
-                # Portion above the PCB top surface (straddling parts show both).
+                # Portion above the PCB top surface.
                 z0, z1 = max(part_z0, top_z), part_z1
                 height = z1 - z0
                 if height <= 0.02:
@@ -355,7 +365,7 @@ class Plane3DWidget(QWidget):
                 cap = QPolygonF(cap_pts)
                 d = depth_fn(x + w / 2.0, y + h / 2.0, cap_z)
                 cap_fill = QColor(base)
-                cap_fill.setAlpha(225)
+                cap_fill.setAlpha(255 if straddles_pcb else 225)
                 faces.append((d + 0.02, cap, cap_fill, base.lighter(140), 1.6, label))
                 for i in range(4):
                     j = (i + 1) % 4
@@ -365,7 +375,7 @@ class Plane3DWidget(QWidget):
                     mz = (z0 + z1) / 2.0
                     d2 = depth_fn(mx, my, mz)
                     side_fill = shade(base, 0.62)
-                    side_fill.setAlpha(235)
+                    side_fill.setAlpha(250 if straddles_pcb else 235)
                     faces.append((d2, quad, side_fill, shade(base, 0.42), 1.1, ""))
                 if side == "bottom":
                     # subtle stripe/tint differentiates bottom-side parts
