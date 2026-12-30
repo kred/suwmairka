@@ -78,8 +78,11 @@ def test_hint_artifact_warns_when_no_labels(tmp_path: Path) -> None:
 def test_hint_key_keeps_polarity_labels_distinct() -> None:
     assert hint_key("B+") == "B+" and hint_key("B-") == "B-"
     assert hint_key("b +") == "B+" and hint_key("b -") == "B-"
+    assert hint_key("LED+") == "LED+" and hint_key("LED-") == "LED-"
+    assert hint_key("LED+") != hint_key("LED-")
     assert hint_key("R13") == hint_key("r13") == "R13"
     assert hint_key("PCB-REV A") == hint_key("pcbrev a") == "PCBREVA"
+    assert hint_key("") == ""
 
 
 def test_plan_ocr_tiles_covers_width_for_both_layouts() -> None:
@@ -105,6 +108,29 @@ def test_prepare_ocr_tile_upscales_and_preserves_aspect() -> None:
     plain = prepare_ocr_tile(image, [10, 5, 70, 55], target_width=600, postprocess=False)
     assert plain.size == (600, 500)
     assert not __import__("numpy").array_equal(__import__("numpy").asarray(plain), __import__("numpy").asarray(tile))
+
+
+def test_prepare_ocr_tile_rejects_degenerate_box_and_caps_tall_crops() -> None:
+    image = __import__("PIL.Image", fromlist=["Image"]).new("RGB", (120, 600), (30, 120, 80))
+    with __import__("pytest").raises(ValueError):
+        prepare_ocr_tile(image, [50, 10, 50, 80])
+    # Portrait tile: cap height instead of blowing up to width*10 pixels.
+    tile = prepare_ocr_tile(image, [10, 0, 90, 600], target_width=1100, max_height=800)
+    assert tile.height == 800
+    assert tile.width < 200
+    assert tile.width == tile.height * (80 / 600) or abs(tile.width - round(tile.height * 80 / 600)) <= 1
+
+
+def test_parse_label_hints_accepts_wrapping_json_object() -> None:
+    assert parse_label_hints('{"labels": ["U1", "R3"], "model": "x"}') == ["U1", "R3"]
+    assert parse_label_hints('{"label": "R13", "board": "Green PCB"}') == ["R13"]
+    # Nested metadata arrays must not be mistaken for the labels list.
+    assert parse_label_hints('{"labels": ["U1"], "meta": {"ids": [1, 2]}}') == ["U1"]
+    assert parse_label_hints('{"notes": ["ignore"], "label": "R13"}') == ["R13"]
+    # A valid object with no recognized label key yields nothing, not key names.
+    assert parse_label_hints('{"foo": "bar"}') == []
+    # Objects wrapped in prose still extract the inner labels only.
+    assert parse_label_hints('Here: {"labels": ["U1"], "meta": {"ids": [1, 2]}}') == ["U1"]
 
 
 def test_reconcile_views_unions_per_view_two_layout_consensus() -> None:

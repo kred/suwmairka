@@ -47,11 +47,12 @@ def canonical_label(text: str) -> str:
 
 
 def hint_key(text: str) -> str:
-    """Comparison key for reconciliation: keeps B+ and B- distinct from each other."""
+    """Comparison key for reconciliation: keeps polarity labels (B+, B-, LED+, LED-) distinct."""
     raw = re.sub(r"\s+", "", str(text).upper())
-    cleaned = re.sub(r"[^A-Z0-9]", "", raw[:-1] if raw[-1:] in "+-" else raw)
-    if cleaned == "B" and raw[-1:] in "+-":
-        return "B" + raw[-1]
+    suffix = raw[-1] if raw[-1:] in ("+", "-") else ""
+    cleaned = re.sub(r"[^A-Z0-9]", "", raw[:-1] if suffix else raw)
+    if suffix and cleaned:
+        return cleaned + suffix
     return cleaned
 
 
@@ -88,21 +89,29 @@ def prepare_ocr_tile(
     target_width: int = 1100,
     *,
     postprocess: bool = True,
+    max_height: int = 1600,
 ) -> Image.Image:
     """Crop a rectified tile with Pillow, upscale it, and optionally enhance legibility.
 
     ``postprocess=False`` is used when the caller already supplied an enhanced
     board image (white balance + CLAHE + unsharp), avoiding double sharpening.
+    Tall (portrait) crops are capped at ``max_height`` to bound memory and
+    keep the tile within practical VLM input sizes.
     """
     if not isinstance(image, Image.Image):
         image = Image.fromarray(image).convert("RGB")
     elif image.mode != "RGB":
         image = image.convert("RGB")
     x0, y0, x1, y1 = (int(v) for v in box)
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError(f"degenerate OCR tile box: {list(box)} — x1 must be > x0 and y1 > y0")
     crop = image.crop((x0, y0, x1, y1))
-    if crop.width != target_width:
-        scale = target_width / float(crop.width)
-        crop = crop.resize((target_width, max(1, int(round(crop.height * scale)))), Image.Resampling.LANCZOS)
+    scale = target_width / float(crop.width)
+    if max_height and crop.height * scale > max_height:
+        scale = max_height / float(crop.height)
+    size = (max(1, int(round(crop.width * scale))), max(1, int(round(crop.height * scale))))
+    if size != crop.size:
+        crop = crop.resize(size, Image.Resampling.LANCZOS)
     if not postprocess:
         return crop
     crop = ImageEnhance.Contrast(crop).enhance(1.25)
@@ -190,17 +199,46 @@ def parse_label_hints(raw_text: str, *, max_labels: int = 80, max_chars: int = 8
     anything else is ignored.  No coordinates or numeric geometry are kept.
     """
     text = re.sub(r"```(?:json)?", "", raw_text or "").strip()
-    items: list[Any] = []
-    start, end = text.find("["), text.rfind("]")
-    if start != -1 and end > start:
-        candidate = text[start : end + 1]
+
+    def _try_json(blob: str) -> tuple[bool, Any]:
         try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, list):
-                items = parsed
+            return True, json.loads(blob)
         except (json.JSONDecodeError, ValueError):
-            items = []
-    if not items:
+            return False, None
+
+    items: list[Any] = []
+    saw_json = False
+    parsed_obj: Any = None
+
+    # Prefer a complete JSON document (array or object wrapper such as
+    # {"labels": [...]} / {"label": "..."}) so metadata keys are never treated
+    # as labels.  Otherwise try the widest bracketed/braced JSON span.
+    ok, whole = _try_json(text)
+    if ok:
+        saw_json = True
+        parsed_obj = whole
+    else:
+        for open_ch, close_ch in (("[", "]"), ("{", "}")):
+            start, end = text.find(open_ch), text.rfind(close_ch)
+            if start != -1 and end > start:
+                ok, candidate = _try_json(text[start : end + 1])
+                if ok:
+                    saw_json = True
+                    parsed_obj = candidate
+                    break
+    if isinstance(parsed_obj, list):
+        items = parsed_obj
+    elif isinstance(parsed_obj, dict):
+        for key in ("labels", "texts", "items", "results"):
+            value = parsed_obj.get(key)
+            if isinstance(value, list):
+                items = value
+                break
+        else:
+            single = parsed_obj.get("label", parsed_obj.get("text"))
+            if isinstance(single, str):
+                items = [single]
+    if not saw_json:
         # Fallback for single-quoted / slightly malformed list output: quoted strings only.
         items = re.findall(r"[\"']([^\"'\n]{1,120})[\"']", text)
 

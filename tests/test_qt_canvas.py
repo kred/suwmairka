@@ -343,12 +343,16 @@ def test_enclosure_box_z_bounds_use_floor_and_include_underside() -> None:
 
     # Board top at +2 mm inside a 12 mm enclosure: box is 0..12, not 2..14.
     assert enclosure_z_bounds([], top_z=2.0, bot_z=0.4, height_mm=12.0) == pytest.approx((0.0, 12.0))
-    # With board_top_z=0 the PCB slab hangs below z=0; the box shifts down to
-    # include the slab instead of sitting only above the PCB.
-    assert enclosure_z_bounds([], top_z=0.0, bot_z=-1.6, height_mm=12.0) == pytest.approx((-1.6, 10.4))
-    # A connector extending below the PCB pulls the box floor down as well.
+    # With board_top_z=0 the PCB slab hangs below z=0; the floor shifts down
+    # while the ceiling stays at the configured 12 mm height.
+    assert enclosure_z_bounds([], top_z=0.0, bot_z=-1.6, height_mm=12.0) == pytest.approx((-1.6, 12.0))
+    # A connector extending below the PCB pulls the box floor down as well,
+    # but does not clip the configured ceiling.
     parts = [{"side": "top", "height_mm": 7.4, "z_min_mm": -3.4, "z_max_mm": 4.0}]
     floor, top = enclosure_z_bounds(parts, top_z=0.0, bot_z=-1.6, height_mm=12.0)
     assert floor == pytest.approx(-3.4)
-    assert top == pytest.approx(8.6)
+    assert top == pytest.approx(12.0)
     assert floor < -1.6 and top > 4.0
+    # A part taller than the configured enclosure raises the ceiling to enclose it.
+    tall = [{"side": "top", "height_mm": 15.0, "z_min_mm": 0.0, "z_max_mm": 15.0}]
+    assert enclosure_z_bounds(tall, top_z=0.0, bot_z=-1.6, height_mm=12.0) == pytest.approx((-1.6, 15.0))

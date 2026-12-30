@@ -1275,3 +1275,37 @@ def test_locked_side_z_reconciles_missing_plan_z_bounds(tmp_path: Path) -> None:
     body = next(m for m in build_project_meshes(proj) if "USB-C" in m.name)
     assert float(body.bounds[0][2]) == pytest.approx(-3.0)
     assert float(body.bounds[1][2]) == pytest.approx(2.0)
+
+
+def test_wall_interval_uses_raw_coordinates_after_top_guide_calibration(tmp_path: Path) -> None:
+    proj, top, bottom, front, right = _linked_view_project(tmp_path)
+    # Top guide scale 1.1: feature coordinates are calibrated (q = 1.1 * raw).
+    # A physical box at raw x=10, w=12 therefore stores q x=11, w=13.2.
+    top["guide_transform"] = [[1.1, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    feats = [dict(f) for f in top["features"]]
+    for f in feats:
+        if f["id"] == "C1":
+            f["x_mm"] = 11.0
+            f["w_mm"] = 13.2
+    top["features"] = feats
+    parts = proj.joint_parts()
+    usbc = next(p for p in parts if p["label"] == "USB-C / micro-USB")
+    assert float(usbc["x_mm"]) == pytest.approx(11.0)
+    assert float(usbc["w_mm"]) == pytest.approx(13.2)
+    a, b, lw = proj._raw_wall_interval_for_part(usbc, "front")
+    assert (a, b, lw) == pytest.approx((33.0, 45.0, 55.0))
+
+
+def test_wall_assignment_uses_raw_coordinates_after_top_guide_calibration(tmp_path: Path) -> None:
+    proj, top, bottom, front, right = _linked_view_project(tmp_path)
+    # Top guide scale 0.8 + offset 5.5: a raw left-wall connector at
+    # x=0,y=4,w=5,h=5 is stored calibrated as x=5.5,w=4.0.
+    top["guide_transform"] = [[0.8, 0.0, 5.5], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    part = {"x_mm": 5.5, "y_mm": 4.0, "w_mm": 4.0, "h_mm": 5.0, "member_keys": []}
+    # Calibrated distance to the front wall (4) is smaller than to the left
+    # wall (5.5); the raw box touches the left wall (distance 0).
+    assert proj._wall_for_part(part) == "left"
+    # Explicit user wall overrides still take precedence over raw geometry.
+    override = {**part, "member_keys": ["V1:C9"]}
+    proj.part_walls["V1:C9"] = "back"
+    assert proj._wall_for_part(override) == "back"

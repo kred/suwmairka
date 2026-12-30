@@ -83,7 +83,11 @@ def homography_4pt(src: np.ndarray | Sequence[Sequence[float]], dst: np.ndarray 
 
 
 def inverted_homography(H: np.ndarray) -> np.ndarray:
-    return np.linalg.inv(H)
+    """Invert a homography; raises ValueError for degenerate matrices."""
+    try:
+        return np.linalg.inv(H)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("homography is degenerate and cannot be inverted") from exc
 
 
 def signed_area(points: np.ndarray | Sequence[Sequence[float]]) -> float:
@@ -268,4 +272,4 @@ def image_to_board(points: np.ndarray | Sequence[Sequence[float]], H_img_to_boar
 
 def board_to_image(points_mm: np.ndarray | Sequence[Sequence[float]], H_img_to_board: np.ndarray) -> np.ndarray:
     """Map board millimetres -> photo pixels using the solver's returned homography."""
-    return apply_homography(np.linalg.inv(H_img_to_board), points_mm)
+    return apply_homography(inverted_homography(H_img_to_board), points_mm)

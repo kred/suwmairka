@@ -24,16 +24,17 @@ from .theme import LINE, MUTED, TEXT
 def enclosure_z_bounds(
     parts: list[dict[str, Any]], top_z: float, bot_z: float, height_mm: float,
 ) -> tuple[float, float]:
-    """Vertical enclosure box span: configured height, shifted down if the
-    board slab or bottom-mounted parts extend below the nominal floor z=0."""
+    """Vertical enclosure box span: floor shifts down when the PCB slab or
+    any part extends below z=0; ceiling stays at the configured height_mm
+    (or the highest part Z, whichever is greater)."""
     zs = [float(top_z), float(bot_z)]
     for part in parts or []:
         if isinstance(part, dict):
             z0, z1 = part_z_range(part, float(top_z), float(bot_z))
             zs.extend([z0, z1])
     floor = min(0.0, min(zs))
-    height = max(0.1, float(height_mm or 0.0))
-    return floor, floor + height
+    ceiling = max(float(height_mm or 0.0), max(zs))
+    return floor, max(ceiling, floor + 0.1)
 
 
 class Plane3DWidget(QWidget):

@@ -108,3 +108,15 @@ def test_perspective_quad_refit_corrects_keystone_on_chamfered_board() -> None:
         v2 = detected[(i + 2) % 4] - detected[(i + 1) % 4]
         angles.append(math.degrees(math.atan2(v1[0] * v2[1] - v1[1] * v2[0], np.dot(v1, v2))))
     assert max(angles) - min(angles) > 1.0
+
+
+def test_fit_line_tls_degenerate_identical_points_is_finite() -> None:
+    import numpy as np
+    from suwmairka.outline import _fit_line_tls
+    pts = np.zeros((10, 2), dtype=np.float64)
+    pts[:, 0] = 5.0
+    pts[:, 1] = 7.0
+    normal, offset = _fit_line_tls(pts)
+    assert np.allclose(normal, [0.0, 1.0])  # deterministic horizontal fallback
+    assert float(np.linalg.norm(normal)) == pytest.approx(1.0)
+    assert float(offset) == pytest.approx(7.0)

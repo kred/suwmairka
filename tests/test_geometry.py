@@ -134,3 +134,9 @@ def test_bad_inputs_raise_clear_errors() -> None:
     bowtie = np.array([[0, 0], [500, 500], [500, 0], [0, 500]], dtype=float)
     with pytest.raises(CalibrationError, match="convex"):
         solve_board_dimensions(bowtie, [Measurement("a", (0, 0), (500, 0), 10.0), Measurement("b", (0, 0), (0, 500), 50.0)])
+
+
+def test_inverted_homography_rejects_singular_matrix() -> None:
+    from suwmairka.geometry import inverted_homography
+    with pytest.raises(ValueError):
+        inverted_homography(np.zeros((3, 3)))

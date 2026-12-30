@@ -336,3 +336,17 @@ def test_migrate_side_geometry_clears_legacy_z_squeeze_and_stale_cutouts(tmp_pat
     assert cuts
     assert all(float(f["y_mm"]) + float(f["h_mm"]) <= 20.1 for f in cuts)
     assert rv.get("padded_plane_image") and Path(rv["padded_plane_image"]).is_file()
+
+
+def test_legacy_vertical_rect_respects_vertical_guide_scale(tmp_path: Path) -> None:
+    proj = PlaneProject(tmp_path / "p", width_mm=55, depth_mm=18, height_mm=12)
+    front = {"id": "V1", "role": "front", "guide_transform": [[1.0, 0.0, 0.0], [0.0, 0.8, 6.4], [0.0, 0.0, 1.0]]}
+    cy, ch = proj._side_vertical_rect_for_view(front, 4.0, "top")
+    z0, z1 = proj._side_z_range_for_view(front, cy, ch)
+    assert z0 == pytest.approx(0.0, abs=1e-3)
+    assert z1 == pytest.approx(4.0, abs=1e-3)  # physical height, not scaled by 1/sy
+    # Bottom-side part anchors below the PCB slab in calibrated coordinates too.
+    cy_b, ch_b = proj._side_vertical_rect_for_view(front, 2.0, "bottom")
+    zb0, zb1 = proj._side_z_range_for_view(front, cy_b, ch_b)
+    assert zb1 == pytest.approx(-float(proj.board_thickness_mm), abs=1e-3)
+    assert zb1 - zb0 == pytest.approx(2.0, abs=1e-3)

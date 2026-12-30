@@ -101,6 +101,9 @@ def _sample_rgb(image: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray
 def _fit_line_tls(points: np.ndarray) -> tuple[np.ndarray, float]:
     """Total-least-squares line as unit normal + offset."""
     centroid = points.mean(axis=0)
+    if float(np.ptp(points, axis=0).max()) <= 1e-12:
+        # Degenerate: all sample points are identical.  Return a horizontal line.
+        return np.array([0.0, 1.0], dtype=np.float64), float(centroid[1])
     _, _, vt = np.linalg.svd(points - centroid, full_matrices=False)
     direction = vt[0]
     normal = np.array([-direction[1], direction[0]], dtype=np.float64)

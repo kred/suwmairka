@@ -1134,6 +1134,17 @@ class PlaneProject:
         cy = max(0.0, float(local_h) - (z_ref + ch))
         return cy, ch
 
+    def _raw_top_box(self, part: Mapping[str, Any]) -> dict[str, float]:
+        """Convert a calibrated top-world part box to raw nominal board mm."""
+        top = self.top_view()
+        if top is None:
+            return {k: float(part.get(k, 0.0)) for k in ("x_mm", "y_mm", "w_mm", "h_mm")}
+        return self._view_box_to_raw(top, part)
+
+    def _raw_wall_interval_for_part(self, part: Mapping[str, Any], role: str) -> tuple[float, float, float]:
+        """Wall-local interval [a, b] in raw nominal mm for a top-world part box."""
+        return self._wall_interval_for_box(self._raw_top_box(part), role, self.width_mm, self.depth_mm)
+
     # -- guide-aware local <-> raw <-> canonical world coordinate maps ------
     #
     # Each view stores geometry in calibrated local coordinates q = T * r,
@@ -1189,21 +1200,23 @@ class PlaneProject:
     def _side_vertical_rect_for_view(
         self, view: dict[str, Any], height_mm: float, side: str,
     ) -> tuple[float, float]:
+        """Legacy (no explicit Z bounds) vertical box in calibrated side mm.
+
+        Delegates to :meth:`_z_range_to_side_y`, the exact inverse of
+        :meth:`_side_z_range_for_view`, so the result respects the view's
+        Z guide scale instead of mixing raw physical mm with calibrated mm.
+        """
         role = str(view.get("role", ""))
         _lw, local_h = plane_dims(role, self.width_mm, self.depth_mm, self.height_mm)
-        _sx, _tx, sy, ty = axis_scale_translation(view)
         z_ref = max(0.0, min(float(self.height_mm), float(self.board_top_z_mm)))
-        raw_board_top_y = float(self.height_mm) - z_ref
-        q_board_top_y = sy * raw_board_top_y + ty
-        ch = max(0.2, min(float(local_h), float(height_mm or 2.0)))
+        thick = max(0.2, float(self.board_thickness_mm))
+        ch_phys = max(0.2, min(float(local_h), float(height_mm or 2.0)))
         if str(side) == "bottom":
-            thickness = max(0.2, float(self.board_thickness_mm))
-            q_base = sy * (raw_board_top_y + thickness) + ty
-            return q_base, ch
-        max_above = max(0.2, min(float(local_h), q_board_top_y))
-        ch = max(0.2, min(ch, max_above))
-        cy = max(0.0, q_board_top_y - ch)
-        return cy, ch
+            return self._z_range_to_side_y(view, z_ref - thick - ch_phys, z_ref - thick)
+        # Top-side parts cannot extend above the enclosure top (local_h).
+        ch_phys = min(ch_phys, max(0.2, float(local_h) - z_ref))
+        cy, ch = self._z_range_to_side_y(view, z_ref, z_ref + ch_phys)
+        return max(0.0, cy), ch
 
     def _side_board_top_y_for_view(self, view: dict[str, Any]) -> float:
         _sx, _tx, sy, ty = axis_scale_translation(view)
@@ -1415,7 +1428,7 @@ class PlaneProject:
                 raw = self._view_box_to_raw(view, mapped)
                 a, b = float(raw["x_mm"]), float(raw["x_mm"] + raw["w_mm"])
             else:
-                a, b, _lw = self._wall_interval_for_box(c, role, W, D)
+                a, b, _lw = self._raw_wall_interval_for_part(c, role)
             ivs.append((max(0.0, a), min(lw, b)))
         if not ivs or len(profile) < 10:
             return -1.0, ivs
@@ -1517,7 +1530,7 @@ class PlaneProject:
                     except Exception:
                         wall_c = _wall_for_connector(c, self.width_mm, self.depth_mm)
                     if wall_c == role:
-                        a_c, b_c, _lw = self._wall_interval_for_box(c, role, self.width_mm, self.depth_mm)
+                        a_c, b_c, _lw = self._raw_wall_interval_for_part(c, role)
                         primary_width += max(0.0, b_c - a_c)
                 role_prior = 0.35 * min(1.0, primary_width / max(1e-6, lw_role))
                 role_view = {**v, "role": role}
@@ -5161,7 +5174,7 @@ class PlaneProject:
                 suppressed = True
         if suppressed:
             return None
-        return _wall_for_connector(part, self.width_mm, self.depth_mm)
+        return _wall_for_connector(self._raw_top_box(part), self.width_mm, self.depth_mm)
 
     def _reconcile_locked_side_z(self) -> bool:
         """Heal older projects where a locked side box was moved but plan z bounds are missing."""
