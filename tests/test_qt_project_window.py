@@ -1104,3 +1104,225 @@ def test_undo_redo_component_removal_preserves_zoom_and_holes_edit_bottom(qapp, 
     finally:
         win.close()
         win.deleteLater()
+
+
+def test_parts_canvas_selection_syncs_list_and_joins_side_cutouts(qapp, tmp_path: Path) -> None:
+    from suwmairka.plane_project import PlaneProject
+
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    proj: PlaneProject = win.project
+    proj.width_mm, proj.depth_mm, proj.height_mm = 55.0, 18.0, 12.0
+    blank = tmp_path / "blank.png"
+    Image.new("RGB", (440, 144), (200, 200, 195)).save(blank)
+    top = proj.add_photo(blank, role="top")
+    front = proj.add_photo(blank, role="front")
+    top.update({
+        "processed": True, "method": "calibrated_plan", "outline_mm": [[0, 0], [55, 0], [55, 18], [0, 18]],
+        "plane_image": str(blank), "image_px": [440, 144],
+        "board": {"outline_mm": [[0, 0], [55, 0], [55, 18], [0, 18]], "holes": []}, "features": [],
+    })
+    front.update({
+        "processed": True, "method": "paper_foreground", "outline_mm": [[0, 0], [55, 0], [55, 12], [0, 12]],
+        "plane_image": str(blank), "image_px": [440, 144], "features": [],
+    })
+    top["features"] = proj._retag_features(top, [
+        {"id": "F100", "kind": "connector", "label": "USB-C", "x_mm": 10.0, "y_mm": 0.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.0, "source": "cv"},
+    ])
+    front["features"] = proj._retag_features(front, [
+        {"id": "F3618", "kind": "connector", "label": "USB-C cutout", "x_mm": 10.0, "y_mm": 7.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.0, "source": "assigned", "confirmed": True, "wall": "front"},
+        {"id": "F3737", "kind": "connector", "label": "USB-C cutout", "x_mm": 30.0, "y_mm": 7.0, "w_mm": 8.0, "h_mm": 4.0, "height_mm": 3.0, "source": "assigned", "confirmed": True, "wall": "front"},
+    ])
+    proj.save()
+    win._reload_project_from_disk()
+    win.show()
+    qapp.processEvents()
+    try:
+        win.go_step(3)
+        win.set_edit_scope("parts")
+        qapp.processEvents()
+        assert win.parts_list.count() == 3  # plan + two side cutouts (non-overlapping)
+        front_idx = win.edit_view_combo.findData(front["id"])
+        assert front_idx >= 0
+        win.edit_view_combo.setCurrentIndex(front_idx)
+        qapp.processEvents()
+        assert win._edit_adapter is not None and win._edit_adapter.view["id"] == front["id"]
+
+        # Selecting a component on the photo selects its row in the right list.
+        win._edit_adapter.selected_plane_id = "F3618"
+        win._on_edit_canvas_changed("selection")
+        qapp.processEvents()
+        selected_rows = win._selected_part_rows()
+        assert len(selected_rows) == 1
+        assert f"{front['id']}:F3618" in selected_rows[0]["member_keys"]
+        # Selecting a different box on the photo follows.
+        win._edit_adapter.selected_plane_id = "F3737"
+        win._on_edit_canvas_changed("selection")
+        qapp.processEvents()
+        assert any(f"{front['id']}:F3737" in r["member_keys"] for r in win._selected_part_rows())
+
+        # Select the plan row and both side cutout rows, then Join into one part.
+        win.parts_list.clearSelection()
+        for i in range(win.parts_list.count()):
+            win.parts_list.item(i).setSelected(True)
+        qapp.processEvents()
+        assert win.parts_join_btn.isEnabled()
+        win.parts_join_btn.click()
+        qapp.processEvents()
+        assert win.parts_list.count() == 1
+        row = win._selected_part_rows()[0] if win._selected_part_rows() else (win.parts_list.item(0).data(Qt.ItemDataRole.UserRole) or {})
+        assert set(row["member_keys"]) == {f"{top['id']}:F100", f"{front['id']}:F3618", f"{front['id']}:F3737"}
+        row_text = win.parts_list.item(0).text()
+        assert "USB-C" in row_text and "TOP+FRONT" in row_text and "F100" in row_text and "F3618" in row_text
+        # Selecting a cutout on the photo now highlights the single merged row.
+        win.parts_list.clearSelection()
+        win._edit_adapter.selected_plane_id = "F3618"
+        win._on_edit_canvas_changed("selection")
+        qapp.processEvents()
+        assert win.parts_list.item(0).isSelected()
+        # List selection maps back to the canvas feature in the current front view.
+        win.parts_list.clearSelection()
+        win._edit_adapter.selected_plane_id = None
+        win.parts_list.item(0).setSelected(True)
+        qapp.processEvents()
+        assert win._edit_adapter.selected_plane_id == "F3618"
+        # Escape clears canvas + list selection together.
+        win._edit_escape()
+        qapp.processEvents()
+        assert win._edit_adapter.selected_plane_id is None
+        assert not win._selected_part_rows()
+        # Re-select and check split leaves no confusing multi-selection.
+        win.parts_list.item(0).setSelected(True)
+        qapp.processEvents()
+        # Undo/redo the join without losing zoom.
+        win.edit_canvas.zoom_at(QPointF(200.0, 140.0), 2.5)
+        qapp.processEvents()
+        zoom = win.edit_canvas.view.zoom
+        win.undo()
+        qapp.processEvents()
+        assert win.parts_list.count() == 3
+        assert win.edit_canvas.view.zoom == pytest.approx(zoom)
+        win.redo()
+        qapp.processEvents()
+        assert win.parts_list.count() == 1
+        win.parts_list.item(0).setSelected(True)
+        qapp.processEvents()
+        win.parts_split_btn.click()
+        qapp.processEvents()
+        assert win.parts_list.count() == 3
+        assert not win._selected_part_rows()
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_parts_list_ux_states_hints_and_double_click_switch(qapp, tmp_path: Path) -> None:
+    from suwmairka.plane_project import PlaneProject
+
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    proj: PlaneProject = win.project
+    proj.width_mm, proj.depth_mm, proj.height_mm = 55.0, 18.0, 12.0
+    blank = tmp_path / "blank.png"
+    Image.new("RGB", (440, 144), (200, 200, 195)).save(blank)
+    top = proj.add_photo(blank, role="top")
+    front = proj.add_photo(blank, role="front")
+    top.update({
+        "processed": True, "method": "calibrated_plan", "outline_mm": [[0, 0], [55, 0], [55, 18], [0, 18]],
+        "plane_image": str(blank), "image_px": [440, 144],
+        "board": {"outline_mm": [[0, 0], [55, 0], [55, 18], [0, 18]], "holes": []}, "features": [],
+    })
+    front.update({
+        "processed": True, "method": "paper_foreground", "outline_mm": [[0, 0], [55, 0], [55, 12], [0, 12]],
+        "plane_image": str(blank), "image_px": [440, 144], "features": [],
+    })
+    top["features"] = proj._retag_features(top, [
+        {"id": "F100", "kind": "connector", "label": "USB-C", "x_mm": 10.0, "y_mm": 0.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.0, "source": "cv"},
+    ])
+    front["features"] = proj._retag_features(front, [
+        {"id": "F3618", "kind": "connector", "label": "USB-C cutout", "x_mm": 10.0, "y_mm": 7.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.0, "source": "assigned", "confirmed": True, "wall": "front"},
+        {"id": "F3737", "kind": "connector", "label": "USB-C cutout", "x_mm": 30.0, "y_mm": 7.0, "w_mm": 8.0, "h_mm": 4.0, "height_mm": 3.0, "source": "assigned", "confirmed": True, "wall": "front"},
+    ])
+    proj.save()
+    win._reload_project_from_disk()
+    win.show()
+    qapp.processEvents()
+    try:
+        win.go_step(3)
+        win.set_edit_scope("parts")
+        qapp.processEvents()
+        assert win.parts_list.count() == 3
+        assert win.parts_list.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        assert win.parts_list_summary.text() == "3 parts"
+        assert "Ctrl" in win.parts_list_hint.text() and "Join" in win.parts_list_hint.text()
+        # Empty selection: field grid is collapsed into a concise hint.
+        win.parts_list.clearSelection()
+        qapp.processEvents()
+        assert win.part_empty_box.isVisible() and not win.part_fields.isVisible()
+        assert "No part selected" in win.part_empty_title.text()
+
+        def select_row(member_key: str) -> None:
+            win.parts_list.clearSelection()
+            for i in range(win.parts_list.count()):
+                item = win.parts_list.item(i)
+                keys = (item.data(Qt.ItemDataRole.UserRole) or {}).get("member_keys") or []
+                if member_key in keys:
+                    item.setSelected(True)
+                    return
+            raise AssertionError(f"row missing member {member_key}")
+
+        # A row only present in FRONT explains why the TOP canvas has no box to highlight.
+        select_row(f"{front['id']}:F3618")
+        qapp.processEvents()
+        row = win._selected_part_rows()[0]
+        assert row["in_current_view"] is False
+        assert row["roles_tag"] == "FRONT" and "F3618" in row["ids_text"]
+        assert "double-click" in win.parts_list.item(1).toolTip().lower()
+        assert win.parts_list_summary.text() == "1 of 3 selected"
+        assert "FRONT" in win.part_empty_title.text()
+        assert "Double-click" in win.part_empty_hint.text()
+        assert win._edit_adapter.selected_plane_id is None
+
+        # Double-click switches to the FRONT view and selects the matching cutout box.
+        win.parts_list.itemDoubleClicked.emit(win.parts_list.item(1))
+        qapp.processEvents()
+        assert win._edit_adapter.view["id"] == front["id"]
+        assert win._edit_adapter.selected_plane_id == "F3618"
+        assert win.part_fields.isVisible() and not win.part_empty_box.isVisible()
+
+        # Multi-select exposes Join, updates the summary and shows a multi-select hint.
+        win.parts_list.clearSelection()
+        for i in range(win.parts_list.count()):
+            win.parts_list.item(i).setSelected(True)
+        qapp.processEvents()
+        assert win.parts_list_summary.text() == "3 selected"
+        assert win.parts_join_btn.isEnabled() and not win.parts_split_btn.isEnabled()
+        assert "Merge" in win.parts_join_btn.toolTip()
+        assert "3 parts selected" in win.part_empty_title.text()
+        win.parts_join_btn.click()
+        qapp.processEvents()
+        assert win.parts_list.count() == 1
+        merged_item = win.parts_list.item(0)
+        merged = merged_item.data(Qt.ItemDataRole.UserRole) or {}
+        assert merged["roles_tag"] == "TOP+FRONT"
+        assert merged["manual_joined"] is True
+        assert merged["in_current_view"] is True
+        assert "F100" in merged["ids_text"] and "F3618" in merged["ids_text"]
+        assert "manual" in merged_item.text()
+        assert win.parts_split_btn.isEnabled() and not win.parts_join_btn.isEnabled()
+        assert win._edit_adapter.selected_plane_id == "F3618"
+
+        # Disabling collapses the inspector with an explicit disabled state.
+        win.parts_list.clearSelection()
+        win.parts_list.item(0).setSelected(True)
+        qapp.processEvents()
+        win.parts_toggle_btn.click()
+        qapp.processEvents()
+        assert win.parts_toggle_btn.text() == "Enable"
+        assert "Include" in win.parts_toggle_btn.toolTip()
+        assert "Part disabled" in win.part_empty_title.text()
+        assert not win.part_fields.isVisible()
+        win.undo()
+        qapp.processEvents()
+        assert win.parts_toggle_btn.text() == "Disable"
+    finally:
+        win.close()
+        win.deleteLater()

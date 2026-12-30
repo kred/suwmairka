@@ -783,3 +783,168 @@ def test_holes_follow_plan_alignment_mode_and_top_cutout_clamps_at_enclosure_top
     cut = next(f for f in front["features"] if str(f.get("label", "")).startswith("Tall"))
     assert cut["y_mm"] == pytest.approx(0.0)
     assert cut["h_mm"] == pytest.approx(10.0)  # H - board_top_z = 12 - 2
+
+
+def test_side_only_duplicate_cutouts_join_to_plan_part_export_and_split(tmp_path: Path) -> None:
+    proj = PlaneProject(tmp_path / "p", width_mm=55, depth_mm=18, height_mm=12)
+    blank = tmp_path / "blank.png"
+    Image.new("RGB", (440, 144), (200, 200, 195)).save(blank)
+    top = proj.add_photo(blank, role="top")
+    front = proj.add_photo(blank, role="front")
+    right = proj.add_photo(blank, role="right")
+    left = proj.add_photo(blank, role="left")
+    for v, rect in (
+        (top, [[0, 0], [55, 0], [55, 18], [0, 18]]),
+        (front, [[0, 0], [55, 0], [55, 12], [0, 12]]),
+        (right, [[0, 0], [18, 0], [18, 12], [0, 12]]),
+        (left, [[0, 0], [18, 0], [18, 12], [0, 12]]),
+    ):
+        v.update({
+            "processed": True,
+            "outline_mm": rect,
+            "plane_image": str(blank),
+            "image_px": [440, 144],
+            "board": {"outline_mm": rect, "holes": []},
+            "features": [],
+            "plan_alignment": "flipx",
+        })
+    top["features"] = proj._retag_features(top, [
+        {"id": "F100", "kind": "connector", "label": "USB-C", "x_mm": 10.0, "y_mm": 0.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.0, "source": "cv"},
+    ])
+    front["features"] = proj._retag_features(front, [
+        {"id": "F3618", "kind": "connector", "label": "USB-C cutout", "x_mm": 10.0, "y_mm": 7.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.0, "source": "assigned", "confirmed": True, "wall": "front"},
+        {"id": "F3871", "kind": "connector", "label": "USB-C cutout", "x_mm": 11.0, "y_mm": 7.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.0, "source": "projected", "confirmed": False, "wall": "front"},
+    ])
+    right["features"] = proj._retag_features(right, [
+        {"id": "F3737", "kind": "connector", "label": "USB-C cutout", "x_mm": 4.0, "y_mm": 7.0, "w_mm": 5.0, "h_mm": 3.0, "height_mm": 3.0, "source": "assigned", "confirmed": True, "wall": "right"},
+    ])
+    left["features"] = proj._retag_features(left, [
+        {"id": "F3724", "kind": "connector", "label": "USB-C cutout", "x_mm": 4.0, "y_mm": 7.0, "w_mm": 5.0, "h_mm": 3.0, "height_mm": 3.0, "source": "assigned", "confirmed": True, "wall": "left"},
+    ])
+    # Default export view exposes only plan-backed parts.
+    assert [p["label"] for p in proj.joint_parts()] == ["USB-C"]
+    full = proj.joint_parts(include_disabled=True, include_side_only=True, include_side_members=True)
+    assert len(full) == 4  # plan + auto-grouped overlapping front pair + right + left
+    side_rows = [p for p in full if not p.get("has_plan")]
+    assert len(side_rows) == 3
+    front_row = next(p for p in side_rows if p["primary_role"] == "front")
+    assert set(front_row["member_keys"]) == {f"{front['id']}:F3618", f"{front['id']}:F3871"}
+    all_keys = [k for row in full for k in row["member_keys"]]
+    proj.join_part_keys(all_keys)
+    joined = proj.joint_parts(include_side_members=True)
+    assert len(joined) == 1
+    assert set(joined[0]["member_keys"]) == set(all_keys)
+    assert joined[0]["member_count"] == 5 and joined[0]["manual_joined"] is True
+    assert {x["role"] for x in joined[0]["assigned_side_views"]} == {"front", "right", "left"}
+    assert len(proj.all_connectors()) == 1 and proj.all_connectors()[0]["label"] == "USB-C"
+    # Every joined side cutout links back to the canonical plan member.
+    for v in (front, right, left):
+        for f in v["features"]:
+            assert f.get("assigned_from") == f"{top['id']}:F100"
+            assert f.get("source_part_keys") == [f"{top['id']}:F100"]
+            assert f.get("confirmed") is True
+    # Regenerating cutouts does not create duplicates, and export has one port.
+    before_counts = {v["id"]: len(v["features"]) for v in (front, right, left)}
+    proj.project_cutouts()
+    assert {v["id"]: len(v["features"]) for v in (front, right, left)} == before_counts
+    ports = json.loads(Path(proj.export_all(tmp_path / "export")["ports"]).read_text())["ports"]
+    assert len(ports) == 1 and ports[0]["label"] == "USB-C"
+    # Reload preserves the manual grouping.
+    reloaded = PlaneProject.from_dict(json.loads((proj.dir / "project.json").read_text()), tmp_path / "reloaded")
+    assert len(reloaded.joint_parts(include_side_members=True)) == 1
+    # Splitting detaches the side cutouts back into standalone parts.
+    proj.split_part_keys(all_keys)
+    split_default = proj.joint_parts()
+    assert [p["label"] for p in split_default] == ["USB-C"]
+    split_full = proj.joint_parts(include_disabled=True, include_side_only=True, include_side_members=True)
+    assert len(split_full) == 5  # all four cutouts split out separately, including overlapping front pair
+    for v in (front, right, left):
+        for f in v["features"]:
+            assert not f.get("assigned_from") and not f.get("source_part_keys") and not f.get("projected_from")
+    # A standalone side part can be disabled/enabled and removed without touching the plan part.
+    side = next(p for p in split_full if not p.get("has_plan") and p["primary_role"] == "right")
+    assert proj.set_parts_disabled(side["member_keys"], True) >= 1
+    assert all(p["label"] != "USB-C cutout" or p["primary_role"] != "right" for p in proj.joint_parts(include_side_only=True, include_side_members=True, include_disabled=False))
+    assert any(p["label"] == "USB-C cutout" and p["primary_role"] == "right" and p["disabled"] for p in proj.joint_parts(include_disabled=True, include_side_only=True, include_side_members=True))
+    proj.set_parts_disabled(side["member_keys"], False)
+    proj.remove_part_keys(side["member_keys"])
+    assert not any(f["id"] == "F3737" for f in right["features"])
+    assert any(f["id"] == "F100" for f in top["features"])
+
+
+def test_split_detaches_auto_projected_cutout_and_local_ids_do_not_collide(tmp_path: Path) -> None:
+    proj, top, bottom, front, right = _linked_view_project(tmp_path)
+    # Normal auto-projected cutout from project_cutouts has projected_from = rep id ("top:..."), not bare local id.
+    usbc = next(p for p in proj.joint_parts(include_side_members=True) if p["label"] == "USB-C / micro-USB")
+    front_before = [f["id"] for f in front["features"]]
+    assert any(k.startswith(f"{front['id']}:") for k in usbc["member_keys"])
+    proj.split_part_keys(usbc["member_keys"])
+    proj.project_cutouts()
+    # Top/bottom plan members split too; the auto-projected front cutout is
+    # detached and no replacement projected duplicate is generated.
+    plan_rows = [p for p in proj.joint_parts() if "USB-C" in p["label"]]
+    assert len(plan_rows) == 2
+    assert all(not any(k.startswith(f"{front['id']}:") for k in row["member_keys"]) for row in plan_rows)
+    assert [f["id"] for f in front["features"]] == front_before
+    full_rows = [p for p in proj.joint_parts(include_disabled=True, include_side_only=True, include_side_members=True) if "USB-C" in p["label"]]
+    assert len(full_rows) == 3
+    side_row = next(p for p in full_rows if not p.get("has_plan"))
+    assert side_row["primary_role"] == "front"
+    assert any(f["id"] in {k.split(":", 1)[1] for k in side_row["member_keys"]} for f in front["features"])
+
+    # Same local feature ID in top and bottom (manual "N1" ids) must not cross-link.
+    proj2 = PlaneProject(tmp_path / "p2", width_mm=55, depth_mm=18, height_mm=12)
+    blank = tmp_path / "blank2.png"
+    Image.new("RGB", (440, 144), (200, 200, 195)).save(blank)
+    t2 = proj2.add_photo(blank, role="top")
+    b2 = proj2.add_photo(blank, role="bottom")
+    f2 = proj2.add_photo(blank, role="front")
+    for v, rect in ((t2, [[0, 0], [55, 0], [55, 18], [0, 18]]), (b2, [[0, 0], [55, 0], [55, 18], [0, 18]]), (f2, [[0, 0], [55, 0], [55, 12], [0, 12]])):
+        v.update({"processed": True, "outline_mm": rect, "plane_image": str(blank), "image_px": [440, 144], "board": {"outline_mm": rect, "holes": []}, "features": []})
+    t2["features"] = proj2._retag_features(t2, [
+        {"id": "N1", "kind": "connector", "label": "Top N1", "x_mm": 5.0, "y_mm": 5.0, "w_mm": 5.0, "h_mm": 5.0, "height_mm": 2.0, "source": "manual", "confirmed": True},
+    ])
+    b2["features"] = proj2._retag_features(b2, [
+        {"id": "N1", "kind": "connector", "label": "Bottom N1", "x_mm": 5.0, "y_mm": 5.0, "w_mm": 5.0, "h_mm": 5.0, "height_mm": 2.0, "source": "manual", "confirmed": True},
+    ])
+    f2["features"] = proj2._retag_features(f2, [
+        {"id": "F9", "kind": "connector", "label": "Cutout", "x_mm": 5.0, "y_mm": 8.0, "w_mm": 5.0, "h_mm": 2.0, "height_mm": 2.0, "source": "assigned", "confirmed": True, "wall": "front"},
+    ])
+    proj2.join_part_keys([f"{b2['id']}:N1", f"{f2['id']}:F9"])
+    rows = proj2.joint_parts(include_side_members=True)
+    top_row = next(p for p in rows if p["label"] == "Top N1")
+    bottom_row = next(p for p in rows if p["label"] == "Bottom N1")
+    assert top_row["member_keys"] == [f"{t2['id']}:N1"]
+    assert set(bottom_row["member_keys"]) == {f"{b2['id']}:N1", f"{f2['id']}:F9"}
+
+
+def test_dragging_auto_grouped_side_duplicate_updates_siblings(tmp_path: Path) -> None:
+    proj = PlaneProject(tmp_path / "p", width_mm=55, depth_mm=18, height_mm=12)
+    blank = tmp_path / "blank.png"
+    Image.new("RGB", (440, 144), (200, 200, 195)).save(blank)
+    front = proj.add_photo(blank, role="front")
+    front.update({
+        "processed": True, "outline_mm": [[0, 0], [55, 0], [55, 12], [0, 12]],
+        "plane_image": str(blank), "image_px": [440, 144],
+        "features": proj._retag_features(front, [
+            {"id": "F3618", "kind": "connector", "label": "USB-C cutout", "x_mm": 10.0, "y_mm": 7.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.0, "source": "assigned", "confirmed": True, "wall": "front"},
+            {"id": "F3871", "kind": "connector", "label": "USB-C cutout", "x_mm": 11.0, "y_mm": 7.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.0, "source": "assigned", "confirmed": True, "wall": "front"},
+        ]),
+    })
+    rows = proj.joint_parts(include_side_only=True, include_side_members=True)
+    assert len(rows) == 1 and set(rows[0]["member_keys"]) == {f"{front['id']}:F3618", f"{front['id']}:F3871"}
+    feats = [dict(f) for f in front["features"]]
+    for f in feats:
+        if f["id"] == "F3618":
+            f["x_mm"] = 16.0
+            f["w_mm"] = 10.0
+            f["height_mm"] = 4.0
+            f["h_mm"] = 4.0
+            f["confirmed"] = True
+    proj.update_features(front["id"], feats)
+    sibling = next(f for f in front["features"] if f["id"] == "F3871")
+    assert sibling["x_mm"] == pytest.approx(16.0)
+    assert sibling["w_mm"] == pytest.approx(10.0)
+    assert sibling["h_mm"] == pytest.approx(4.0)
+    rows = proj.joint_parts(include_side_only=True, include_side_members=True)
+    assert len(rows) == 1 and set(rows[0]["member_keys"]) == {f"{front['id']}:F3618", f"{front['id']}:F3871"}

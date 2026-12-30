@@ -136,6 +136,7 @@ QFrame[sep="true"][vertical="true"] {{
 /* ---------- Text roles ---------- */
 QLabel[role="muted"] {{ color: {MUTED}; font-size: 12px; }}
 QLabel[role="tiny"] {{ color: {MUTED}; font-size: 11px; }}
+QLabel[role="tiny"][tone="ok"] {{ color: #8fdfc0; }}
 QLabel[role="faint"] {{ color: {FAINT}; font-size: 11px; }}
 QLabel[role="health"] {{ color: #95d9bd; font-size: 11px; }}
 QLabel[role="sectionTitle"] {{ font-size: 15px; font-weight: 700; color: {TEXT}; }}
@@ -395,6 +396,37 @@ QComboBox QAbstractItemView {{
 QCheckBox {{ color: #cfe1f5; spacing: 6px; font-size: 12px; }}
 QCheckBox:disabled {{ color: #63748b; }}
 
+
+/* ---------- Lists ---------- */
+QListWidget {{
+    background-color: #0a1422;
+    border: 1px solid {LINE};
+    border-radius: 9px;
+    padding: 3px;
+    outline: 0;
+    font-size: 12px;
+}}
+QListWidget::item {{
+    color: #cfe0f4;
+    padding: 5px 6px;
+    border-radius: 6px;
+}}
+QListWidget::item:hover {{ background-color: #101f33; }}
+QListWidget::item:selected {{
+    background-color: #17405c;
+    color: {TEXT};
+}}
+QListWidget#PartsList {{
+    background-color: #08111e;
+    padding: 2px;
+}}
+QListWidget#PartsList::item,
+QListWidget#PartsList::item:hover,
+QListWidget#PartsList::item:selected {{
+    background: transparent;
+    border: none;
+    padding: 0;
+}}
 
 /* ---------- Preview tabs & tables ---------- */
 QPushButton[role="previewTab"] {{

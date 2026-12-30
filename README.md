@@ -11,7 +11,7 @@ The pipeline uses deterministic computer vision (OpenCV, NumPy, SciPy, Pillow) f
 - **Calibrated board geometry** from a top-down photo and two independent caliper spans, with automatic perspective correction and board detection.
 - **Detailed outline tracing** from the solder-mask contour, including concave cut-outs. Top and bottom photos of the same board can be fused into one shared, mirrored outline.
 - **Hole detection and refinement** with candidate evidence, review controls, and manual add/edit/delete on both top and bottom plan views; hole positions stay mirrored across top/bottom through outline and guide edits.
-- **Part and connector boxes** with editable labels, kinds, sizes, heights, and cross-view linking across top, bottom, and side views.
+- **Part and connector boxes** with editable labels, kinds, sizes, heights, and cross-view linking across top, bottom, and side views. The Parts & holes list includes side-view cutouts and standalone side parts; clicking a box on the photo selects its row, and selecting two or more rows and clicking **Join** merges duplicate detections into one physical component (Split reverses it).
 - **Multi-view projects** for top, bottom, front, back, left, and right photos, including side-view connector cutouts and vertical height calibration.
 - **Alignment guides** on the Analyze preview: draw X/Y/Z axis guides between landmarks to correct scale/offset across views, with optional exact millimetre lengths (blank uses the project board size/thickness). New guides are shared into every view where that physical axis is visible, seeded from calculated geometry; zoom/pan the preview to place endpoints precisely.
 - **Editable shared geometry**: drag points and boxes on full padded rectified photos (plan and side views), enter exact millimetre values, join/split/disable/remove linked parts, and adjust board size, thickness, and enclosure height. Older projects get the padded side canvas automatically when opened.
@@ -65,7 +65,7 @@ pip install -e ".[desktop,dev]"
 1. **Photos** — add photos of the same board, check quality/duplicate warnings, assign a plane label, and rotate/flip photos upright if needed.
 2. **Analyze** — run the non-blocking analysis. Review cleaned and original images, override roles, and optionally run or import local AI hints.
 3. **Outline** — verify or edit the shared board outline, adjust board width/depth/thickness, and check calculated edge lengths.
-4. **Parts & holes** — review detected components and holes, edit linked parts across views, switch between top/bottom to align holes on either photo, and fix overhangs or cut-outs without losing zoom.
+4. **Parts & holes** — review detected components and holes, edit linked parts across views, select duplicate rows (or photo boxes) and click **Join** to combine them into one physical part, switch between top/bottom to align holes on either photo, and fix overhangs or cut-outs without losing zoom.
 5. **Export** — inspect the 3D/2D preview and write SVG, DXF, OBJ, and JSON files.
 
 ### Command line

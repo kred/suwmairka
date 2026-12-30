@@ -23,8 +23,8 @@ from typing import Any
 
 import time
 
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QRectF, QSignalBlocker, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QImageReader, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -42,6 +42,9 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
@@ -59,7 +62,7 @@ from .analysis_worker import AnalysisWorker, select_llm_views
 from .canvases import BoardCanvas, PreviewImageWidget
 from .view_state import ViewState
 from .state import HoleDraft
-from .theme import ACCENT, MUTED, repolish
+from .theme import ACCENT, CYAN, MUTED, repolish
 from .view3d import Plane3DWidget, ValidationView2D
 from .widgets import ZoomControls, make_button, make_label, make_separator
 
@@ -76,6 +79,127 @@ class _HistoryEntry:
 
 
 _MAX_HISTORY = 20
+
+
+class _PartRowDelegate(QStyledItemDelegate):
+    """Two-line row layout for the global components list.
+
+    The item's plain text stays intact (used by tests and copy), while this
+    delegate gives the label, view-role tag, IDs and status/selection clearer
+    visual hierarchy.
+    """
+
+    ROW_HEIGHT = 46
+
+    def sizeHint(self, option, index) -> QSize:  # noqa: N802
+        return QSize(0, self.ROW_HEIGHT)
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        data = index.data(Qt.ItemDataRole.UserRole) or {}
+        disabled = bool(data.get("disabled"))
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        rect = QRectF(option.rect).adjusted(2.0, 2.0, -2.0, -2.0)
+
+        if selected:
+            painter.setPen(QPen(QColor("#2b6f99"), 1.0))
+            painter.setBrush(QColor("#173a52"))
+            painter.drawRoundedRect(rect, 7.0, 7.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#64748b" if disabled else CYAN))
+            painter.drawRoundedRect(
+                QRectF(rect.left() + 3.0, rect.top() + 7.0, 3.0, rect.height() - 14.0),
+                1.5, 1.5,
+            )
+        elif hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#0f1e30"))
+            painter.drawRoundedRect(rect, 7.0, 7.0)
+
+        left = rect.left() + (11.0 if selected else 8.0)
+        right = rect.right() - 7.0
+        base_font = QFont(option.font)
+
+        # Line 1: bold label + compact view-role tag.
+        role_font = QFont(base_font)
+        role_font.setPixelSize(9)
+        role_font.setBold(True)
+        role_text = str(data.get("roles_tag") or "?")
+        role_fm = QFontMetrics(role_font)
+        tag_w = float(role_fm.horizontalAdvance(role_text) + 12)
+        tag_rect = QRectF(right - tag_w, rect.top() + 7.0, tag_w, 16.0)
+        painter.setPen(QPen(QColor("#33465c" if disabled else "#27546f"), 1.0))
+        painter.setBrush(QColor("#111c2b" if disabled else "#0f2a3f"))
+        painter.drawRoundedRect(tag_rect, 5.0, 5.0)
+        painter.setFont(role_font)
+        painter.setPen(QColor("#7b8da3" if disabled else "#9bd8ff"))
+        painter.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, role_text)
+
+        label_font = QFont(base_font)
+        label_font.setPixelSize(12)
+        label_font.setBold(True)
+        label_fm = QFontMetrics(label_font)
+        label_w = max(20.0, right - tag_w - 8.0 - left)
+        label_text = label_fm.elidedText(
+            str(data.get("display_label") or data.get("label") or "Part"),
+            Qt.TextElideMode.ElideRight, int(label_w),
+        )
+        painter.setFont(label_font)
+        painter.setPen(QColor("#74869c" if disabled else "#eef5ff"))
+        painter.drawText(
+            QRectF(left, rect.top() + 4.0, label_w, 20.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label_text,
+        )
+
+        # Line 2: IDs on the left; MANUAL/DISABLED chips and view hint on the right.
+        line2_top = rect.top() + 25.0
+        chip_font = QFont(base_font)
+        chip_font.setPixelSize(9)
+        chip_font.setBold(True)
+        chip_fm = QFontMetrics(chip_font)
+        chips: list[tuple[str, str, str, str]] = []
+        if disabled:
+            chips.append(("DISABLED", "#94a3b8", "#141f2f", "#334358"))
+        if data.get("manual_joined"):
+            chips.append(("MANUAL", "#fcd58b", "#2a2210", "#5a4720"))
+        chip_x = right
+        painter.setFont(chip_font)
+        for text, fg, bg, border in reversed(chips):
+            cw = float(chip_fm.horizontalAdvance(text) + 10)
+            cr = QRectF(chip_x - cw, line2_top, cw, 14.0)
+            painter.setPen(QPen(QColor(border), 1.0))
+            painter.setBrush(QColor(bg))
+            painter.drawRoundedRect(cr, 4.0, 4.0)
+            painter.setPen(QColor(fg))
+            painter.drawText(cr, Qt.AlignmentFlag.AlignCenter, text)
+            chip_x = cr.left() - 4.0
+
+        if not data.get("in_current_view", True):
+            hint_font = QFont(base_font)
+            hint_font.setPixelSize(9)
+            hint_fm = QFontMetrics(hint_font)
+            hint_text = "not in this view"
+            hw = float(hint_fm.horizontalAdvance(hint_text))
+            hr = QRectF(chip_x - hw, line2_top, hw, 14.0)
+            painter.setFont(hint_font)
+            painter.setPen(QColor("#6c7f99"))
+            painter.drawText(hr, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, hint_text)
+            chip_x = hr.left() - 5.0
+
+        id_font = QFont(base_font)
+        id_font.setPixelSize(10)
+        id_fm = QFontMetrics(id_font)
+        id_w = max(20.0, chip_x - left)
+        id_text = id_fm.elidedText(str(data.get("ids_text") or ""), Qt.TextElideMode.ElideRight, int(id_w))
+        painter.setFont(id_font)
+        painter.setPen(QColor("#5f7188" if disabled else "#8ea3bd"))
+        painter.drawText(
+            QRectF(left, line2_top - 1.0, id_w, 16.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, id_text,
+        )
+        painter.restore()
 
 
 class ProjectWindow(QMainWindow):
@@ -584,18 +708,39 @@ class ProjectWindow(QMainWindow):
         pl = QVBoxLayout(self.parts_list_box)
         pl.setContentsMargins(0, 0, 0, 0)
         pl.setSpacing(4)
-        pl.addWidget(make_label("Detected components", role="tiny"))
+        list_head = QHBoxLayout()
+        list_head.setContentsMargins(0, 0, 0, 0)
+        list_head.addWidget(make_label("Detected components", role="tiny"))
+        list_head.addStretch(1)
+        self.parts_list_summary = make_label("", role="tiny")
+        list_head.addWidget(self.parts_list_summary)
+        pl.addLayout(list_head)
+        self.parts_list_hint = make_label(
+            "Ctrl/⌘/Shift-click rows, then Join to merge duplicates.", role="tiny", wrap=True
+        )
+        pl.addWidget(self.parts_list_hint)
         self.parts_list = QListWidget()
+        self.parts_list.setObjectName("PartsList")
         self.parts_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.parts_list.setMinimumHeight(120)
-        self.parts_list.setMaximumHeight(190)
-        self.parts_list.setToolTip("Select rows to join, split, copy to another view, hide or remove a component.")
+        self.parts_list.setMouseTracking(True)
+        self.parts_list.setUniformItemSizes(True)
+        self.parts_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.parts_list.setItemDelegate(_PartRowDelegate(self.parts_list))
+        self.parts_list.setMinimumHeight(64)
+        self.parts_list.setMaximumHeight(236)
+        self.parts_list.setToolTip(
+            "Click a row to highlight its box in the current view; double-click to switch to a view containing it.\n"
+            "Ctrl/⌘/Shift-click rows to multi-select · Join merges them · Split separates merged members."
+        )
         pl.addWidget(self.parts_list)
         prow = QHBoxLayout()
         prow.setSpacing(4)
-        self.parts_join_btn = make_button("Join", variant="outline", size="small")
-        self.parts_split_btn = make_button("Split", variant="outline", size="small")
-        self.parts_assign_btn = make_button("Copy to view", variant="outline", size="small")
+        self.parts_join_btn = make_button("Join", variant="outline", size="small", tooltip="Merge selected rows into one physical part and link their cutouts across views.")
+        self.parts_split_btn = make_button("Split", variant="outline", size="small", tooltip="Separate the merged part into its linked members.")
+        self.parts_assign_btn = make_button(
+            "Copy to view", variant="outline", size="small",
+            tooltip="Add a linked copy of the selected part to the current view.",
+        )
         prow.addWidget(self.parts_join_btn)
         prow.addWidget(self.parts_split_btn)
         prow.addWidget(self.parts_assign_btn)
@@ -603,27 +748,49 @@ class ProjectWindow(QMainWindow):
         wrow = QHBoxLayout()
         wrow.setSpacing(4)
         self.parts_wall_combo = QComboBox()
+        self.parts_wall_combo.setToolTip("Enclosure wall the selected part exits — Auto picks the best wall.")
         self.parts_wall_combo.addItem("Auto wall", "")
         for r in ("front", "back", "left", "right"):
             self.parts_wall_combo.addItem(r.capitalize(), r)
-        self.parts_wall_btn = make_button("Set wall", variant="outline", size="small")
+        self.parts_wall_btn = make_button(
+            "Set wall", variant="outline", size="small",
+            tooltip="Apply the chosen wall to the selected part.",
+        )
         wrow.addWidget(self.parts_wall_combo, 1)
         wrow.addWidget(self.parts_wall_btn)
         pl.addLayout(wrow)
         drow = QHBoxLayout()
         drow.setSpacing(4)
-        self.parts_remove_btn = make_button("Remove", variant="ghost", size="small")
-        self.parts_remove_btn.setToolTip("Permanently remove the selected component and all linked top/bottom/side copies.")
         self.parts_toggle_btn = make_button("Disable", variant="outline", size="small")
-        self.parts_toggle_btn.setToolTip("Exclude the selected component from cutouts, 3D and exports without deleting it; click again to Enable.")
-        drow.addWidget(self.parts_remove_btn)
+        self.parts_toggle_btn.setToolTip("Hide the selected component from cutouts, 3D and exports without deleting it.")
+        self.parts_remove_btn = make_button("Remove", variant="ghost", size="small")
+        self.parts_remove_btn.setToolTip("Remove the selected component and its linked copies across views · Undo restores.")
         drow.addWidget(self.parts_toggle_btn)
         drow.addStretch(1)
+        drow.addWidget(self.parts_remove_btn)
         pl.addLayout(drow)
         rl.addWidget(self.parts_list_box)
-        # part fields
+        self.edit_inspector_sep = make_separator()
+        rl.addWidget(self.edit_inspector_sep)
+        # part fields (or a compact empty-state hint when nothing is selected)
         self.part_box = QWidget()
-        pb = QGridLayout(self.part_box)
+        part_box_lay = QVBoxLayout(self.part_box)
+        part_box_lay.setContentsMargins(0, 0, 0, 0)
+        part_box_lay.setSpacing(6)
+        self.part_empty_box = QFrame()
+        self.part_empty_box.setProperty("box", "inspector")
+        empty_lay = QVBoxLayout(self.part_empty_box)
+        empty_lay.setContentsMargins(10, 10, 10, 10)
+        empty_lay.setSpacing(3)
+        self.part_empty_title = make_label("No part selected", role="cardTitle")
+        empty_lay.addWidget(self.part_empty_title)
+        self.part_empty_hint = make_label(
+            "Click a box on the photo or a row in the list. + Add part creates one.", role="tiny", wrap=True
+        )
+        empty_lay.addWidget(self.part_empty_hint)
+        part_box_lay.addWidget(self.part_empty_box)
+        self.part_fields = QWidget()
+        pb = QGridLayout(self.part_fields)
         pb.setContentsMargins(0, 0, 0, 0)
         pb.setHorizontalSpacing(6)
         pb.setVerticalSpacing(3)
@@ -645,6 +812,7 @@ class ProjectWindow(QMainWindow):
             pb.addWidget(ed, 3 + (i // 2) * 2, i % 2)
         self.f_meta = make_label("", role="tiny", wrap=True)
         pb.addWidget(self.f_meta, 8, 0, 1, 2)
+        part_box_lay.addWidget(self.part_fields)
         rl.addWidget(self.part_box)
         # hole fields
         self.hole_box = QWidget()
@@ -2418,7 +2586,7 @@ class ProjectWindow(QMainWindow):
             self.edit_add_btn.setText("+ Add part")
             self.edit_add_btn.setToolTip("Add a part box at the board center.")
             self.edit_add_btn.setEnabled(self._edit_adapter is not None and self._edit_adapter.planes_edit_mode)
-            self.edit_delete_btn.setToolTip("Delete the selected component and its linked copies.")
+            self.edit_delete_btn.setToolTip("Delete the selected component and its linked copies · Undo restores.")
             self.edit_uncut_check.setToolTip("Show the whole photo and a dashed outline without cut-outs.")
             self.edit_view_combo.setToolTip("View to edit components in.")
             self.edit_hint.setText(
@@ -2427,8 +2595,9 @@ class ProjectWindow(QMainWindow):
             )
             self.part_box.show()
             self.parts_list_box.show()
+            self.edit_inspector_sep.show()
             self.hole_box.hide()
-            self.edit_title.setText("Part")
+            self.edit_title.setText("Parts")
             self._refresh_parts_list()
         else:
             self.edit_add_btn.setText("+ Add hole")
@@ -2445,8 +2614,9 @@ class ProjectWindow(QMainWindow):
             self.edit_hint.setText(hint)
             self.part_box.hide()
             self.parts_list_box.hide()
+            self.edit_inspector_sep.hide()
             self.hole_box.show()
-            self.edit_title.setText("Hole")
+            self.edit_title.setText("Holes")
 
     def _load_edit_view(self, *, reset_view: bool | None = None) -> None:
         if self._edit_scope == "holes":
@@ -2525,23 +2695,35 @@ class ProjectWindow(QMainWindow):
         for item in self.parts_list.selectedItems():
             data = item.data(Qt.ItemDataRole.UserRole) or {}
             selected_keys.update(str(k) for k in data.get("member_keys") or [])
-        parts = self.project.joint_parts(include_disabled=True)
+        parts = self.project.joint_parts(include_disabled=True, include_side_only=True, include_side_members=True)
+        role_order = {"top": 0, "bottom": 1, "front": 2, "right": 3, "back": 4, "left": 5}
+        role_by_view = {str(v.get("id")): str(v.get("role", "")) for v in self.project.views}
+        current_vid = str(self._edit_view_id or (self._edit_adapter.view.get("id") if self._edit_adapter is not None else "") or "")
         with QSignalBlocker(self.parts_list):
             self.parts_list.clear()
             for rep in parts:
                 both = bool(rep.get("seen_from_both_sides"))
                 disabled = bool(rep.get("disabled"))
-                tag = "TOP+BOTTOM" if both else str(rep.get("side", "?")).upper()
-                linked_roles = sorted({str(x.get("role")) for x in (rep.get("assigned_side_views") or []) if x.get("role")})
-                suffix = f" · linked {','.join(linked_roles)}" if linked_roles else ""
-                manual = " · manual" if rep.get("manual_joined") else ""
+                manual_joined = bool(rep.get("manual_joined"))
+                keys = [str(k) for k in (rep.get("member_keys") or [])]
+                roles = sorted(
+                    {role_by_view.get(str(vid), "") for vid in (rep.get("member_views") or rep.get("seen_in_views") or []) if role_by_view.get(str(vid), "")},
+                    key=lambda r: role_order.get(r, 9),
+                )
+                if both and "top" in roles and "bottom" in roles:
+                    tag = "TOP+BOTTOM" + "".join(f"+{r.upper()}" for r in roles if r not in ("top", "bottom"))
+                else:
+                    tag = "+".join(r.upper() for r in roles) or str(rep.get("side", "?")).upper()
+                local_ids = [k.split(":", 1)[-1] for k in keys if ":" in k]
+                id_txt = " / ".join(local_ids[:3]) + (f" +{len(local_ids) - 3}" if len(local_ids) > 3 else "")
+                ids_text = " · ".join(local_ids[:3]) + (f" +{len(local_ids) - 3}" if len(local_ids) > 3 else "")
+                in_view = (not current_vid) or any(k.startswith(current_vid + ":") for k in keys)
+                manual = " · manual" if manual_joined else ""
                 off = " · DISABLED" if disabled else ""
-                members = int(rep.get("member_count") or 1)
-                txt = f"{rep.get('label', 'Part')} · {tag} · {members} view{'s' if members != 1 else ''}{suffix}{manual}{off}"
+                txt = f"{rep.get('label', 'Part')} · {tag} · {id_txt}{manual}{off}"
                 item = QListWidgetItem(txt)
                 if disabled:
                     item.setForeground(QColor("#64748b"))
-                keys = [str(k) for k in (rep.get("member_keys") or [])]
                 item.setData(Qt.ItemDataRole.UserRole, {
                     "member_keys": keys,
                     "id": rep.get("id"),
@@ -2551,24 +2733,41 @@ class ProjectWindow(QMainWindow):
                     "seen_from_both_sides": both,
                     "disabled": disabled,
                     "assigned_side_views": rep.get("assigned_side_views") or [],
+                    "has_plan": bool(rep.get("has_plan", True)),
+                    "display_label": str(rep.get("label", "Part")),
+                    "roles_tag": tag,
+                    "ids_text": ids_text,
+                    "manual_joined": manual_joined,
+                    "in_current_view": in_view,
                 })
                 tip_lines = [
                     f"{rep.get('label', '')} ({rep.get('kind', '')})",
                     f"id: {rep.get('id', '')}",
                     f"members: {', '.join(keys)}",
-                    f"views: {', '.join(str(v) for v in (rep.get('seen_in_views') or []))}",
+                    f"views: {', '.join(roles) or ', '.join(str(v) for v in (rep.get('seen_in_views') or []))}",
                 ]
                 if rep.get("member_labels"):
                     tip_lines.append(f"labels: {', '.join(str(x) for x in rep.get('member_labels') or [])}")
-                if linked_roles:
-                    tip_lines.append(f"assigned side views: {', '.join(linked_roles)}")
+                if rep.get("assigned_side_views"):
+                    side_roles = sorted({str(x.get("role")) for x in rep.get("assigned_side_views") or [] if x.get("role")})
+                    if side_roles:
+                        tip_lines.append(f"linked side views: {', '.join(side_roles)}")
+                if not rep.get("has_plan", True):
+                    tip_lines.append("standalone side part — select with a plan part and Join to attach it")
+                if manual_joined:
+                    tip_lines.append("manually joined — use Split to separate")
+                if not in_view and keys:
+                    target_role = role_by_view.get(keys[0].split(":", 1)[0], "")
+                    tip_lines.append(
+                        f"not in this view — double-click to switch to {target_role.upper() or 'another'} view"
+                    )
                 if disabled:
                     tip_lines.append("disabled: excluded from cutouts/3D/exports")
                 item.setToolTip("\n".join(tip_lines))
                 self.parts_list.addItem(item)
                 if selected_keys and set(keys) & selected_keys:
                     item.setSelected(True)
-        self._update_parts_list_buttons()
+        self._on_parts_list_selection()
 
     def _selected_part_rows(self) -> list[dict[str, Any]]:
         if not hasattr(self, "parts_list"):
@@ -2583,15 +2782,58 @@ class ProjectWindow(QMainWindow):
         any_multi = any(len(row.get("member_keys") or []) > 1 for row in rows)
         has_view = bool(self._edit_view_id or (self._edit_adapter is not None and self._edit_adapter.view.get("id")))
         active_rows = [r for r in rows if not r.get("disabled")]
-        self.parts_join_btn.setEnabled(len(active_rows) >= 2 and len(all_keys) >= 2)
-        self.parts_split_btn.setEnabled(any_multi)
+        can_join = len(active_rows) >= 2 and len(all_keys) >= 2
+        can_split = len(rows) == 1 and any_multi
+        self.parts_join_btn.setEnabled(can_join)
+        self.parts_split_btn.setEnabled(can_split)
         self.parts_assign_btn.setEnabled(bool(active_rows) and has_view)
         self.parts_wall_btn.setEnabled(bool(active_rows))
+        if hasattr(self, "parts_list_summary"):
+            total = self.parts_list.count()
+            selected = len(rows)
+            if selected and total > 1:
+                summary = f"{total} selected" if selected == total else f"{selected} of {total} selected"
+            else:
+                summary = f"{total} part{'s' if total != 1 else ''}"
+            self.parts_list_summary.setText(summary)
+            self.parts_list.setFixedHeight(max(64, min(236, total * _PartRowDelegate.ROW_HEIGHT + 8)))
+            tone = "ok" if can_join else "muted"
+            if self.parts_list_summary.property("tone") != tone:
+                self.parts_list_summary.setProperty("tone", tone)
+                repolish(self.parts_list_summary)
+        if hasattr(self, "parts_list_hint"):
+            self.parts_list_hint.setVisible(self.parts_list.count() > 0)
+        self.parts_join_btn.setToolTip(
+            "Merge selected rows into one physical part and link their cutouts across views."
+            if can_join else
+            "Disabled rows can't be joined. Enable them first."
+            if len(rows) >= 2 and len(active_rows) < 2 else
+            "Select 2 or more rows (Ctrl/⌘-click) to join duplicate parts."
+        )
+        self.parts_split_btn.setToolTip(
+            "Separate the merged part into its linked members."
+            if can_split else
+            "Select a single merged part to split."
+            if len(rows) > 1 else
+            "This part has only one member — nothing to split."
+            if len(rows) == 1 else
+            "Select a merged part to split."
+        )
+        self.parts_assign_btn.setToolTip(
+            "Add a linked copy of the selected part to the current view."
+            if active_rows and has_view else
+            "Select a component to copy to the current view."
+        )
         if hasattr(self, "parts_remove_btn"):
             self.parts_remove_btn.setEnabled(bool(rows))
             self.parts_toggle_btn.setEnabled(bool(rows))
             all_disabled = bool(rows) and all(bool(r.get("disabled")) for r in rows)
             self.parts_toggle_btn.setText("Enable" if all_disabled else "Disable")
+            self.parts_toggle_btn.setToolTip(
+                "Include the selected component in cutouts, 3D and exports again."
+                if all_disabled else
+                "Hide the selected component from cutouts, 3D and exports without deleting it."
+            )
 
     def _focus_part_in_current_view(self, member_keys: list[str]) -> None:
         if self._edit_adapter is None or self._edit_scope != "parts":
@@ -2603,24 +2845,52 @@ class ProjectWindow(QMainWindow):
                 local_id = key.split(":", 1)[1]
                 break
         if local_id is None:
+            # The selected row has no member in this view; avoid a stale highlight.
+            self._edit_adapter.selected_plane_id = None
+            self._refresh_edit_inspector()
+            self.edit_canvas.update()
             return
         for f in self._edit_adapter.plane_draft:
             if str(f.get("id")) == local_id:
                 if f.get("disabled"):
                     self._edit_adapter.selected_plane_id = None
-                    self._refresh_edit_inspector()
-                    self.edit_canvas.update()
-                    return
-                self._edit_adapter.selected_plane_id = local_id
+                else:
+                    self._edit_adapter.selected_plane_id = local_id
                 self._refresh_edit_inspector()
                 self.edit_canvas.update()
                 return
+        self._edit_adapter.selected_plane_id = None
+        self._refresh_edit_inspector()
+        self.edit_canvas.update()
+
+    def _sync_parts_list_selection_from_canvas(self) -> None:
+        if not hasattr(self, "parts_list") or self._edit_adapter is None or self._edit_scope != "parts":
+            return
+        pid = self._edit_adapter.selected_plane_id
+        key = f"{self._edit_adapter.view.get('id')}:{pid}" if pid else ""
+        with QSignalBlocker(self.parts_list):
+            self.parts_list.clearSelection()
+            if key:
+                for i in range(self.parts_list.count()):
+                    item = self.parts_list.item(i)
+                    data = item.data(Qt.ItemDataRole.UserRole) or {}
+                    if key in [str(k) for k in (data.get("member_keys") or [])]:
+                        item.setSelected(True)
+                        self.parts_list.setCurrentItem(item)
+                        self.parts_list.scrollToItem(item, QAbstractItemView.ScrollHint.EnsureVisible)
+                        break
+        self._update_parts_list_buttons()
 
     def _on_parts_list_selection(self) -> None:
         self._update_parts_list_buttons()
         rows = self._selected_part_rows()
         if len(rows) == 1:
             self._focus_part_in_current_view([str(k) for k in (rows[0].get("member_keys") or [])])
+        else:
+            if self._edit_adapter is not None:
+                self._edit_adapter.selected_plane_id = None
+                self._refresh_edit_inspector()
+                self.edit_canvas.update()
 
     def _on_parts_list_activated(self) -> None:
         rows = self._selected_part_rows()
@@ -2629,7 +2899,9 @@ class ProjectWindow(QMainWindow):
         keys = [str(k) for k in (rows[0].get("member_keys") or [])]
         if not keys or self._edit_scope != "parts":
             return
-        vid = keys[0].split(":", 1)[0]
+        current = str(self._edit_view_id or "")
+        in_current = next((k.split(":", 1)[0] for k in keys if k.startswith(current + ":")), None)
+        vid = in_current or keys[0].split(":", 1)[0]
         if vid != self._edit_view_id:
             try:
                 self.project.view(vid)
@@ -2672,6 +2944,7 @@ class ProjectWindow(QMainWindow):
             self.project.project_cutouts()
             self.project.save()
         self._run_undoable("Split component", _apply)
+        self.parts_list.clearSelection()
         self._refresh_parts_page()
         self._refresh_guidance()
         self._set_status(f"Split into {len(keys)} parts.")
@@ -2835,6 +3108,7 @@ class ProjectWindow(QMainWindow):
         if self._edit_scope == "holes":
             self.edit_add_btn.setText("+ Add hole")
         self._refresh_edit_inspector()
+        self._sync_parts_list_selection_from_canvas()
         self.edit_canvas.update()
 
     def _on_edit_error(self, message: str) -> None:
@@ -2891,6 +3165,7 @@ class ProjectWindow(QMainWindow):
             return
         st = self._edit_adapter
         if kind == "selection":
+            self._sync_parts_list_selection_from_canvas()
             self._refresh_edit_inspector()
             self.edit_canvas.update()
             return
@@ -2935,6 +3210,9 @@ class ProjectWindow(QMainWindow):
             has = f is not None
             for w in (self.f_label, self.f_kind, self.f_x, self.f_y, self.f_w, self.f_h, self.f_height):
                 w.setEnabled(has)
+            if hasattr(self, "part_fields"):
+                self.part_fields.setVisible(has)
+                self.part_empty_box.setVisible(not has)
             if has:
                 with QSignalBlocker(self.f_label):
                     self.f_label.setText(str(f.get("label", "")))
@@ -2960,7 +3238,10 @@ class ProjectWindow(QMainWindow):
                 if f.get("assigned_from"):
                     extra.append("Linked to another view")
                 member_key = f"{st.view.get('id')}:{f.get('id')}"
-                group = next((g for g in self.project.joint_parts() if member_key in (g.get("member_keys") or [])), None)
+                group = next((
+                    g for g in self.project.joint_parts(include_disabled=True, include_side_only=True, include_side_members=True)
+                    if member_key in (g.get("member_keys") or [])
+                ), None)
                 if group is not None and int(group.get("member_count") or 1) > 1:
                     extra.append(
                         "Seen from top and bottom" if group.get("seen_from_both_sides")
@@ -2975,7 +3256,8 @@ class ProjectWindow(QMainWindow):
                 for ed in (self.f_label, self.f_x, self.f_y, self.f_w, self.f_h, self.f_height):
                     with QSignalBlocker(ed):
                         ed.setText("")
-                self.f_meta.setText("Select a box on the canvas or click + Add part.")
+                self.f_meta.setText("")
+                self._update_part_empty_state()
             self.edit_delete_btn.setEnabled(has)
         else:
             h = st.selected_hole()
@@ -2993,6 +3275,52 @@ class ProjectWindow(QMainWindow):
                         ed.setText("")
                 self.h_meta.setText("Select a hole or click + Add hole.")
             self.edit_delete_btn.setEnabled(has)
+
+    def _update_part_empty_state(self) -> None:
+        if not hasattr(self, "part_empty_title"):
+            return
+        rows = self._selected_part_rows()
+        st = self._edit_adapter
+        cur_vid = str((st.view.get("id") if st is not None else "") or self._edit_view_id or "")
+        role_by_view = {str(v.get("id")): str(v.get("role", "")) for v in self.project.views}
+        if len(rows) >= 2:
+            active = [r for r in rows if not r.get("disabled")]
+            self.part_empty_title.setText(f"{len(rows)} parts selected")
+            self.part_empty_hint.setText(
+                "Click Join to merge them into one part, or click a box on the photo to edit it."
+                if len(active) >= 2 else
+                "Enable the disabled row to join them, or click a box on the photo to edit it."
+            )
+            return
+        if len(rows) == 1:
+            row = rows[0]
+            keys = [str(k) for k in (row.get("member_keys") or [])]
+            in_current = (not cur_vid) or any(k.startswith(cur_vid + ":") for k in keys)
+            if row.get("disabled"):
+                self.part_empty_title.setText("Part disabled")
+                self.part_empty_hint.setText("Enable it to edit its box on the photo.")
+            elif not in_current and keys:
+                role = role_by_view.get(keys[0].split(":", 1)[0], "")
+                self.part_empty_title.setText(f"Part in {role.upper() or 'another'} view")
+                self.part_empty_hint.setText("Double-click its row to switch to that view.")
+            else:
+                local_disabled = False
+                if st is not None and cur_vid:
+                    prefix = cur_vid + ":"
+                    local_ids = {k.split(":", 1)[1] for k in keys if k.startswith(prefix)}
+                    local_disabled = any(
+                        str(f.get("id")) in local_ids and f.get("disabled")
+                        for f in (st.plane_draft or [])
+                    )
+                if local_disabled:
+                    self.part_empty_title.setText("Part disabled in this view")
+                    self.part_empty_hint.setText("Enable it or double-click the row for another view.")
+                else:
+                    self.part_empty_title.setText("Part not shown")
+                    self.part_empty_hint.setText("Double-click its row to switch to a view containing it.")
+            return
+        self.part_empty_title.setText("No part selected")
+        self.part_empty_hint.setText("Click a box on the photo or a row in the list. + Add part creates one.")
 
     def _on_part_edited(self) -> None:
         st = self._edit_adapter

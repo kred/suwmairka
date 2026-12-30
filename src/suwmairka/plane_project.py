@@ -2206,9 +2206,10 @@ class PlaneProject:
                 new_f["confirmed"] = True
             elif moved or height_changed:
                 changed.append((new_f, old_f, moved, height_changed))
+        v["features"] = out
         synced = False
         if sync and changed:
-            parts_all = self.joint_parts(include_disabled=True)
+            parts_all = self.joint_parts(include_disabled=True, include_side_only=True, include_side_members=True)
             for new_f, old_f, _moved, height_changed in changed:
                 if new_f.get("disabled"):
                     continue
@@ -2217,6 +2218,23 @@ class PlaneProject:
                 group_keys = [str(k) for k in (group or {}).get("member_keys") or []]
                 if v["role"] in PLAN_ROLES and own_key not in group_keys:
                     group_keys.append(own_key)
+                if v["role"] in SIDE_ROLES and group is not None and not group.get("has_plan", True):
+                    # Standalone side part (possibly auto-grouped duplicates on
+                    # this view): mirror local box geometry to same-view siblings.
+                    for key in group_keys:
+                        if key == own_key or not key.startswith(view_id + ":"):
+                            continue
+                        other_id = key.split(":", 1)[1]
+                        tf = next((x for x in v["features"] if str(x.get("id")) == other_id), None)
+                        if tf is None or tf.get("disabled"):
+                            continue
+                        for k in ("x_mm", "y_mm", "w_mm", "h_mm"):
+                            tf[k] = new_f.get(k, tf.get(k))
+                        tf["height_mm"] = new_f.get("height_mm", new_f.get("h_mm", tf.get("height_mm")))
+                        if new_f.get("confirmed"):
+                            tf["confirmed"] = True
+                        synced = True
+                    continue
                 old_phys: dict[str, Any] | None = None
                 if v["role"] in PLAN_ROLES:
                     old_mapped = self._plan_physical_box(v, old_f)
@@ -2248,7 +2266,6 @@ class PlaneProject:
                     height_changed=height_changed, source_confirmed=bool(new_f.get("confirmed")),
                 ):
                     synced = True
-        v["features"] = out
         if synced:
             self.project_cutouts()
         self.save()
@@ -2270,8 +2287,7 @@ class PlaneProject:
                 pkey_set = set(pkeys)
                 if links & pkey_set:
                     return part
-                local_ids = {k.split(":", 1)[-1] for k in pkeys}
-                if projected_from and (projected_from == str(part.get("id") or "") or projected_from in local_ids):
+                if projected_from and (projected_from == str(part.get("id") or "") or projected_from in pkey_set):
                     return part
         return None
 
@@ -2416,9 +2432,10 @@ class PlaneProject:
             for tf in tv.get("features") or []:
                 if not isinstance(tf, dict) or tf.get("disabled"):
                     continue
-                if f"{tv['id']}:{tf.get('id')}" == own_key:
+                tf_key = f"{tv['id']}:{tf.get('id')}"
+                if tf_key == own_key:
                     continue
-                if not self._feature_links_to_group(tf, group_key_set, group_ids, local_ids):
+                if tf_key not in group_key_set and not self._feature_links_to_group(tf, group_key_set, group_ids, local_ids):
                     continue
                 if preserve_size:
                     old_x = float(tf.get("x_mm", 0.0))
@@ -2457,7 +2474,7 @@ class PlaneProject:
         if group_keys & {str(k) for k in (feature.get("source_part_keys") or [])}:
             return True
         pf = str(feature.get("projected_from") or "")
-        if pf and (pf in group_ids or pf in local_ids or pf in group_keys):
+        if pf and (pf in group_ids or pf in group_keys):
             return True
         return False
 
@@ -2596,6 +2613,36 @@ class PlaneProject:
         self.manual_joins = remaining + [merged]
         merged_set = set(merged)
         self.manual_splits = [p for p in self.manual_splits if not set(p) <= merged_set]
+        # Explicitly link side-view cutouts in the merged group to its plan
+        # members so projection, dragging and export all treat them as one part.
+        plan_keys: list[str] = []
+        side_entries: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for v in self.views:
+            role = str(v.get("role", ""))
+            for f in v.get("features") or []:
+                if not isinstance(f, dict):
+                    continue
+                key = f"{v['id']}:{f.get('id')}"
+                if key not in merged_set:
+                    continue
+                if role in PLAN_ROLES:
+                    plan_keys.append(key)
+                elif role in SIDE_ROLES:
+                    side_entries.append((v, f))
+        if plan_keys and side_entries:
+            canonical_key = next(
+                (k for k in plan_keys if (self.view(k.split(":", 1)[0]).get("role") == "top")),
+                plan_keys[0],
+            )
+            for sv, sf in side_entries:
+                sources = {str(k) for k in (sf.get("source_part_keys") or []) if str(k)}
+                sources.update(plan_keys)
+                sf["source_part_keys"] = sorted(sources)
+                sf["assigned_from"] = canonical_key
+                sf["projected_from"] = canonical_key
+                sf["confirmed"] = True
+                if not sf.get("wall"):
+                    sf["wall"] = str(sv.get("role", ""))
         self.save()
         return merged
 
@@ -2615,6 +2662,48 @@ class PlaneProject:
                     pairs.append([a, b])
                     existing.add(pair)
         self.manual_splits = pairs
+        # Detach side cutouts that were linked to plan members in this group so
+        # splitting really produces separate parts again.
+        plan_keys_in_split: set[str] = set()
+        plan_refs_in_split: set[str] = set()
+        for key in keys:
+            if ":" not in key:
+                continue
+            vid, fid = key.split(":", 1)
+            try:
+                v = self.view(vid)
+            except KeyError:
+                continue
+            if v.get("role") in PLAN_ROLES:
+                role = str(v.get("role"))
+                plan_keys_in_split.add(key)
+                plan_refs_in_split.update({
+                    key, fid, f"{role}:{fid}", f"{role}:{vid}:{fid}",
+                })
+        for v in self.views:
+            if v.get("role") not in SIDE_ROLES:
+                continue
+            for f in v.get("features") or []:
+                if not isinstance(f, dict):
+                    continue
+                key = f"{v['id']}:{f.get('id')}"
+                if key not in key_set:
+                    continue
+                if str(f.get("assigned_from") or "") in plan_keys_in_split:
+                    f.pop("assigned_from", None)
+                sources = [str(k) for k in (f.get("source_part_keys") or []) if str(k) not in plan_keys_in_split]
+                if sources:
+                    f["source_part_keys"] = sources
+                else:
+                    f.pop("source_part_keys", None)
+                if str(f.get("projected_from") or "") in plan_refs_in_split or str(f.get("projected_from") or "") in plan_keys_in_split:
+                    f.pop("projected_from", None)
+                if (
+                    not any(f.get(k) for k in ("assigned_from", "source_part_keys", "projected_from"))
+                    and str(f.get("source")) == "projected"
+                    and not f.get("confirmed")
+                ):
+                    f["confirmed"] = True
         self.save()
         return keys and pairs
 
@@ -2623,7 +2712,7 @@ class PlaneProject:
     ) -> tuple[list[str], set[str], list[dict[str, Any]], set[str], set[str]]:
         keys = [str(k) for k in dict.fromkeys(member_keys) if str(k)]
         key_set = set(keys)
-        parts = self.joint_parts(include_disabled=True)
+        parts = self.joint_parts(include_disabled=True, include_side_only=True, include_side_members=True)
         groups = [
             p for p in parts
             if key_set & {str(k) for k in (p.get("member_keys") or [])}
@@ -3837,19 +3926,17 @@ class PlaneProject:
         lab = str(f.get("label", "")).lower()
         return str(f.get("kind")) == "connector" or "usb" in lab or "jst" in lab
 
-    def joint_parts(self, *, include_disabled: bool = False) -> list[dict[str, Any]]:
-        """All detected parts from every top/bottom plan view in one physical frame.
+    def joint_parts(
+        self, *, include_disabled: bool = False, include_side_only: bool = False,
+        include_side_members: bool = False,
+    ) -> list[dict[str, Any]]:
+        """All detected parts grouped into physical components in one frame.
 
-        Bottom-view coordinates are mapped through the measured alignment into
-        the top physical frame.  Detections are clustered across views:
-        - duplicate detections from multiple photos of the same plane are merged
-          (best-quality/confirmed box wins);
-        - the same physical component visible from both sides is merged even if
-          one side mislabels it (e.g. bottom view calls a USB-A connector a
-          "Shielded part") — an edge connector footprint dominates a mismatched
-          counterpart box;
-        - distinct double-sided parts with incompatible labels/kinds stay
-          separate.
+        Plan detections are clustered across top/bottom (and repeated photos)
+        as before.  Side-view cutouts are attached to their plan component when
+        linked (projected/assigned/manual); otherwise they remain standalone
+        side parts (included for the editor with ``include_side_only``).  The
+        default keeps plan-backed groups and plan member lists for exports.
         """
         W, D = self.width_mm, self.depth_mm
         mode = self.plan_alignment()
@@ -3879,9 +3966,8 @@ class PlaneProject:
                 g["disabled"] = bool(f.get("disabled"))
                 prefix = f"{role}:{v['id']}:" if role_counts.get(role, 0) > 1 else f"{role}:"
                 g["id"] = f"{prefix}{f.get('id', '')}"
+                g["_view_kind"] = "plan"
                 items.append(g)
-        if not items:
-            return []
         split_pairs = {frozenset(pair) for pair in self.manual_splits if len(pair) >= 2}
 
         def _box(f: dict[str, Any]) -> tuple[float, float, float, float]:
@@ -3922,19 +4008,15 @@ class PlaneProject:
             ca, cb = self._is_connector_feature(a), self._is_connector_feature(b)
             sa, sb = a.get("side"), b.get("side")
             if sa == sb:
-                # Same plane photographed multiple times: overlap is same part.
                 if iou >= 0.28 or (min_ov >= 0.55 and ratio <= 2.2):
                     label_bonus = 0.08 if _label_key(a) == _label_key(b) else 0.0
                     return True, max(iou, min_ov * 0.85) + label_bonus
                 return False, 0.0
-            # Cross-side (top <-> bottom).
             if ca and cb:
                 if iou >= 0.25 or min_ov >= 0.50:
                     return True, max(iou, min_ov * 0.85) + 0.20
                 return False, 0.0
             if ca or cb:
-                # A connector shell seen from the underside is often detected as
-                # a larger generic/shielded blob; merge when the overlap is strong.
                 if iou >= 0.28 or (min_ov >= 0.50 and ratio <= 2.6):
                     return True, max(iou, min_ov * 0.80) + 0.15
                 return False, 0.0
@@ -3963,9 +4045,6 @@ class PlaneProject:
             ri, rj = find(i), find(j)
             if ri != rj:
                 parent[rj] = ri
-        # Manual joins are explicit user links and take precedence over
-        # automatic overlap/label matching (including across top/bottom/side
-        # assignments).  Unknown keys are ignored so stale links are harmless.
         index_by_key = {str(it.get("member_key")): i for i, it in enumerate(items)}
         manual_groups: list[set[str]] = []
         for group in self.manual_joins:
@@ -3978,70 +4057,231 @@ class PlaneProject:
                 ri, rj = find(first), find(index_by_key[k])
                 if ri != rj:
                     parent[rj] = ri
-        groups: dict[int, list[dict[str, Any]]] = {}
+        plan_groups_map: dict[int, list[dict[str, Any]]] = {}
         for i, item in enumerate(items):
-            groups.setdefault(find(i), []).append(item)
+            plan_groups_map.setdefault(find(i), []).append(item)
+        plan_groups: list[list[dict[str, Any]]] = [list(g) for g in plan_groups_map.values()]
+
+        # Side-view features are first-class items too.  Exact duplicates in the
+        # same view (overlapping, compatible labels/kinds) collapse automatically;
+        # linked cutouts attach to a plan part; remaining ones are standalone
+        # side parts shown in the editor list until joined.
+        side_items: list[dict[str, Any]] = []
+        for v in self.views:
+            role = str(v.get("role", ""))
+            if role not in SIDE_ROLES:
+                continue
+            for f in v.get("features") or []:
+                if not isinstance(f, dict):
+                    continue
+                g = dict(f)
+                g["view_id"] = v["id"]
+                g["view_role"] = role
+                g["local_id"] = str(f.get("id", ""))
+                g["member_key"] = f"{v['id']}:{f.get('id', '')}"
+                g["local_rect_mm"] = [
+                    float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0)),
+                    float(f.get("w_mm", 0.0)), float(f.get("h_mm", 0.0)),
+                ]
+                g["disabled"] = bool(f.get("disabled"))
+                g["id"] = f"{role}:{v['id']}:{f.get('id', '')}"
+                g["_view_kind"] = "side"
+                side_items.append(g)
+
+        side_parent = list(range(len(side_items)))
+
+        def side_find(i: int) -> int:
+            while side_parent[i] != i:
+                side_parent[i] = side_parent[side_parent[i]]
+                i = side_parent[i]
+            return i
+
+        for i in range(len(side_items)):
+            for j in range(i + 1, len(side_items)):
+                a, b = side_items[i], side_items[j]
+                if a.get("view_id") != b.get("view_id"):
+                    continue
+                if frozenset((a.get("member_key"), b.get("member_key"))) in split_pairs:
+                    continue
+                iou, min_ov, _inter, ratio = _overlap(a, b)
+                if not (iou >= 0.28 or (min_ov >= 0.55 and ratio <= 2.2)):
+                    continue
+                if not _kinds_compatible(a, b):
+                    continue
+                ri, rj = side_find(i), side_find(j)
+                if ri != rj:
+                    side_parent[rj] = ri
+        side_map: dict[int, list[dict[str, Any]]] = {}
+        for i, item in enumerate(side_items):
+            side_map.setdefault(side_find(i), []).append(item)
+        side_groups = [list(g) for g in side_map.values()]
+
+        def _side_links_plan_group(side: dict[str, Any], pgroup: Sequence[dict[str, Any]]) -> bool:
+            side_key = str(side.get("member_key") or "")
+            for m in pgroup:
+                if frozenset((side_key, str(m.get("member_key") or ""))) in split_pairs:
+                    return False
+            keys = {str(m.get("member_key")) for m in pgroup}
+            ids = {str(m.get("id") or "") for m in pgroup}
+            links = {str(side.get("assigned_from") or "")}
+            links.update(str(k) for k in (side.get("source_part_keys") or []))
+            links.discard("")
+            if links & keys:
+                return True
+            pf = str(side.get("projected_from") or "")
+            return bool(pf and (pf in ids or pf in keys))
+
+        standalone_side: list[list[dict[str, Any]]] = []
+        for sgroup in side_groups:
+            target = None
+            for sg in sgroup:
+                for pg in plan_groups:
+                    if _side_links_plan_group(sg, pg):
+                        target = pg
+                        break
+                if target is not None:
+                    break
+            if target is not None:
+                target.extend(sgroup)
+            else:
+                standalone_side.append(sgroup)
+        all_groups = plan_groups + standalone_side
+        # Manual joins may connect side parts to plan parts (or side-only groups).
+        key_to_gidx: dict[str, int] = {}
+        for gi, group in enumerate(all_groups):
+            for m in group:
+                key_to_gidx[str(m.get("member_key"))] = gi
+        gparent = list(range(len(all_groups)))
+
+        def gfind(i: int) -> int:
+            while gparent[i] != i:
+                gparent[i] = gparent[gparent[i]]
+                i = gparent[i]
+            return i
+
+        for join in self.manual_joins:
+            idxs = []
+            for k in join:
+                gi = key_to_gidx.get(str(k))
+                if gi is not None:
+                    idxs.append(gfind(gi))
+            idxs = list(dict.fromkeys(idxs))
+            for gi in idxs[1:]:
+                gparent[gi] = idxs[0]
+        final_groups_map: dict[int, list[dict[str, Any]]] = {}
+        for gi, group in enumerate(all_groups):
+            final_groups_map.setdefault(gfind(gi), []).extend(group)
+        final_groups = list(final_groups_map.values())
+        manual_sets = [set(g) for g in self.manual_joins if len(g) >= 2]
+        role_order = {r: i for i, r in enumerate(("top", "bottom", "front", "right", "back", "left"))}
+
+        def _rep_key(m: dict[str, Any]) -> tuple:
+            view = None
+            try:
+                view = self.view(str(m.get("view_id")))
+            except KeyError:
+                pass
+            return (
+                1 if m.get("confirmed") else 0,
+                (1 if self._is_connector_feature(m) else 0) if has_conn else 0,
+                1 if m.get("side") == "top" else 0,
+                round(float(m.get("confidence", 0.0) or 0.0), 3),
+                round(self._view_quality_score(view), 3),
+            )
 
         merged_parts: list[dict[str, Any]] = []
-        for group in groups.values():
-            has_conn = any(self._is_connector_feature(m) for m in group)
-
-            def _rep_key(m: dict[str, Any]) -> tuple:
-                view = None
-                try:
-                    view = self.view(str(m.get("view_id")))
-                except KeyError:
-                    pass
-                return (
-                    1 if m.get("confirmed") else 0,
-                    (1 if self._is_connector_feature(m) else 0) if has_conn else 0,
-                    1 if m.get("side") == "top" else 0,
-                    round(float(m.get("confidence", 0.0) or 0.0), 3),
-                    round(self._view_quality_score(view), 3),
+        side_only_parts: list[dict[str, Any]] = []
+        for group in final_groups:
+            plan_members = [m for m in group if m.get("_view_kind") != "side"]
+            side_members = [m for m in group if m.get("_view_kind") == "side"]
+            if not plan_members:
+                if not include_side_only or not side_members:
+                    continue
+                ordered_side = sorted(
+                    side_members,
+                    key=lambda m: (
+                        1 if m.get("confirmed") else 0,
+                        1 if str(m.get("source", "")) in ("assigned", "manual") else 0,
+                        round(float(m.get("confidence", 0.0) or 0.0), 3),
+                        -role_order.get(str(m.get("view_role", "")), 9),
+                        str(m.get("local_id", "")),
+                    ),
+                    reverse=True,
                 )
-
-            ordered = sorted(group, key=_rep_key, reverse=True)
+                rep = dict(ordered_side[0])
+                rep.pop("_view_kind", None)
+                rep["id"] = f"{rep.get('view_role')}:{rep.get('view_id')}:{rep.get('local_id')}"
+                rep["side"] = str(rep.get("view_role") or "")
+                rep["primary_role"] = str(rep.get("view_role") or "")
+                rep["has_plan"] = False
+                rep["seen_from_both_sides"] = False
+                rep["disabled"] = all(bool(m.get("disabled")) for m in ordered_side)
+                rep["seen_in_views"] = sorted({str(m.get("view_id")) for m in ordered_side})
+                rep["paired_side_ids"] = [m.get("id") for m in ordered_side[1:]]
+                keys_side = [str(m.get("member_key")) for m in ordered_side if m.get("member_key")]
+                rep["member_count"] = len(keys_side)
+                rep["member_labels"] = sorted({str(m.get("label", "")) for m in ordered_side if m.get("label")})
+                rep["member_keys"] = keys_side
+                rep["member_views"] = sorted({str(m.get("view_id")) for m in ordered_side})
+                rep["manual_joined"] = any(len(set(keys_side) & mg) >= 2 for mg in manual_sets)
+                if include_disabled or not rep.get("disabled"):
+                    side_only_parts.append(rep)
+                continue
+            has_conn = any(self._is_connector_feature(m) for m in plan_members)
+            ordered = sorted(plan_members, key=_rep_key, reverse=True)
             rep = dict(ordered[0])
+            rep.pop("_view_kind", None)
             others = ordered[1:]
             if has_conn:
-                conn_labels = [str(m.get("label", "")) for m in group if self._is_connector_feature(m) and str(m.get("label", ""))]
-                labels_conn = [lab for lab in conn_labels if lab]
-                if labels_conn:
-                    # Pick the most specific connector label (e.g. USB-C / micro-USB
-                    # over plain USB-C), but never a generic non-connector label.
-                    best_label = max(labels_conn, key=len)
-                    rep["label"] = best_label
+                conn_labels = [str(m.get("label", "")) for m in plan_members if self._is_connector_feature(m) and str(m.get("label", ""))]
+                if conn_labels:
+                    rep["label"] = max(conn_labels, key=len)
                 rep["kind"] = "connector"
                 rep["color"] = KIND_COLORS["connector"]
-            rep["seen_from_both_sides"] = len({m.get("side") for m in group}) > 1
-            rep["disabled"] = all(bool(m.get("disabled")) for m in group)
-            rep["seen_in_views"] = sorted({str(m.get("view_id")) for m in group})
+            rep["seen_from_both_sides"] = len({m.get("side") for m in plan_members}) > 1
+            rep["disabled"] = all(bool(m.get("disabled")) for m in plan_members)
+            plan_views_used = sorted({str(m.get("view_id")) for m in ordered})
+            rep["seen_in_views"] = plan_views_used
             rep["paired_side_ids"] = [m["id"] for m in others]
-            rep["member_count"] = len(group)
-            rep["member_labels"] = sorted({str(m.get("label", "")) for m in group if m.get("label")})
-            member_keys = [str(m.get("member_key")) for m in ordered if m.get("member_key")]
-            rep["member_keys"] = member_keys
-            rep["member_views"] = sorted({str(m.get("view_id")) for m in ordered})
-            rep["manual_joined"] = any(len(set(member_keys) & mg) >= 2 for mg in manual_groups)
-            # Side-view features explicitly linked/assigned to this physical part.
-            assigned = []
-            member_set = set(member_keys)
-            for sv in self.views:
-                if sv.get("role") not in SIDE_ROLES:
-                    continue
-                for sf in sv.get("features") or []:
-                    src = str(sf.get("assigned_from") or "")
-                    src_list = sf.get("source_part_keys") or []
-                    if (src and src in member_set) or (src_list and set(src_list) & member_set) or (
-                        sf.get("projected_from") and sf.get("projected_from") == rep.get("id")
-                    ):
-                        assigned.append({"view_id": sv["id"], "role": sv["role"], "feature_id": sf.get("id"), "source": sf.get("source")})
-            if assigned:
-                rep["assigned_side_views"] = assigned
+            plan_keys = [str(m.get("member_key")) for m in ordered if m.get("member_key")]
+            side_ordered = sorted(
+                side_members,
+                key=lambda m: (-role_order.get(str(m.get("view_role", "")), 9), str(m.get("view_id", "")), str(m.get("local_id", ""))),
+            )
+            side_keys = [str(m.get("member_key")) for m in side_ordered if m.get("member_key")]
+            all_keys = plan_keys + side_keys
+            display_keys = all_keys if include_side_members else plan_keys
+            rep["member_count"] = len(display_keys)
+            rep["member_labels"] = sorted({str(m.get("label", "")) for m in (group if include_side_members else plan_members) if m.get("label")})
+            rep["member_keys"] = display_keys
+            rep["member_views"] = (
+                sorted({str(m.get("view_id")) for m in group})
+                if include_side_members else plan_views_used
+            )
+            if include_side_members:
+                rep["seen_in_views"] = sorted({str(m.get("view_id")) for m in group})
+            rep["manual_joined"] = any(len(set(all_keys) & mg) >= 2 for mg in manual_sets)
+            rep["has_plan"] = True
+            rep["primary_role"] = str(rep.get("view_role") or rep.get("side") or "")
+            if side_ordered:
+                rep["assigned_side_views"] = [
+                    {
+                        "view_id": m.get("view_id"), "role": m.get("view_role"),
+                        "feature_id": m.get("local_id"), "source": m.get("source"),
+                    }
+                    for m in side_ordered
+                ]
+                rep["side_member_keys"] = side_keys
             if include_disabled or not rep.get("disabled"):
                 merged_parts.append(rep)
         merged_parts.sort(key=lambda f: (0 if f.get("side") == "top" else 1, float(f.get("y_mm", 0.0)), float(f.get("x_mm", 0.0))))
-        return merged_parts
+        side_only_parts.sort(key=lambda f: (
+            role_order.get(str(f.get("primary_role", "")), 9),
+            str(f.get("view_id", "")),
+            float(f.get("x_mm", 0.0)),
+            str(f.get("id", "")),
+        ))
+        return merged_parts + side_only_parts
 
     def all_connectors(self) -> list[dict[str, Any]]:
         return [f for f in self.joint_parts() if self._is_connector_feature(f)]
@@ -4091,6 +4331,7 @@ class PlaneProject:
         # from the joint top/bottom assembly) so both sides generate wall cutouts.
         conns = [c for c in self.joint_parts() if self._is_connector_feature(c) or any(str(k) in self.part_walls for k in (c.get("member_keys") or []))]
         z_ref = max(0.0, min(self.height_mm, self.board_top_z_mm))
+        split_pairs = {frozenset(pair) for pair in self.manual_splits if len(pair) >= 2}
         for v in self.views:
             role = v["role"]
             if role in PLAN_ROLES:
@@ -4106,9 +4347,10 @@ class PlaneProject:
                 kept.append(f)
 
             def _linked(f: dict[str, Any], c: dict[str, Any]) -> bool:
-                if str(f.get("projected_from") or "") == str(c.get("id") or ""):
-                    return True
                 keys = {str(k) for k in (c.get("member_keys") or [])}
+                pf = str(f.get("projected_from") or "")
+                if pf and (pf == str(c.get("id") or "") or pf in keys):
+                    return True
                 if str(f.get("assigned_from") or "") in keys:
                     return True
                 if keys & {str(k) for k in (f.get("source_part_keys") or [])}:
@@ -4118,6 +4360,15 @@ class PlaneProject:
             projected: list[dict[str, Any]] = []
             for c in conns:
                 if self._wall_for_part(c) != role:
+                    continue
+                c_keys = {str(k) for k in (c.get("member_keys") or [])}
+                if any(
+                    frozenset((f"{v['id']}:{f.get('id')}", ck)) in split_pairs
+                    for f in v.get("features") or [] if isinstance(f, dict)
+                    for ck in c_keys
+                ):
+                    # A cutout explicitly split from this part stays standalone;
+                    # do not silently regenerate another projected copy.
                     continue
                 if any(_linked(f, c) for f in kept if not f.get("disabled")):
                     # Keep an existing manual/confirmed or explicitly assigned
@@ -4465,8 +4716,9 @@ def build_ports_export(project: PlaneProject) -> dict[str, Any]:
             if v["role"] != wall:
                 continue
             for f in v.get("features") or []:
+                pf = str(f.get("projected_from") or "")
                 linked = (
-                    str(f.get("projected_from") or "") == str(c.get("id") or "")
+                    (pf and (pf == str(c.get("id") or "") or pf in member_keys))
                     or str(f.get("assigned_from") or "") in member_keys
                     or bool(member_keys & {str(k) for k in (f.get("source_part_keys") or [])})
                 )
