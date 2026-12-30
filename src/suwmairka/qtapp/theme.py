@@ -250,12 +250,42 @@ QPushButton[variant="outline"] {{
     border: 1px solid #2c6b57;
 }}
 QPushButton[variant="outline"]:hover {{ background-color: #143a33; border-color: #49b58f; }}
+QPushButton[variant="outline"]:disabled {{
+    color: #5c6d84;
+    background-color: #0b1421;
+    border-color: #1e2b3d;
+}}
 QPushButton[variant="ghost"] {{
     color: #cfe1f5;
     background-color: #0e1a2b;
     border: 1px solid #24354d;
 }}
 QPushButton[variant="ghost"]:hover {{ background-color: #15253a; border-color: #3a5170; }}
+QPushButton[variant="ghost"]:disabled {{
+    color: #5c6d84;
+    background-color: #0b1421;
+    border-color: #1e2b3d;
+}}
+QPushButton[role="guideAction"] {{
+    color: {TEXT};
+    background-color: #0e1a2b;
+    border: 1px solid #2e4664;
+    padding: 5px 8px;
+    font-size: 11px;
+    border-radius: 7px;
+}}
+QPushButton[role="guideAction"]:hover {{ background-color: #15253a; border-color: #3f5b7d; }}
+QPushButton[role="guideAction"]:checked {{
+    color: #fde68a;
+    background-color: #31270e;
+    border: 1px solid #8a6a22;
+}}
+QPushButton[role="guideAction"]:checked:hover {{ background-color: #3c3012; border-color: #b08a2f; }}
+QPushButton[role="guideAction"]:disabled {{
+    color: #5c6d84;
+    background-color: #0b1421;
+    border-color: #1e2b3d;
+}}
 QPushButton[variant="link"] {{
     color: #9ff3d0;
     background: transparent;

@@ -135,6 +135,8 @@ def test_connector_boxes_project_to_wall_cutouts_and_exports(tmp_path: Path) -> 
     obj = Path(files["obj"]).read_text()
     assert "g PLANE_top" in obj and "g CONNECTOR_" in obj
     assert (Path(files["project_json"])).is_file()
+    for key, suffix in (("stl", ".stl"), ("threemf", ".3mf"), ("glb", ".glb")):
+        assert Path(files[key]).is_file() and Path(files[key]).suffix == suffix
 
 
 def test_edit_outline_features_and_reload_persistence(tmp_path: Path) -> None:

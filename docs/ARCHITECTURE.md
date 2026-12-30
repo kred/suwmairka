@@ -41,6 +41,8 @@ The resulting image-to-board homography maps photo pixels to millimetres and dri
 - `features.py` detects circular holes using Hough proposals, radial gradient refinement, and interior/backdrop evidence.
 - `planes.py` proposes axis-aligned connector/component boxes from foreground segmentation and optionally merges local-VLM semantic hints onto them.
 - `plane_project.py` extends the model to multiple orthographic views: roles, per-view outlines, shared top/bottom outlines, side-view wall cut-outs, cross-view linked parts, and project exports.
+- `mesh3d.py` builds watertight 3D meshes from the project (PCB slab with mounting holes cut through, extruded component boxes) and writes binary/ASCII STL, 3MF (named coloured objects), and binary glTF (GLB, metres).
+- `axis_guides.py` stores per-view X/Y/Z axis guides, applies scale/offset calibration, and maps guide points between local plane coordinates and the Analyze preview.
 
 ### Desktop application
 
@@ -60,13 +62,14 @@ The desktop path uses no HTTP server, browser engine, or network connection.
 - **Photo pixels:** continuous coordinates with pixel centres at `(col, row)`; EXIF orientation is normalized on load.
 - **SVG:** board frame directly (Y down), page size in millimetres.
 - **DXF:** CAD Y-up, mapped as `y_dxf = H - y_board`.
-- **OBJ:** millimetres, CAD Y-up/Z-up; part boxes extend upward from the board slab.
+- **3D meshes:** millimetres in a right-handed Z-up frame (`X` right, `Y` up, `Z` up) for STL/3MF; GLB applies the standard glTF conversion to metres and Y-up.
+- **OBJ:** millimetres, reference assembly with PCB slab, part boxes, holes, and orthographic plane sheets.
 
 ## Output contract
 
 Single-photo reconstruction writes `report.json` with calibration diagnostics, outline, holes, candidate evidence, part boxes, and warnings, alongside SVG, DXF, OBJ, rectified images, and review previews.
 
-Multi-view project export writes per-plane SVG/DXF files, `ports.json`, `enclosure_project.obj`, `project.json`, and `index.json`. All coordinates in exported CAD files are in millimetres.
+Multi-view project export writes per-plane SVG/DXF files, `ports.json`, `enclosure_project.obj`, `enclosure_project.stl`, `enclosure_project.3mf`, `enclosure_project.glb`, `project.json`, and `index.json`. All coordinates in exported CAD files are in millimetres (GLB stores metres per the glTF specification).
 
 ## Optional local hints
 

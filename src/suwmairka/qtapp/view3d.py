@@ -278,9 +278,6 @@ class Plane3DWidget(QWidget):
         p.setFont(font)
         p.setPen(QColor(MUTED))
         p.drawText(QPointF(12, 32), f"Board {W:g} × {D:g} mm · enclosure height {H:g} mm · {'top' if above else 'bottom'} view")
-        p.drawText(QRectF(8, self.height() - 36, self.width() - 16, 14),
-                   Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
-                   "Board · connectors · parts · holes")
         p.drawText(QRectF(8, self.height() - 18, self.width() - 16, 14),
                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                    "Drag to rotate · scroll to zoom · double-click to reset")

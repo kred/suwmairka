@@ -5,7 +5,7 @@
   3 Outline -> fused detailed top/bottom outline + editable side silhouettes,
                FR4 thickness/dimensions
   4 Parts & holes -> connector/part boxes, projected wall cutouts, PCB holes
-  5 Export  -> 3D/2D check, suggestions, folder of vector files for CAD
+  5 Export  -> 3D/2D preview, summary, folder of CAD and 3D-print files
 
 Uses PlaneProject for processing and BoardCanvas / Plane3DWidget for editing
 and previews.
@@ -45,6 +45,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..axis_guides import (
+    AXIS_COLORS,
+    ROLE_LOCAL_AXES,
+    plane_to_preview_norm,
+    preview_norm_to_plane,
+    reference_length,
+)
 from ..plane_project import OUTLINE_EDIT_MARGIN_MM, PLANE_PAD_MM, PLAN_ROLES, ROLES, SIDE_ROLES, PlaneProject, measure_outline_mm, plane_dims
 from ..planes import ALLOWED_KINDS, OVERHANG_LIMIT_MM
 from .analysis_worker import AnalysisWorker, select_llm_views
@@ -78,6 +85,8 @@ class ProjectWindow(QMainWindow):
         self._outline_view_id: str | None = None
         self._outline_adapter: ViewState | None = None
         self._edit_adapter: ViewState | None = None
+        self._guide_pending_axis: str | None = None
+        self._guide_rows: dict[str, dict[str, Any]] = {}
         self._updating = False
         self.export_result: dict[str, Any] = {}
         self.last_llm_applied: dict[str, Any] | None = None
@@ -317,6 +326,56 @@ class ProjectWindow(QMainWindow):
         rl.addWidget(self.analyze_checklist)
         self.analyze_notes = make_label("", role="tiny", wrap=True)
         rl.addWidget(self.analyze_notes)
+        self.guide_section = QWidget()
+        gsl = QVBoxLayout(self.guide_section)
+        gsl.setContentsMargins(0, 0, 0, 0)
+        gsl.setSpacing(7)
+        gsl.addWidget(make_separator())
+        gsl.addWidget(make_label("Alignment guides", role="cardTitle"))
+        self.guide_hint = make_label("Click two points on the photo; drag endpoints to adjust.", role="tiny", wrap=True)
+        gsl.addWidget(self.guide_hint)
+        self.guide_box = QFrame()
+        self.guide_box.setProperty("box", "guide")
+        gl = QVBoxLayout(self.guide_box)
+        gl.setContentsMargins(9, 9, 9, 9)
+        gl.setSpacing(6)
+        for axis in ("X", "Y", "Z"):
+            row_box = QWidget()
+            row = QHBoxLayout(row_box)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(7)
+            tag = QLabel(axis)
+            tag.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            tag.setFixedSize(22, 22)
+            color = QColor(AXIS_COLORS[axis])
+            tag.setStyleSheet(
+                f"color: {AXIS_COLORS[axis]};"
+                f"background-color: rgba({color.red()}, {color.green()}, {color.blue()}, 38);"
+                f"border: 1px solid rgba({color.red()}, {color.green()}, {color.blue()}, 170);"
+                "border-radius: 6px; font-weight: 700; font-size: 11px;"
+            )
+            tag.setToolTip(f"{axis} axis guide")
+            row.addWidget(tag)
+            btn = make_button("Draw", size="small", checkable=True)
+            btn.setProperty("role", "guideAction")
+            btn.setFixedWidth(64)
+            row.addWidget(btn)
+            length_edit = self._edit("")
+            length_edit.setAlignment(Qt.AlignmentFlag.AlignRight)
+            length_edit.setPlaceholderText("auto")
+            row.addWidget(length_edit, 1)
+            clear = make_button("×", variant="ghost", size="icon")
+            row.addWidget(clear)
+            gl.addWidget(row_box)
+            self._guide_rows[axis] = {
+                "row": row, "box": row_box, "tag": tag, "btn": btn,
+                "length": length_edit, "clear": clear,
+            }
+            btn.clicked.connect(lambda _c=False, ax=axis: self._on_guide_draw(ax))
+            length_edit.editingFinished.connect(lambda ax=axis: self._on_guide_length_changed(ax))
+            clear.clicked.connect(lambda _c=False, ax=axis: self._on_guide_clear(ax))
+        gsl.addWidget(self.guide_box)
+        rl.addWidget(self.guide_section)
         rl.addStretch(1)
         lay.addWidget(right)
         return page
@@ -618,21 +677,22 @@ class ProjectWindow(QMainWindow):
         rl = QVBoxLayout(right)
         rl.setContentsMargins(12, 12, 12, 12)
         rl.setSpacing(8)
-        rl.addWidget(make_label("Review & export", role="cardTitle"))
+        rl.addWidget(make_label("Export summary", role="cardTitle"))
         self.export_checks = make_label("", role="tiny", wrap=True)
         self.export_checks.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         rl.addWidget(self.export_checks)
         self.export_summary = make_label("", role="tiny", wrap=True)
         rl.addWidget(self.export_summary)
         rl.addWidget(make_separator())
-        self.export_primary_btn = make_button("Export vector files…", variant="primary", size="big")
+        self.export_primary_btn = make_button("Export CAD files…", variant="primary", size="big")
         rl.addWidget(self.export_primary_btn)
+        rl.addWidget(make_label("SVG, DXF, STL, 3MF, GLB, OBJ, JSON · mm", role="tiny", wrap=True))
         self.export_status = make_label("", role="tiny", wrap=True)
+        self.export_status.hide()
         rl.addWidget(self.export_status)
         self.open_export_btn = make_button("Open export folder", variant="ghost", size="small")
         self.open_export_btn.hide()
         rl.addWidget(self.open_export_btn)
-        rl.addWidget(make_label("Saves SVG + DXF per view, ports.json, OBJ and project.json (mm).", role="tiny", wrap=True))
         rl.addStretch(1)
         lay.addWidget(right)
         return page
@@ -661,6 +721,8 @@ class ProjectWindow(QMainWindow):
         self.analysis_cancel_btn.clicked.connect(self.cancel_analysis)
         self.cleaned_btn.clicked.connect(lambda: self.set_preview_mode(cleaned=True))
         self.original_btn.clicked.connect(lambda: self.set_preview_mode(cleaned=False))
+        self.analyze_preview.guide_committed.connect(self._on_guide_committed)
+        self.analyze_preview.guide_cancelled.connect(self._on_guide_cancelled)
         self.outline_add_btn.toggled.connect(self._on_outline_add_toggled)
         self.outline_delete_btn.clicked.connect(self._delete_outline_selection)
         self.outline_canvas.changed.connect(self._on_outline_canvas_changed)
@@ -775,7 +837,7 @@ class ProjectWindow(QMainWindow):
 
     def _refresh_guidance(self) -> None:
         # Guidance is shown in one place: the bottom strip on steps 1-4.  On
-        # Review & export (step 5) the panel checklist already includes the
+        # Export (step 5): the panel checklist already includes the
         # same messages, so hide the strip to avoid duplicating them.
         notes = self.project.guidance or []
         lines = []
@@ -792,7 +854,7 @@ class ProjectWindow(QMainWindow):
             btn.setText(("✓ " if i < self.step else "") + STEP_LABELS[i])
             repolish(btn)
         self.back_btn.setVisible(self.step > 0)
-        labels = {0: "Analyze photos →", 1: "Outline →", 2: "Parts & holes →", 3: "Review & export →", 4: "Export vector files…"}
+        labels = {0: "Analyze photos →", 1: "Outline →", 2: "Parts & holes →", 3: "Export →", 4: "Export CAD files…"}
         self.next_btn.setText(labels[self.step])
         self.next_btn.setEnabled(bool(self.project.views) if self.step in (0, 1, 2, 3) else True)
         self.next_btn.setVisible(self.step < 4)
@@ -1465,6 +1527,8 @@ class ProjectWindow(QMainWindow):
         if item is None:
             return
         self._selected_view_id = str(item.data(Qt.ItemDataRole.UserRole))
+        self._guide_pending_axis = None
+        self.analyze_preview.cancel_guide()
         self._refresh_analyze_selection()
 
     def _refresh_analyze_selection(self) -> None:
@@ -1472,8 +1536,10 @@ class ProjectWindow(QMainWindow):
         if v is None:
             self.analyze_title.setText("No photo selected")
             self.analyze_preview.set_source(None)
+            self.analyze_preview.set_guides({}, enabled=False)
             self.analyze_checklist.setText("Import and analyze photos first.")
             self.analyze_notes.setText("")
+            self._refresh_guide_rows(None)
             return
         self.analyze_title.setText(f"{v['role'].upper()} · {v['name']}")
         use_clean = self._preview_cleaned
@@ -1484,7 +1550,8 @@ class ProjectWindow(QMainWindow):
                 path = self.project.oriented_photo_path(v["id"])
             except Exception:
                 path = v.get("photo")
-        self.analyze_preview.set_source(path if path and Path(path).is_file() else v.get("photo"))
+        preview_path = path if path and Path(path).is_file() else v.get("photo")
+        self.analyze_preview.set_source(preview_path)
         with QSignalBlocker(self.cleaned_btn), QSignalBlocker(self.original_btn):
             self.cleaned_btn.setChecked(use_clean)
             self.original_btn.setChecked(not use_clean)
@@ -1529,9 +1596,163 @@ class ProjectWindow(QMainWindow):
         elif isinstance(sa, dict) and sa.get("status") == "no_matching_connectors":
             notes.append("No connectors assigned to this wall yet.")
         self.analyze_notes.setText("\n".join(notes))
+        self._refresh_guide_rows(v, preview_path=preview_path, use_clean=use_clean)
+
+    def _refresh_guide_rows(self, v: dict[str, Any] | None, *, preview_path: str | None = None, use_clean: bool | None = None) -> None:
+        if v is None or str(v.get("role", "")) not in ROLE_LOCAL_AXES:
+            for row in self._guide_rows.values():
+                row["box"].setVisible(False)
+                for w in (row["tag"], row["btn"], row["length"], row["clear"]):
+                    w.setVisible(False)
+            self.guide_section.setVisible(False)
+            self.guide_box.setVisible(False)
+            self.analyze_preview.set_guides({}, enabled=False)
+            return
+        allowed = ROLE_LOCAL_AXES[str(v["role"])]
+        guides = v.get("guides") or {}
+        processed = bool(v.get("processed")) and not self._busy
+        if preview_path is None:
+            preview_path = v.get("photo")
+        preview_ok = bool(preview_path and Path(preview_path).is_file())
+        can_edit = processed and preview_ok
+        local_w, local_h = plane_dims(v["role"], self.project.width_mm, self.project.depth_mm, self.project.height_mm)
+        ref_labels = {"X": "board width", "Y": "board depth", "Z": "board thickness"}
+        for axis, row in self._guide_rows.items():
+            visible = axis in allowed
+            row["box"].setVisible(visible)
+            for w in (row["tag"], row["btn"], row["length"], row["clear"]):
+                w.setVisible(visible)
+            if not visible:
+                continue
+            g = guides.get(axis)
+            pending = self._guide_pending_axis == axis and can_edit
+            row["btn"].setEnabled(can_edit)
+            row["length"].setEnabled(bool(g) and can_edit)
+            row["clear"].setEnabled(bool(g) and can_edit)
+            row["btn"].setChecked(pending)
+            row["btn"].setText("Cancel" if pending else ("Redraw" if g else "Draw"))
+            ref = reference_length(axis, self.project.width_mm, self.project.depth_mm, self.project.board_thickness_mm)
+            row["length"].setPlaceholderText(f"auto {ref:g}")
+            row["length"].setToolTip(
+                f"Exact {axis} length in mm. Leave blank to use {ref_labels[axis]} ({ref:g} mm)."
+            )
+            row["length"].setAccessibleName(f"{axis} guide length in mm")
+            row["btn"].setToolTip(
+                f"Cancel drawing the {axis} guide (Esc)."
+                if pending
+                else f"Redraw the {axis} guide from two points on the photo."
+                if g
+                else f"Draw a {axis} guide: click two points on the photo."
+            )
+            row["clear"].setToolTip(f"Clear the {axis} guide and reset its calibration.")
+            with QSignalBlocker(row["length"]):
+                if g and g.get("length_mm") is not None:
+                    row["length"].setText(f"{float(g['length_mm']):g}")
+                else:
+                    row["length"].setText("")
+        if not processed:
+            self.guide_hint.setText("Available after analysis.")
+        elif not preview_ok:
+            self.guide_hint.setText("Preview image unavailable for this view.")
+        else:
+            self.guide_hint.setText("Click two points on the photo; drag endpoints to adjust.")
+        self.guide_section.setVisible(True)
+        self.guide_box.setVisible(True)
+        use_clean = self._preview_cleaned if use_clean is None else use_clean
+        to_norm = lambda pts, view=v, lw=local_w, lh=local_h, clean=use_clean: plane_to_preview_norm(view, pts, lw, lh, use_clean=clean)
+        from_norm = lambda pts, view=v, lw=local_w, lh=local_h, clean=use_clean: preview_norm_to_plane(view, pts, lw, lh, use_clean=clean)
+        self.analyze_preview.set_guides(guides, to_norm=to_norm, from_norm=from_norm, enabled=can_edit)
+
+    def _on_guide_cancelled(self) -> None:
+        if self._guide_pending_axis is None:
+            return
+        self._guide_pending_axis = None
+        self._refresh_guide_rows(self._current_view())
+
+    def _on_guide_draw(self, axis: str) -> None:
+        v = self._current_view()
+        if v is None or self._busy or str(v.get("role", "")) not in ROLE_LOCAL_AXES:
+            return
+        if self._guide_pending_axis == axis:
+            self._guide_pending_axis = None
+            self.analyze_preview.cancel_guide()
+        else:
+            self._guide_pending_axis = axis
+            self.analyze_preview.begin_guide(axis)
+        self._refresh_guide_rows(v)
+
+    def _on_guide_committed(self, axis: str, p1: list[float], p2: list[float]) -> None:
+        v = self._current_view()
+        if v is None or self._busy:
+            return
+        self._guide_pending_axis = None
+        guides = {k: {"p1": list(g["p1"]), "p2": list(g["p2"]), "length_mm": g.get("length_mm")} for k, g in (v.get("guides") or {}).items()}
+        old = guides.get(axis) or {}
+        guides[axis] = {"p1": [round(float(p1[0]), 4), round(float(p1[1]), 4)], "p2": [round(float(p2[0]), 4), round(float(p2[1]), 4)], "length_mm": old.get("length_mm")}
+        try:
+            self.project.set_view_guides(v["id"], guides)
+        except ValueError as exc:
+            self._set_status(str(exc))
+            self.analyze_preview.cancel_guide()
+            self._refresh_analyze_selection()
+            return
+        self._refresh_analyze_page()
+        self._refresh_guidance()
+        self._set_status(f"{axis} guide applied.")
+
+    def _on_guide_length_changed(self, axis: str) -> None:
+        v = self._current_view()
+        if v is None or self._busy:
+            return
+        row = self._guide_rows.get(axis)
+        if row is None:
+            return
+        g = (v.get("guides") or {}).get(axis)
+        if not g:
+            return
+        text = row["length"].text().strip().replace(",", ".")
+        length: float | None = None
+        if text:
+            try:
+                length = float(text)
+            except ValueError:
+                self._set_status("Guide length must be a number.")
+                self._refresh_analyze_selection()
+                return
+            if not math.isfinite(length) or length <= 0:
+                self._set_status("Guide length must be positive.")
+                self._refresh_analyze_selection()
+                return
+        guides = {k: {"p1": list(val["p1"]), "p2": list(val["p2"]), "length_mm": val.get("length_mm")} for k, val in (v.get("guides") or {}).items()}
+        guides[axis] = {"p1": list(g["p1"]), "p2": list(g["p2"]), "length_mm": length}
+        try:
+            self.project.set_view_guides(v["id"], guides)
+        except ValueError as exc:
+            self._set_status(str(exc))
+            self._refresh_analyze_selection()
+            return
+        self._refresh_analyze_page()
+        self._refresh_guidance()
+
+    def _on_guide_clear(self, axis: str) -> None:
+        v = self._current_view()
+        if v is None or self._busy:
+            return
+        guides = {k: {"p1": list(g["p1"]), "p2": list(g["p2"]), "length_mm": g.get("length_mm")} for k, g in (v.get("guides") or {}).items() if k != axis}
+        try:
+            self.project.set_view_guides(v["id"], guides)
+        except ValueError as exc:
+            self._set_status(str(exc))
+            return
+        self._guide_pending_axis = None
+        self.analyze_preview.cancel_guide()
+        self._refresh_analyze_page()
+        self._refresh_guidance()
 
     def set_preview_mode(self, *, cleaned: bool) -> None:
         self._preview_cleaned = bool(cleaned)
+        self._guide_pending_axis = None
+        self.analyze_preview.cancel_guide()
         self._refresh_analyze_selection()
 
     def apply_role_transform(self) -> None:
@@ -2479,7 +2700,6 @@ class ProjectWindow(QMainWindow):
         checks = [
             ("✓" if top is not None else "!") + f" Top outline: {len(top.get('outline_mm') or []) if top else 0} points",
             ("✓" if both and fused else "•") + (" Bottom outline: shared with Top" if both and fused else (" Add a Bottom photo" if top is not None else " Add a Top photo")),
-            "•" + f" PCB thickness: {self.project.board_thickness_mm:g} mm",
             ("✓" if self.project.top_connectors() else "!") + f" Top connectors: {len(self.project.top_connectors())} (all sides: {len(conns)})",
             ("✓" if parts else "!") + f" Parts: {n_top_parts} top / {n_bot_parts} bottom",
             "•" + f" Holes: {top_holes}",
@@ -2487,9 +2707,10 @@ class ProjectWindow(QMainWindow):
             ("✓" if side_cal else "•") + f" Connector heights: {n_measured} measured" + (f" from {len(side_cal)} side view{'s' if len(side_cal) != 1 else ''}" if side_cal else ""),
         ]
         self.export_checks.setText("\n".join(checks))
+        n_views = len(self.project.views)
         self.export_summary.setText(
-            f"Board {self.project.width_mm:g} × {self.project.depth_mm:g} mm · enclosure height {self.project.height_mm:g} mm · "
-            f"{len(self.project.views)} photo{'s' if len(self.project.views) != 1 else ''} · PCB {self.project.board_thickness_mm:g} mm"
+            f"Board {self.project.width_mm:g} × {self.project.depth_mm:g} mm · PCB {self.project.board_thickness_mm:g} mm\n"
+            f"Enclosure height {self.project.height_mm:g} mm · {n_views} photo{'s' if n_views != 1 else ''}"
         )
         self._refresh_3d()
         self._refresh_export_2d()
@@ -2564,7 +2785,7 @@ class ProjectWindow(QMainWindow):
             self.export_2d.update()
 
     def choose_export_dir(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "Export vector files", str(self.project.dir / "export"))
+        path = QFileDialog.getExistingDirectory(self, "Export CAD files", str(self.project.dir / "export"))
         if path:
             self.export_to(path)
 
@@ -2573,14 +2794,19 @@ class ProjectWindow(QMainWindow):
             files = self.project.export_all(out_dir)
         except Exception as exc:  # noqa: BLE001
             self.export_status.setText(f"Export failed: {exc}")
+            self.export_status.show()
             return {}
         self.export_result = files
         self.project.compute_guidance()
         self.project.save()
         planes = files.get("planes") or {}
         folder = Path(out_dir).name or str(out_dir)
-        self.export_status.setText(f"Exported {len(planes)} views to {folder}.")
+        n_views = len(planes)
+        self.export_status.setText(
+            f"Exported {n_views} view{'s' if n_views != 1 else ''} and 3D models to {folder}."
+        )
         self.export_status.setToolTip(str(out_dir))
+        self.export_status.show()
         self.status_label.setText("")
         self.open_export_btn.show()
         self._refresh_export_page()

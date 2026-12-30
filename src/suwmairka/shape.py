@@ -129,6 +129,63 @@ def point_in_polygon(x_mm: float, y_mm: float, polygon_mm: Sequence[Sequence[flo
     return False
 
 
+def triangulate_polygon_2d(points: Sequence[Sequence[float]]) -> list[tuple[int, int, int]]:
+    """Ear-clip a simple polygon into triangles (handles concave outlines)."""
+    n = len(points)
+    if n < 3:
+        return []
+    idx = list(range(n))
+    area = 0.0
+    for i in range(n):
+        x1, y1 = float(points[i][0]), float(points[i][1])
+        x2, y2 = float(points[(i + 1) % n][0]), float(points[(i + 1) % n][1])
+        area += x1 * y2 - x2 * y1
+    if area < 0:
+        idx.reverse()
+
+    def cross(a: int, b: int, c: int) -> float:
+        ax, ay = float(points[a][0]), float(points[a][1])
+        bx, by = float(points[b][0]), float(points[b][1])
+        cx, cy = float(points[c][0]), float(points[c][1])
+        return (bx - ax) * (cy - by) - (by - ay) * (cx - bx)
+
+    def point_in_tri(p: int, a: int, b: int, c: int) -> bool:
+        px, py = float(points[p][0]), float(points[p][1])
+        for q in (a, b, c):
+            if abs(px - float(points[q][0])) < 1e-9 and abs(py - float(points[q][1])) < 1e-9:
+                return False
+        d1 = cross(a, b, p)
+        d2 = cross(b, c, p)
+        d3 = cross(c, a, p)
+        eps = 1e-9
+        return (d1 > eps and d2 > eps and d3 > eps) or (d1 < -eps and d2 < -eps and d3 < -eps)
+
+    tris: list[tuple[int, int, int]] = []
+    guard = 0
+    while len(idx) > 3 and guard < 4 * n * n:
+        guard += 1
+        ear = False
+        m = len(idx)
+        for k in range(m):
+            i0, i1, i2 = idx[(k - 1) % m], idx[k], idx[(k + 1) % m]
+            if cross(i0, i1, i2) <= 1e-10:
+                continue
+            if any(point_in_tri(j, i0, i1, i2) for j in idx if j not in (i0, i1, i2)):
+                continue
+            tris.append((i0, i1, i2))
+            idx.pop(k)
+            ear = True
+            break
+        if not ear:
+            break
+    if len(idx) == 3:
+        tris.append((idx[0], idx[1], idx[2]))
+    elif len(idx) > 3:
+        for k in range(1, len(idx) - 1):
+            tris.append((idx[0], idx[k], idx[k + 1]))
+    return tris
+
+
 def _solder_mask(image_rgb: np.ndarray) -> np.ndarray:
     rgb = np.asarray(image_rgb, dtype=np.uint8)[..., :3]
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)

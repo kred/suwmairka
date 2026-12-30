@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 from PIL import Image, ImageDraw
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QApplication
 
 from suwmairka.qtapp.project_window import ProjectWindow
@@ -162,10 +163,12 @@ def test_project_flow_outline_fusion_edit_parts_holes_and_export(qapp, tmp_path:
         holes_after = (win.project.top_view().get("board") or {}).get("holes") or []
         assert len(holes_after) == n_holes - 1
 
-        # Step 5: review/export all vector files; top connectors/projection in ports.json.
+        # Step 5: review/export 2D and 3D CAD files; top connectors/projection in ports.json.
         win.go_step(4)
         qapp.processEvents()
         assert win.export_checks.text() and "Top connectors" in win.export_checks.text()
+        assert "PCB" not in win.export_checks.text()
+        assert win.export_summary.text().count("PCB") == 1
         files = win.export_to(tmp_path / "export")
         assert files and set(files["planes"]) == {"top", "bottom", "front"}
         ports = json.loads(Path(files["ports"]).read_text())
@@ -852,6 +855,89 @@ def test_parts_list_disable_enable_and_remove_redundant_components(qapp, tmp_pat
         assert not top["features"] and not bottom["features"]
         assert proj.joint_parts() == []
         assert win.status_label.text()
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_analyze_guidelines_align_view_and_can_be_cleared(qapp, tmp_path: Path) -> None:
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    proj = win.project
+    proj.width_mm, proj.depth_mm, proj.height_mm = 55.0, 18.0, 12.0
+    blank = tmp_path / "blank.png"
+    Image.new("RGB", (440, 144), (40, 120, 80)).save(blank)
+    top = proj.add_photo(blank, role="top")
+    rect = [[2.0, 0.0], [52.0, 0.0], [52.0, 18.0], [2.0, 18.0]]
+    top.update({
+        "processed": True,
+        "status": "ok",
+        "method": "calibrated_plan",
+        "outline_mm": rect,
+        "plane_image": str(blank),
+        "llm_input": str(blank),
+        "image_px": [440, 144],
+        "outline_source": "auto",
+        "shared_outline": False,
+        "metrics": {},
+        "llm_origin_mm": [-20.0, -20.0],
+        "llm_size_mm": [95.0, 58.0],
+        "board": {
+            "corners_px": [[0.0, 0.0], [440.0, 0.0], [440.0, 144.0], [0.0, 144.0]],
+            "outline_kind": "polygon",
+            "outline_mm": rect,
+            "width_mm": 55.0,
+            "height_mm": 18.0,
+            "rectified_px_per_mm": [8.0, 8.0],
+            "holes": [],
+            "hole_candidates": [],
+            "edge_support": [],
+        },
+        "features": [],
+    })
+    view_id = top["id"]
+    proj.save()
+    win._reload_project_from_disk()
+    win.show()
+    qapp.processEvents()
+    try:
+        win.go_step(1)
+        qapp.processEvents()
+        assert win._guide_rows["X"]["tag"].isVisible() and win._guide_rows["Y"]["tag"].isVisible()
+        assert not win._guide_rows["Z"]["tag"].isVisible()
+        assert not win._guide_rows["Z"]["box"].isVisible()
+        assert win._guide_rows["X"]["length"].placeholderText() == "auto 55"
+        assert not win._guide_rows["X"]["length"].isEnabled() and not win._guide_rows["X"]["clear"].isEnabled()
+        win._on_guide_committed("X", [2.0, 9.0], [52.0, 9.0])
+        qapp.processEvents()
+        top = win.project.view(view_id)
+        assert top["outline_measurements"]["width_mm"] == pytest.approx(55.0)
+        assert win._guide_rows["X"]["btn"].text() == "Redraw"
+        assert win._guide_rows["X"]["length"].isEnabled()
+        # Enter a precise caliper length for the guide.
+        win._guide_rows["X"]["length"].setText("22")
+        win._on_guide_length_changed("X")
+        qapp.processEvents()
+        top = win.project.view(view_id)
+        assert top["guides"]["X"]["length_mm"] == pytest.approx(22.0)
+        assert top["guides"]["X"]["p2"][0] - top["guides"]["X"]["p1"][0] == pytest.approx(22.0)
+        # Clear restores the raw geometry.
+        win._on_guide_clear("X")
+        qapp.processEvents()
+        top = win.project.view(view_id)
+        assert top["guides"] == {} and "guide_transform" not in top
+        assert top["outline_measurements"]["width_mm"] == pytest.approx(50.0)
+        # Drawing mode toggles pending state and cancels on Escape via canvas.
+        win._on_guide_draw("X")
+        qapp.processEvents()
+        assert win._guide_pending_axis == "X" and win._guide_rows["X"]["btn"].text() == "Cancel"
+        assert "Cancel" in win._guide_rows["X"]["btn"].toolTip()
+        QApplication.sendEvent(
+            win.analyze_preview,
+            QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier),
+        )
+        qapp.processEvents()
+        assert win._guide_pending_axis is None
+        assert win._guide_rows["X"]["btn"].text() == "Draw"
     finally:
         win.close()
         win.deleteLater()

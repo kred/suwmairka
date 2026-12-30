@@ -22,6 +22,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
+from ..axis_guides import AXIS_COLORS
 from ..planes import OVERHANG_LIMIT_MM
 from .state import HoleDraft, clamp, dist
 from .theme import ACCENT, AMBER, CYAN, DANGER, LINE, MUTED, TEXT
@@ -1401,13 +1402,29 @@ class BoardCanvas(CanvasBase):
 
 
 class PreviewImageWidget(QWidget):
-    """Fit-to-box preview supporting PNG/JPG and SVG proposal output."""
+    """Fit-to-box preview supporting PNG/JPG, SVG, and optional guide overlays."""
+
+    guide_committed = Signal(str, list, list)
+    guide_cancelled = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.source_path: str | None = None
         self._image = QImage()
         self._svg = None
+        self._image_rect = QRectF()
+        self._guides: dict[str, dict] = {}
+        self._guide_frame = None
+        self._guide_to_norm = None
+        self._guide_from_norm = None
+        self._guide_enabled = False
+        self._pending_axis: str | None = None
+        self._pending_p1: list[float] | None = None
+        self._cursor_pos: QPointF | None = None
+        self._drag_axis: str | None = None
+        self._drag_end: int | None = None
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumHeight(250)
         self.setSizePolicy(self.sizePolicy().horizontalPolicy().Expanding, self.sizePolicy().verticalPolicy().Expanding)
 
@@ -1429,8 +1446,258 @@ class PreviewImageWidget(QWidget):
                 self._image = QImage(path)
         self.update()
 
+    def set_guides(self, guides: dict[str, dict] | None, *, to_norm=None, from_norm=None, enabled: bool = True) -> None:
+        self._guides = {str(k): {"p1": list(v["p1"]), "p2": list(v["p2"]), "length_mm": v.get("length_mm")} for k, v in (guides or {}).items() if isinstance(v, dict)}
+        self._guide_to_norm = to_norm
+        self._guide_from_norm = from_norm
+        self._guide_enabled = bool(enabled and to_norm is not None and from_norm is not None)
+        if not self._guide_enabled:
+            self._pending_axis = None
+            self._pending_p1 = None
+            self._drag_axis = None
+            self._drag_end = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        elif self._drag_axis is not None:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif self._pending_axis:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def begin_guide(self, axis: str | None) -> None:
+        if not self._guide_enabled:
+            return
+        axis = str(axis).upper() if axis else None
+        self._pending_axis = axis
+        self._pending_p1 = None
+        self._drag_axis = None
+        self._drag_end = None
+        if axis:
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.setCursor(Qt.CursorShape.CrossCursor if axis else Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def cancel_guide(self) -> None:
+        self._pending_axis = None
+        self._pending_p1 = None
+        self._drag_axis = None
+        self._drag_end = None
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update()
+
     def has_content(self) -> bool:
         return bool(self._svg is not None or not self._image.isNull())
+
+    def _norm_from_pos(self, pos: QPointF) -> tuple[float, float] | None:
+        rect = self._image_rect
+        if rect.width() <= 1 or rect.height() <= 1:
+            return None
+        if not rect.contains(pos):
+            return None
+        return (pos.x() - rect.x()) / rect.width(), (pos.y() - rect.y()) / rect.height()
+
+    def _plane_from_norm(self, norms: list[tuple[float, float]]) -> list[list[float]]:
+        if self._guide_from_norm is None:
+            return []
+        return [list(p) for p in self._guide_from_norm(norms)]
+
+    def _norms_from_plane(self, pts: list[list[float]]) -> list[tuple[float, float]]:
+        if self._guide_to_norm is None:
+            return []
+        return [(float(u), float(v)) for u, v in self._guide_to_norm(pts)]
+
+    def _widget_from_norm(self, norm: tuple[float, float]) -> QPointF | None:
+        rect = self._image_rect
+        if rect.width() <= 1 or rect.height() <= 1:
+            return None
+        return QPointF(rect.x() + norm[0] * rect.width(), rect.y() + norm[1] * rect.height())
+
+    def _endpoint_at(self, pos: QPointF) -> tuple[str, int] | None:
+        best: tuple[float, str, int] | None = None
+        for axis, g in self._guides.items():
+            norms = self._norms_from_plane([g["p1"], g["p2"]])
+            for end, norm in enumerate(norms):
+                wp = self._widget_from_norm(norm)
+                if wp is None:
+                    continue
+                d = math.hypot(wp.x() - pos.x(), wp.y() - pos.y())
+                if d <= 12.0 and (best is None or d < best[0]):
+                    best = (d, axis, end)
+        return None if best is None else (best[1], best[2])
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton or not self._guide_enabled or self._image.isNull():
+            super().mousePressEvent(event)
+            return
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        pos = event.position()
+        norm = self._norm_from_pos(pos)
+        if norm is None:
+            return
+        self._cursor_pos = pos
+        if self._pending_axis:
+            mm = self._plane_from_norm([norm])
+            if not mm:
+                return
+            if self._pending_p1 is None:
+                self._pending_p1 = mm[0]
+            else:
+                axis = self._pending_axis
+                p1 = list(self._pending_p1)
+                p2 = mm[0]
+                self._pending_axis = None
+                self._pending_p1 = None
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self.guide_committed.emit(axis, p1, p2)
+            self.update()
+            event.accept()
+            return
+        hit = self._endpoint_at(pos)
+        if hit is not None:
+            self._drag_axis, self._drag_end = hit
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if not self._guide_enabled:
+            super().mouseMoveEvent(event)
+            return
+        pos = event.position()
+        self._cursor_pos = pos
+        if self._drag_axis and self._drag_end is not None:
+            norm = self._norm_from_pos(pos)
+            if norm is not None:
+                mm = self._plane_from_norm([norm])
+                if mm:
+                    g = self._guides.get(self._drag_axis)
+                    if g is not None:
+                        g["p1" if self._drag_end == 0 else "p2"] = mm[0]
+                        self.update()
+            event.accept()
+            return
+        if self._pending_axis:
+            self.update()
+        else:
+            self.setCursor(Qt.CursorShape.OpenHandCursor if self._endpoint_at(pos) is not None else Qt.CursorShape.ArrowCursor)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._drag_axis and self._drag_end is not None and event.button() == Qt.MouseButton.LeftButton:
+            axis = self._drag_axis
+            self._drag_axis = None
+            self._drag_end = None
+            self.setCursor(Qt.CursorShape.OpenHandCursor if self._endpoint_at(event.position()) is not None else Qt.CursorShape.ArrowCursor)
+            g = self._guides.get(axis)
+            if g is not None:
+                self.guide_committed.emit(axis, list(g["p1"]), list(g["p2"]))
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape and (self._pending_axis or self._drag_axis):
+            self.cancel_guide()
+            self.guide_cancelled.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _paint_guides(self, p: QPainter) -> None:
+        if not self._guides and not self._pending_axis:
+            return
+        image_rect = self._image_rect
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        for axis, g in list(self._guides.items()):
+            norms = self._norms_from_plane([g["p1"], g["p2"]])
+            if len(norms) != 2:
+                continue
+            w0, w1 = self._widget_from_norm(norms[0]), self._widget_from_norm(norms[1])
+            if w0 is None or w1 is None:
+                continue
+            color = QColor(AXIS_COLORS.get(axis, "#f8fafc"))
+            active = self._drag_axis == axis
+            casing = QPen(QColor(7, 16, 28, 190), 5.0 if active else 4.4)
+            casing.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(casing)
+            p.drawLine(w0, w1)
+            line_pen = QPen(color, 2.6 if active else 2.0)
+            line_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(line_pen)
+            p.drawLine(w0, w1)
+            for wp in (w0, w1):
+                p.setPen(QPen(QColor("#07101c"), 2.0))
+                p.setBrush(color)
+                p.drawEllipse(wp, 5.4 if active else 4.6, 5.4 if active else 4.6)
+            length = g.get("length_mm")
+            label = f"{axis} · {float(length):g} mm" if length not in (None, "") else axis
+            font = QFont(self.font())
+            font.setPixelSize(9)
+            font.setBold(True)
+            fm = QFontMetricsF(font)
+            pw, ph = fm.horizontalAdvance(label) + 10.0, 15.0
+            mid = QPointF((w0.x() + w1.x()) / 2.0, (w0.y() + w1.y()) / 2.0)
+            if abs(w1.x() - w0.x()) >= abs(w1.y() - w0.y()):
+                px = mid.x() - pw / 2.0
+                py = mid.y() - ph - 6.0
+                if py < image_rect.top() + 2.0:
+                    py = mid.y() + 6.0
+            else:
+                px = mid.x() + 8.0
+                if px + pw > image_rect.right() - 2.0:
+                    px = mid.x() - pw - 8.0
+                py = mid.y() - ph / 2.0
+            px = max(image_rect.left() + 2.0, min(px, image_rect.right() - pw - 2.0))
+            py = max(image_rect.top() + 2.0, min(py, image_rect.bottom() - ph - 2.0))
+            pill = QRectF(px, py, pw, ph)
+            p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 150), 1.0))
+            p.setBrush(QColor(7, 16, 28, 235))
+            p.drawRoundedRect(pill, 4.5, 4.5)
+            p.setPen(color)
+            p.setFont(font)
+            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, label)
+        if self._pending_axis and self._pending_p1 is not None:
+            norms = self._norms_from_plane([self._pending_p1])
+            w0 = self._widget_from_norm(norms[0]) if norms else None
+            if w0 is not None:
+                color = QColor(AXIS_COLORS.get(self._pending_axis, "#f8fafc"))
+                if self._cursor_pos is not None:
+                    casing = QPen(QColor(7, 16, 28, 180), 4.2, Qt.PenStyle.DashLine)
+                    casing.setDashPattern([4.0, 4.0])
+                    p.setPen(casing)
+                    p.drawLine(w0, self._cursor_pos)
+                    pen = QPen(color, 2.0, Qt.PenStyle.DashLine)
+                    pen.setDashPattern([4.0, 4.0])
+                    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                    p.setPen(pen)
+                    p.drawLine(w0, self._cursor_pos)
+                p.setPen(QPen(QColor("#07101c"), 2.0))
+                p.setBrush(color)
+                p.drawEllipse(w0, 5.2, 5.2)
+        p.restore()
+        if self._pending_axis:
+            color = QColor(AXIS_COLORS.get(self._pending_axis, "#f8fafc"))
+            phase = "second" if self._pending_p1 is not None else "first"
+            text = f"{self._pending_axis} guide · click {phase} point · Esc cancels"
+            font = QFont(self.font())
+            font.setPixelSize(10)
+            font.setBold(True)
+            fm = QFontMetricsF(font)
+            chip = QRectF(image_rect.left() + 8.0, image_rect.top() + 8.0, fm.horizontalAdvance(text) + 28.0, 22.0)
+            p.save()
+            p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 150), 1.0))
+            p.setBrush(QColor(7, 16, 28, 232))
+            p.drawRoundedRect(chip, 6.0, 6.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(color)
+            p.drawEllipse(QPointF(chip.left() + 10.0, chip.center().y()), 3.0, 3.0)
+            p.setPen(QColor("#e8f0fb"))
+            p.setFont(font)
+            p.drawText(chip.adjusted(18.0, 0.0, -6.0, 0.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            p.restore()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -1446,11 +1713,15 @@ class PreviewImageWidget(QWidget):
             if vb.width() <= 0 or vb.height() <= 0:
                 vb = QRectF(0, 0, max(1, self._svg.defaultSize().width()), max(1, self._svg.defaultSize().height()))
             target = self._fit_rect(avail, vb.width(), vb.height())
+            self._image_rect = target
             self._svg.render(p, target)
         elif not self._image.isNull():
             target = self._fit_rect(avail, self._image.width(), self._image.height())
+            self._image_rect = target
             p.drawImage(target, self._image)
+            self._paint_guides(p)
         else:
+            self._image_rect = QRectF()
             p.setPen(QColor(MUTED))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Nothing to preview yet")
         p.end()

@@ -189,6 +189,9 @@ class SmokeRunner:
         planes = out_files.get("planes") or {}
         if "top" not in planes or "bottom" not in planes:
             raise SmokeFailure(f"Export missing plan planes: {sorted(planes)}")
+        for key in ("obj", "stl", "threemf", "glb"):
+            if not Path(out_files.get(key) or "").is_file():
+                raise SmokeFailure(f"Export missing 3D file: {key}")
         ports = json.loads(Path(out_files["ports"]).read_text(encoding="utf-8"))
         project_json = json.loads(Path(out_files["project_json"]).read_text(encoding="utf-8"))
         self.summary["project_flow"] = {
@@ -202,6 +205,7 @@ class SmokeRunner:
             "thickness_measured_mm": win.project.thickness_measured_mm,
             "ports": len(ports.get("ports") or []),
             "export_planes": sorted(planes),
+            "export_3d": ["stl", "3mf", "glb", "obj"],
             "joint_parts": len(project_json.get("joint_parts") or []),
             "joint_connectors": len(win.project.all_connectors()),
             "scene_parts": len(scene.get("parts") or []),

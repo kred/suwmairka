@@ -13,18 +13,23 @@ The pipeline uses deterministic computer vision (OpenCV, NumPy, SciPy, Pillow) f
 - **Hole detection and refinement** with candidate evidence, review controls, and manual add/edit/delete.
 - **Part and connector boxes** with editable labels, kinds, sizes, heights, and cross-view linking across top, bottom, and side views.
 - **Multi-view projects** for top, bottom, front, back, left, and right photos, including side-view connector cutouts and vertical height calibration.
+- **Alignment guides** on the Analyze preview: draw X/Y/Z axis guides between landmarks to correct scale/offset across views, with optional exact millimetre lengths (blank uses the project board size/thickness).
 - **Editable shared geometry**: drag points and boxes on the padded rectified photo, enter exact millimetre values, join/split/disable/remove linked parts, and adjust board size, thickness, and enclosure height.
 - **3D and 2D validation previews** before export.
-- **CAD exports**: SVG, DXF, OBJ, and project JSON, plus `ports.json` for enclosure wall cut-outs.
+- **CAD exports**: per-view SVG/DXF, `ports.json`, project JSON, plus 3D models matching the 3D preview: **STL** (single printable mesh), **3MF** (separate named/coloured PCB and component objects), **GLB** (named component nodes, PBR colours) and **OBJ**.
 - **Native desktop workflow**: Photos → Analyze → Outline → Parts & holes → Export. No browser engine, local HTTP server, or network calls are used by the app.
 
-| Photos | Outline |
+| Photos | Analyze + alignment guides |
 | --- | --- |
-| ![Photos step](docs/assets/qt-app-flow-photos.jpg) | ![Outline step](docs/assets/qt-app-flow-outline.jpg) |
+| ![Photos step](docs/assets/qt-app-flow-photos.jpg) | ![Analyze step with alignment guides](docs/assets/qt-app-flow-analyze.jpg) |
 
-| Parts & holes | 2D validation / export |
+| Outline | Parts & holes |
 | --- | --- |
-| ![Parts step](docs/assets/qt-app-flow-parts.jpg) | ![2D export preview](docs/assets/qt-app-flow-export-2d.jpg) |
+| ![Outline step](docs/assets/qt-app-flow-outline.jpg) | ![Parts step](docs/assets/qt-app-flow-parts.jpg) |
+
+| 3D export preview | 2D validation preview |
+| --- | --- |
+| ![Export step](docs/assets/qt-app-flow-export.jpg) | ![2D export preview](docs/assets/qt-app-flow-export-2d.jpg) |
 
 ## Requirements
 
@@ -120,13 +125,24 @@ print(rec.board.width_mm, rec.board.height_mm)
 
 ### Multi-view project export
 
-`Export vector files…` writes:
+`Export CAD files…` writes:
 
 - `planes/<role>_<id>.svg` and `.dxf` — outline, connectors/cut-outs, features, holes, and labels per view.
 - `ports.json` — connector positions, heights, enclosure walls, and wall cut-outs.
-- `enclosure_project.obj` — PCB/plane sheets, connector volumes, and mounting holes.
+- `enclosure_project.stl` — binary STL mesh (combined PCB slab with mounting holes cut out, plus extruded top/bottom parts).
+- `enclosure_project.3mf` — 3D Manufacturing Format package with separate named, coloured objects for the PCB and every component.
+- `enclosure_project.glb` — binary glTF 2.0 scene with separate named nodes/materials; stored in metres per glTF convention.
+- `enclosure_project.obj` — reference assembly: PCB slab, extruded parts, holes, and plane sheets.
 - `project.json` — editable project model used by the desktop app.
 - `index.json` — summary of exported files.
+
+## Alignment guides
+
+The Analyze step can refine each view against visible landmarks when automatic cross-view alignment is slightly off:
+
+- Select a view and choose **Draw** for an available axis (`X`/`Y` in plan views, `X`/`Z` in front/back, `Y`/`Z` in left/right), then click two landmarks on the preview.
+- Drag either endpoint to refine it. The optional length field applies an exact millimetre measurement; leave it blank to use the project board width/depth/thickness reference.
+- Guides scale and offset the view along that axis while preserving edits; the × button removes that guide and resets its calibration. Guide state is saved in `project.json`.
 
 ## Optional local AI hints
 
@@ -181,6 +197,8 @@ src/suwmairka/
   imaging.py        enhancement, edge maps, proof artifacts
   features.py       hole detection and candidate evidence
   planes.py         part-box detection and hint merging
+  mesh3d.py         3D scene meshes + STL, 3MF and GLB writers
+  axis_guides.py    alignment-guide calibration and preview mapping
   plane_project.py  multi-view project model, editing, and exports
   pipeline.py       single-photo reconstruction pipeline
   export.py         SVG, DXF, OBJ, and preview rendering

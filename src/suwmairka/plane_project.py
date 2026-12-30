@@ -34,9 +34,19 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from .geometry import image_to_board, image_to_board_homography, solve_board_dimensions
+from .axis_guides import (
+    apply_affine,
+    axis_scale_translation,
+    compute_guide_correction,
+    is_identity,
+    transform_guides,
+    validate_guides,
+    view_guide_matrix,
+)
+from .geometry import apply_homography, image_to_board, image_to_board_homography, solve_board_dimensions
 from .imaging import enhance_board_image
 from .models import Measurement
+from .mesh3d import build_project_meshes, export_3mf, export_glb, export_stl
 from .outline import BoardDetectionError, detect_board_quad
 from .pipeline import load_image_rgb, reconstruct
 from .planes import KIND_COLORS, OVERHANG_LIMIT_MM, detect_planes, merge_plane_hints, validate_plane_layout
@@ -46,6 +56,7 @@ from .shape import (
     _solder_mask,
     detect_board_polygon,
     normalize_outline_mm,
+    triangulate_polygon_2d,
     polygon_is_simple,
     polygon_signed_area,
     transform_plan_boxes,
@@ -1324,7 +1335,10 @@ class PlaneProject:
                         },
                     }
                 )
-                self._store_outline_measurements(v, outline)
+                guide_T = view_guide_matrix(v)
+                if not is_identity(guide_T):
+                    self._transform_view_by_matrix(v, guide_T)
+                self._store_outline_measurements(v, v["outline_mm"])
                 return
             except (BoardDetectionError, ValueError) as exc:
                 # Keep a failed top/bottom view explicit instead of silently
@@ -1368,7 +1382,10 @@ class PlaneProject:
                 "metrics": {"confidence": result["confidence"], "method": result["method"], "llm_bbox_used": result.get("llm_bbox_used", False)},
             }
         )
-        self._store_outline_measurements(v, result["outline_mm"])
+        guide_T = view_guide_matrix(v)
+        if not is_identity(guide_T):
+            self._transform_view_by_matrix(v, guide_T)
+        self._store_outline_measurements(v, v["outline_mm"])
 
     def analyze_side_views(self) -> list[dict[str, Any]]:
         """Measure connector z heights from calibrated edge-on side photos.
@@ -1414,6 +1431,9 @@ class PlaneProject:
             bw, bh = prof["bw"], prof["bh"]
             lw, lh = plane_dims(role, self.width_mm, self.depth_mm, self.height_mm)
             scale = float(bw) / max(1e-6, lw)
+            g_sx, g_tx, g_sy, g_ty = axis_scale_translation(v)
+            g_sx = abs(g_sx) if abs(g_sx) > 1e-6 else 1.0
+            g_sy = abs(g_sy) if abs(g_sy) > 1e-6 else 1.0
             wall_conns = [c for c in connectors if self._wall_for_part(c) == role]
             all_intervals = [self._wall_interval_for_box(c, role, self.width_mm, self.depth_mm)[:2] for c in connectors]
             # Choose direct vs mirrored wall coordinate direction by template match.
@@ -1423,7 +1443,8 @@ class PlaneProject:
             mirrored = bool(mirrored_score > direct_score + 1e-6)
 
             def u_to_px(u_mm: float) -> float:
-                t = (lw - float(u_mm)) / max(1e-6, lw) if mirrored else float(u_mm) / max(1e-6, lw)
+                raw_u = (float(u_mm) - g_tx) / max(1e-9, g_sx)
+                t = (lw - raw_u) / max(1e-6, lw) if mirrored else raw_u / max(1e-6, lw)
                 return x0 + t * bw
 
             mask = prof["mask"] > 0
@@ -1444,7 +1465,7 @@ class PlaneProject:
                 max_row_ext = float(row_ext.max())
                 if max_row_ext > 0:
                     peak_i = int(np.argmax(row_ext))
-                    expected_t_px = max(2.0, float(self.board_thickness_mm) * max(scale, 1e-6))
+                    expected_t_px = max(2.0, (float(self.board_thickness_mm) / g_sy) * max(scale, 1e-6))
                     best_band: tuple[float, int, int, int] | None = None
                     for th in (0.84, 0.88, 0.90, 0.92, 0.94, 0.96, 0.98):
                         idx_band = np.where(row_ext >= th * max_row_ext)[0]
@@ -1469,8 +1490,8 @@ class PlaneProject:
             # Refine scale from the measured slab thickness when it lies in a
             # plausible ratio to the nominal PCB thickness (reduces error from
             # silhouette bbox endpoints, which can miss reflective connector ends).
-            if slab_t_px > 0 and self.board_thickness_mm > 0:
-                refined = slab_t_px / float(self.board_thickness_mm)
+            if slab_t_px > 0 and self.board_thickness_mm > 0 and "Z" not in (v.get("guides") or {}):
+                refined = slab_t_px / max(1e-9, float(self.board_thickness_mm) / g_sy)
                 if 0.55 * scale <= refined <= 1.6 * scale:
                     scale = float(refined)
                     scale_consistency = scale / max(1e-6, scale_bbox)
@@ -1499,7 +1520,7 @@ class PlaneProject:
                 height_px = max(0.0, bot_px - top_px)
                 if height_px < 3.0:
                     continue
-                total_h = height_px / max(1e-6, scale)
+                total_h = height_px / max(1e-6, scale) * g_sy
                 conn_side = str(c.get("side", "top"))
                 height_use = None
                 above_top = None
@@ -1507,12 +1528,12 @@ class PlaneProject:
                     if conn_side == "bottom":
                         below_px = max(0.0, bot_px - float(slab_bottom))
                         if below_px >= 2.0:
-                            height_use = below_px / max(1e-6, scale)
+                            height_use = below_px / max(1e-6, scale) * g_sy
                             above_top = -float(height_use)
                     else:
                         above_px = max(0.0, float(slab_top) - top_px)
                         if above_px >= 2.0:
-                            height_use = above_px / max(1e-6, scale)
+                            height_use = above_px / max(1e-6, scale) * g_sy
                             above_top = float(height_use)
                 if height_use is None:
                     # Without a visible slab baseline the raw column span includes
@@ -1549,7 +1570,7 @@ class PlaneProject:
                 segments.append(seg)
                 for key in seg["member_keys"]:
                     per_feature.setdefault(key, []).append({**seg, "view_id": v["id"]})
-            slab_thickness_mm = (slab_t_px / scale_bbox) if slab_t_px > 0 and scale_bbox > 0 else None
+            slab_thickness_mm = (slab_t_px / scale_bbox * g_sy) if slab_t_px > 0 and scale_bbox > 0 else None
             if slab_thickness_mm is not None and 0.2 <= slab_thickness_mm <= 5.0:
                 thickness_values.append({"view_id": v["id"], "wall": role, "thickness_mm": round(slab_thickness_mm, 3), "confidence": 0.5})
             analysis = {
@@ -1558,6 +1579,7 @@ class PlaneProject:
                 "bbox_px": [int(x0), int(y0), int(x1), int(y1)],
                 "wall_mm": round(lw, 3),
                 "px_per_mm": round(scale, 3),
+                "guide_scale": [round(g_sx, 4), round(g_sy, 4)],
                 "scale_source": "silhouette_bbox",
                 "u_mirrored": mirrored,
                 "slab_rows_px": [round(float(slab_top), 1), round(float(slab_bottom), 1)] if slab_top is not None else None,
@@ -1644,6 +1666,109 @@ class PlaneProject:
         self.compute_guidance()
         self.save()
 
+    def _warp_view_image(self, view: dict[str, Any], key: str, origin: Sequence[float], size: Sequence[float], C: np.ndarray) -> None:
+        path = view.get(key)
+        if not path or not Path(path).is_file():
+            return
+        try:
+            img = np.asarray(Image.open(path).convert("RGB"), dtype=np.uint8)
+        except OSError:
+            return
+        h, w = img.shape[:2]
+        ox, oy = float(origin[0]), float(origin[1])
+        sw, sh = max(1e-9, float(size[0])), max(1e-9, float(size[1]))
+        S = np.array([[w / sw, 0.0, -ox * w / sw], [0.0, h / sh, -oy * h / sh], [0.0, 0.0, 1.0]], dtype=np.float64)
+        M = S @ C @ np.linalg.inv(S)
+        warped = cv2.warpPerspective(
+            img, M, (w, h), flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=(238, 238, 234),
+        )
+        Image.fromarray(warped).save(path)
+
+    def _transform_view_by_matrix(self, view: dict[str, Any], C: np.ndarray) -> None:
+        """Apply a local-plane correction to the processed view outputs."""
+        if is_identity(C):
+            return
+        role = str(view.get("role", ""))
+        local_w, local_h = plane_dims(role, self.width_mm, self.depth_mm, self.height_mm)
+        self._warp_view_image(view, "plane_image", (0.0, 0.0), (local_w, local_h), C)
+        if view.get("padded_plane_image"):
+            origin = view.get("padded_origin_mm") or [0.0, 0.0]
+            size = view.get("padded_size_mm") or [local_w, local_h]
+            self._warp_view_image(view, "padded_plane_image", origin, size, C)
+        if view.get("outline_mm"):
+            mapped = apply_affine(C, view["outline_mm"])
+            view["outline_mm"] = normalize_polygon_mm(mapped, local_w, local_h, margin_mm=OUTLINE_EDIT_MARGIN_MM)
+        sx, tx = float(C[0, 0]), float(C[0, 2])
+        sy, ty = float(C[1, 1]), float(C[1, 2])
+        if role in PLAN_ROLES:
+            for f in view.get("features") or []:
+                if not isinstance(f, dict):
+                    continue
+                try:
+                    f["x_mm"] = round(float(f.get("x_mm", 0.0)) * sx + tx, 4)
+                    f["y_mm"] = round(float(f.get("y_mm", 0.0)) * sy + ty, 4)
+                    f["w_mm"] = round(abs(float(f.get("w_mm", 0.0))) * abs(sx), 4)
+                    f["h_mm"] = round(abs(float(f.get("h_mm", 0.0))) * abs(sy), 4)
+                except (TypeError, ValueError):
+                    continue
+            board = view.get("board")
+            if isinstance(board, dict):
+                board["outline_mm"] = view.get("outline_mm") or []
+                dia_scale = math.sqrt(max(1e-9, abs(sx * sy)))
+                for key in ("holes", "hole_candidates"):
+                    for item in board.get(key) or []:
+                        if not isinstance(item, dict) or "x_mm" not in item or "y_mm" not in item:
+                            continue
+                        try:
+                            item["x_mm"] = round(float(item["x_mm"]) * sx + tx, 4)
+                            item["y_mm"] = round(float(item["y_mm"]) * sy + ty, 4)
+                            if "diameter_mm" in item:
+                                item["diameter_mm"] = round(float(item["diameter_mm"]) * dia_scale, 4)
+                        except (TypeError, ValueError):
+                            continue
+                corners = board.get("corners_px") or []
+                if len(corners) == 4:
+                    H_old = image_to_board_homography(np.asarray(corners, dtype=np.float64), self.width_mm, self.depth_mm)
+                    H_new = C @ H_old
+                    frame = np.array([[0.0, 0.0], [self.width_mm, 0.0], [self.width_mm, self.depth_mm], [0.0, self.depth_mm]], dtype=np.float64)
+                    new_corners = apply_homography(np.linalg.inv(H_new), frame)
+                    board["corners_px"] = [[float(x), float(y)] for x, y in new_corners]
+        self._store_outline_measurements(view, view.get("outline_mm") or [])
+
+    def set_view_guides(self, view_id: str, guides: Mapping[str, Mapping[str, Any]] | None) -> dict[str, Any]:
+        """Set axis guides on a view and apply the resulting scale/offset calibration."""
+        v = self.view(view_id)
+        role = str(v.get("role", ""))
+        if role not in ROLES:
+            raise ValueError("Assign a view role before placing guides")
+        cleaned = validate_guides(guides, role)
+        T_old = view_guide_matrix(v)
+        C = compute_guide_correction(
+            cleaned, role,
+            width_mm=self.width_mm, depth_mm=self.depth_mm,
+            height_mm=self.height_mm, thickness_mm=self.board_thickness_mm,
+            current=T_old,
+        )
+        new_guides = transform_guides(cleaned, C) if cleaned else {}
+        if not is_identity(C):
+            self._transform_view_by_matrix(v, C)
+        v["guides"] = new_guides
+        T_new = C @ T_old
+        if is_identity(T_new):
+            v.pop("guide_transform", None)
+        else:
+            v["guide_transform"] = [[round(float(x), 8) for x in row] for row in T_new]
+        self._build_llm_inputs()
+        self.analyze_side_views()
+        self.project_cutouts()
+        self.compute_guidance()
+        self.save()
+        return v
+
+    def clear_view_guides(self, view_id: str) -> dict[str, Any]:
+        return self.set_view_guides(view_id, {})
+
     def apply_view_role_transform(self, view_id: str, role: str, rotation_deg: int, flip_h: bool) -> None:
         """Atomically set manual role + orientation and reprocess once."""
         if role not in ROLES:
@@ -1654,6 +1779,8 @@ class PlaneProject:
         v["rotation_deg"] = int(rotation_deg) % 360
         v["flip_h"] = bool(flip_h)
         v["orientation_source"] = "manual"
+        v["guides"] = {}
+        v.pop("guide_transform", None)
         if role not in PLAN_ROLES:
             v["features"] = [f for f in (v.get("features") or []) if f.get("source") != "projected"]
         self.process_view(view_id, force=True)
@@ -1677,6 +1804,8 @@ class PlaneProject:
             v["flip_h"] = bool(flip_h)
         if rotation_deg is not None or flip_h is not None:
             v["orientation_source"] = "manual"
+            v["guides"] = {}
+            v.pop("guide_transform", None)
         if offset_mm is not None:
             v["offset_mm"] = [round(float(offset_mm[0]), 3), round(float(offset_mm[1]), 3)]
         if scale_fix is not None:
@@ -3774,6 +3903,10 @@ class PlaneProject:
         files["ports"] = str(ports_path)
         obj = export_project_obj(self, out / "enclosure_project.obj")
         files["obj"] = str(obj)
+        meshes = build_project_meshes(self)
+        files["stl"] = str(export_stl(meshes, out / "enclosure_project.stl"))
+        files["threemf"] = str(export_3mf(meshes, out / "enclosure_project.3mf"))
+        files["glb"] = str(export_glb(meshes, out / "enclosure_project.glb"))
         (out / "index.json").write_text(json.dumps(files, indent=2) + "\n", encoding="utf-8")
         return files
 
@@ -4015,61 +4148,6 @@ def build_ports_export(project: PlaneProject) -> dict[str, Any]:
     }
 
 
-def _triangulate_polygon_2d(points: Sequence[Sequence[float]]) -> list[tuple[int, int, int]]:
-    """Ear-clip a simple polygon into triangles (handles concave board outlines)."""
-    n = len(points)
-    if n < 3:
-        return []
-    idx = list(range(n))
-    area = 0.0
-    for i in range(n):
-        x1, y1 = float(points[i][0]), float(points[i][1])
-        x2, y2 = float(points[(i + 1) % n][0]), float(points[(i + 1) % n][1])
-        area += x1 * y2 - x2 * y1
-    if area < 0:
-        idx.reverse()
-
-    def cross(a: int, b: int, c: int) -> float:
-        ax, ay = float(points[a][0]), float(points[a][1])
-        bx, by = float(points[b][0]), float(points[b][1])
-        cx, cy = float(points[c][0]), float(points[c][1])
-        return (bx - ax) * (cy - by) - (by - ay) * (cx - bx)
-
-    def point_in_tri(p: int, a: int, b: int, c: int) -> bool:
-        d1 = cross(a, b, p)
-        d2 = cross(b, c, p)
-        d3 = cross(c, a, p)
-        has_neg = (d1 < -1e-9) or (d2 < -1e-9) or (d3 < -1e-9)
-        has_pos = (d1 > 1e-9) or (d2 > 1e-9) or (d3 > 1e-9)
-        return not (has_neg and has_pos)
-
-    tris: list[tuple[int, int, int]] = []
-    guard = 0
-    while len(idx) > 3 and guard < 4 * n * n:
-        guard += 1
-        ear = False
-        m = len(idx)
-        for k in range(m):
-            i0, i1, i2 = idx[(k - 1) % m], idx[k], idx[(k + 1) % m]
-            if cross(i0, i1, i2) <= 1e-10:
-                continue
-            if any(point_in_tri(j, i0, i1, i2) for j in idx if j not in (i0, i1, i2)):
-                continue
-            tris.append((i0, i1, i2))
-            idx.pop(k)
-            ear = True
-            break
-        if not ear:
-            break
-    if len(idx) == 3:
-        tris.append((idx[0], idx[1], idx[2]))
-    elif len(idx) > 3:
-        # Fallback fan for degenerate/self-touching input.
-        for k in range(1, len(idx) - 1):
-            tris.append((idx[0], idx[k], idx[k + 1]))
-    return tris
-
-
 def export_project_obj(project: PlaneProject, path: str | Path) -> Path:
     """Write a 3D reference OBJ: PCB slab, extruded parts, holes and plane sheets.
 
@@ -4107,7 +4185,7 @@ def export_project_obj(project: PlaneProject, path: str | Path) -> Path:
         for u, v in pts2:
             x, y, z = map_fn(float(u), float(v))
             idx.append(add_v(x, y, z))
-        for tri in _triangulate_polygon_2d(pts2):
+        for tri in triangulate_polygon_2d(pts2):
             add_face(idx[tri[0]], idx[tri[1]], idx[tri[2]])
 
     def add_box(group: str, x: float, y: float, w: float, h: float, z0: float, z1: float, label: str = "") -> None:
