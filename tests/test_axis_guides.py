@@ -368,3 +368,88 @@ def test_side_processing_stores_content_rect_for_preview_mapping(tmp_path: Path)
         pts = [[27.5, 6.0]]
         norm = plane_to_preview_norm(v, pts, 55.0, 12.0, use_clean=clean)
         assert np.allclose(preview_norm_to_plane(v, norm, 55.0, 12.0, use_clean=clean), pts, atol=0.05)
+
+
+def test_guides_keep_top_bottom_holes_mirrored_and_normalize_old_projects(tmp_path: Path) -> None:
+    proj = _shared_project(tmp_path)
+    proj.update_plan_holes([{"id": "H1", "x_mm": 20.0, "y_mm": 9.0, "diameter_mm": 4.0, "source": "manual"}])
+    proj.set_view_guides("V1", {"X": {"p1": [5.0, 8.0], "p2": [50.0, 8.0], "length_mm": None}})
+    top_h = proj.view("V1")["board"]["holes"][0]
+    bot_h = proj.view("V2")["board"]["holes"][0]
+    assert bot_h["x_mm"] == pytest.approx(55.0 - top_h["x_mm"])
+    assert bot_h["y_mm"] == pytest.approx(top_h["y_mm"])
+    # Calibrating bottom must not move top's canonical hole, but bottom stays mirrored.
+    top_before = dict(top_h)
+    guides = {k: dict(g) for k, g in proj.view("V2")["guides"].items()}
+    guides["X"]["p1"][0] -= 0.7
+    guides["X"]["p2"][0] += 0.4
+    proj.set_view_guides("V2", guides)
+    top_h = proj.view("V1")["board"]["holes"][0]
+    bot_h = proj.view("V2")["board"]["holes"][0]
+    assert top_h["x_mm"] == pytest.approx(top_before["x_mm"])
+    assert bot_h["x_mm"] == pytest.approx(55.0 - top_h["x_mm"])
+    # Older projects with independently drifted bottom holes are repaired from
+    # top, while a bottom-only hole (missing on top) is preserved and mirrored.
+    proj.view("V2")["board"]["holes"] = [
+        {"id": "H1", "x_mm": 4.0, "y_mm": 1.0, "diameter_mm": 4.0, "source": "manual"},
+        {"id": "H9", "x_mm": 10.0, "y_mm": 3.0, "diameter_mm": 2.5, "source": "manual"},
+    ]
+    assert proj.normalize_plan_holes() is True
+    top_ids = {h["id"]: h for h in proj.view("V1")["board"]["holes"]}
+    bot_ids = {h["id"]: h for h in proj.view("V2")["board"]["holes"]}
+    assert bot_ids["H1"]["x_mm"] == pytest.approx(55.0 - top_h["x_mm"])
+    assert top_ids["H9"]["x_mm"] == pytest.approx(45.0) and bot_ids["H9"]["x_mm"] == pytest.approx(10.0)
+    assert proj.normalize_plan_holes() is False
+
+
+def test_side_view_padded_photo_and_old_project_migration(tmp_path: Path) -> None:
+    from test_side_z import _front_side_image, _manual_top_project
+
+    proj, _ = _manual_top_project(tmp_path)
+    side = tmp_path / "front.png"
+    _front_side_image(side)
+    proj.add_photo(side, role="front")
+    proj.view("V2")["role_source"] = "manual"
+    proj.process_all()
+    v = proj.view("V2")
+    padded = Path(v.get("padded_plane_image") or "")
+    assert padded.is_file()
+    origin = v.get("padded_origin_mm") or []
+    size = v.get("padded_size_mm") or []
+    assert origin[0] < 0 and origin[1] < 0 and size[0] > 55.0 and size[1] > 12.0
+    assert v["llm_origin_mm"][0] == pytest.approx(origin[0], abs=0.01)
+    assert v["llm_size_mm"][0] == pytest.approx(size[0], abs=0.01)
+    assert Image.open(v["llm_input"]).size == Image.open(padded).size
+    # Even a strong guide scale/shift re-renders the padded frame so the whole
+    # transformed outline still lies inside the padded canvas.
+    proj.set_view_guides("V2", {"X": {"p1": [40.0, 6.0], "p2": [60.0, 6.0], "length_mm": 55.0}})
+    v = proj.view("V2")
+    origin = v["padded_origin_mm"]
+    size = v["padded_size_mm"]
+    xs = [p[0] for p in v["outline_mm"]]
+    ys = [p[1] for p in v["outline_mm"]]
+    assert origin[0] <= min(xs) and max(xs) <= origin[0] + size[0]
+    assert origin[1] <= min(ys) and max(ys) <= origin[1] + size[1]
+    for x, y in v["outline_mm"]:
+        u, vv = plane_to_preview_norm(v, [[x, y]], 55.0, 12.0, use_clean=True)[0]
+        assert 0.0 <= u <= 1.0 and 0.0 <= vv <= 1.0
+    # Simulate an older project without the padded side canvas; it is rebuilt
+    # from the oriented source photo + stored guide transform on demand.
+    data = json.loads((proj.dir / "project.json").read_text())
+    for item in data["views"]:
+        if item["id"] == "V2":
+            file_to_remove = proj.dir / item["padded_plane_image"]
+            for key in ("padded_plane_image", "padded_origin_mm", "padded_size_mm", "padded_px_per_mm"):
+                item.pop(key, None)
+    file_to_remove.unlink()
+    old = PlaneProject.from_dict(data, proj.dir)
+    assert old.ensure_all_padded_views() is True
+    migrated = old.view("V2")
+    assert Path(migrated["padded_plane_image"]).is_file()
+    assert migrated["padded_origin_mm"][0] < 0
+    assert (migrated.get("llm_origin_mm") or [0])[0] == pytest.approx(migrated["padded_origin_mm"][0], abs=0.01)
+    # Clean/original mappings round-trip after migration.
+    for clean in (True, False):
+        pts = [[27.5, 6.0]]
+        norm = plane_to_preview_norm(migrated, pts, 55.0, 12.0, use_clean=clean)
+        assert np.allclose(preview_norm_to_plane(migrated, norm, 55.0, 12.0, use_clean=clean), pts, atol=0.05)

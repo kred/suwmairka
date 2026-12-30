@@ -17,6 +17,7 @@ import json
 import math
 import os
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +66,18 @@ from .widgets import ZoomControls, make_button, make_label, make_separator
 STEP_LABELS = ["1 Photos", "2 Analyze", "3 Outline", "4 Parts & holes", "5 Export"]
 
 
+@dataclass
+class _HistoryEntry:
+    label: str
+    state: str
+    files: dict[str, bytes | None] = field(default_factory=dict)
+    coalesce_key: str | None = None
+    stamp: float = 0.0
+
+
+_MAX_HISTORY = 20
+
+
 class ProjectWindow(QMainWindow):
     """Single integrated project workspace (the main application window)."""
 
@@ -81,12 +94,18 @@ class ProjectWindow(QMainWindow):
         self._selected_view_id: str | None = None
         self._preview_cleaned = True
         self._edit_scope = "parts"
+        self._parts_full_photo = True
         self._edit_view_id: str | None = None
         self._outline_view_id: str | None = None
         self._outline_adapter: ViewState | None = None
         self._edit_adapter: ViewState | None = None
         self._guide_pending_axis: str | None = None
         self._guide_rows: dict[str, dict[str, Any]] = {}
+        self._edit_loaded_key: tuple[str, str] | None = None
+        self._undo_stack: list[_HistoryEntry] = []
+        self._redo_stack: list[_HistoryEntry] = []
+        self._undo_pending: dict[str, Any] | None = None
+        self._undo_tx_active = False
         self._updating = False
         self.export_result: dict[str, Any] = {}
         self.last_llm_applied: dict[str, Any] | None = None
@@ -106,6 +125,7 @@ class ProjectWindow(QMainWindow):
         self._reload_project_from_disk()
         self._build_ui()
         self._connect()
+        self._update_history_actions()
         self.go_step(0)
         self._refresh_all()
 
@@ -131,6 +151,16 @@ class ProjectWindow(QMainWindow):
             head.addWidget(btn)
             self.step_buttons.append(btn)
         head.addStretch(1)
+        self._undo_shortcut = QKeySequence(QKeySequence.StandardKey.Undo)
+        self._redo_shortcut = QKeySequence("Ctrl+Shift+Z")
+        self._undo_hint = self._undo_shortcut.toString(QKeySequence.SequenceFormat.NativeText)
+        self._redo_hint = self._redo_shortcut.toString(QKeySequence.SequenceFormat.NativeText)
+        self.undo_btn = make_button("Undo", variant="ghost", size="small", tooltip=f"Undo the last edit · {self._undo_hint}")
+        self.redo_btn = make_button("Redo", variant="ghost", size="small", tooltip=f"Redo the last undone edit · {self._redo_hint}")
+        self.undo_btn.setAccessibleName("Undo")
+        self.redo_btn.setAccessibleName("Redo")
+        head.addWidget(self.undo_btn)
+        head.addWidget(self.redo_btn)
         rl.addLayout(head)
         rl.addWidget(make_separator())
 
@@ -304,12 +334,13 @@ class ProjectWindow(QMainWindow):
         prow = QHBoxLayout()
         self.analyze_title = make_label("", role="sectionTitle")
         prow.addWidget(self.analyze_title, 1)
-        self.cleaned_btn = make_button("Cleaned", variant="outline", size="small")
+        self.cleaned_btn = make_button("Cleaned", variant="ghost", size="small")
         self.original_btn = make_button("Original", variant="ghost", size="small")
-        self.cleaned_btn.setToolTip("Rectified photo used for analysis and guides.")
+        self.cleaned_btn.setToolTip("Rectified photo with margin — used for analysis and guides.")
         self.original_btn.setToolTip("Full original photo with rotation/flip applied.")
         for b in (self.cleaned_btn, self.original_btn):
             b.setCheckable(True)
+            b.setProperty("role", "modeToggle")
             prow.addWidget(b)
         self.analyze_zoom = ZoomControls()
         prow.addWidget(self.analyze_zoom)
@@ -734,6 +765,8 @@ class ProjectWindow(QMainWindow):
         self.outline_add_btn.toggled.connect(self._on_outline_add_toggled)
         self.outline_delete_btn.clicked.connect(self._delete_outline_selection)
         self.outline_canvas.changed.connect(self._on_outline_canvas_changed)
+        self.outline_canvas.edit_started.connect(lambda: self._begin_undo_transaction("Edit outline", backup="outline"))
+        self.outline_canvas.edit_finished.connect(self._end_undo_transaction)
         self.outline_canvas.delete_pressed.connect(self._delete_outline_selection)
         self.outline_canvas.escape_pressed.connect(self._outline_escape)
         self.outline_canvas.view_changed.connect(self.outline_zoom.set_zoom)
@@ -751,6 +784,10 @@ class ProjectWindow(QMainWindow):
         self.edit_delete_btn.clicked.connect(self.delete_edit_selection)
         self.edit_uncut_check.toggled.connect(self._on_uncut_toggled)
         self.edit_canvas.changed.connect(self._on_edit_canvas_changed)
+        self.edit_canvas.edit_started.connect(
+            lambda: self._begin_undo_transaction("Edit component" if self._edit_scope == "parts" else "Edit hole")
+        )
+        self.edit_canvas.edit_finished.connect(self._end_undo_transaction)
         self.edit_canvas.delete_pressed.connect(self.delete_edit_selection)
         self.edit_canvas.hole_added.connect(self._on_hole_added)
         self.edit_canvas.error.connect(self._on_edit_error)
@@ -782,8 +819,22 @@ class ProjectWindow(QMainWindow):
         self.view_bottom_btn.clicked.connect(lambda: self.export_3d.set_view_preset("bottom"))
         self.enclosure_check.toggled.connect(self._on_enclosure_toggled)
         self.export_2d_plane_combo.currentIndexChanged.connect(self._on_export_2d_role)
+        self.undo_btn.clicked.connect(self.undo)
+        self.redo_btn.clicked.connect(self.redo)
         for seq in ("Ctrl+O", "Ctrl+Shift+O"):
             QShortcut(QKeySequence(seq), self, activated=self.choose_photos)
+        undo_sequences = [self._undo_shortcut]
+        ctrl_undo = QKeySequence("Ctrl+Z")
+        if ctrl_undo != self._undo_shortcut:
+            undo_sequences.append(ctrl_undo)
+        for seq in undo_sequences:
+            QShortcut(seq, self, activated=self.undo)
+        redo_sequences = [self._redo_shortcut]
+        std_redo = QKeySequence(QKeySequence.StandardKey.Redo)
+        if std_redo != self._redo_shortcut:
+            redo_sequences.append(std_redo)
+        for seq in redo_sequences:
+            QShortcut(seq, self, activated=self.redo)
         for widget, handler in ((self.photos_list, self.remove_selected_photo), (self.analyze_list, self.remove_selected_analyze_photo)):
             sc = QShortcut(QKeySequence(Qt.Key.Key_Delete), widget)
             sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -803,6 +854,189 @@ class ProjectWindow(QMainWindow):
     # ------------------------------------------------------------ helpers --
     def _set_status(self, text: str) -> None:
         self.status_label.setText(text)
+
+    # ------------------------------------------------------------ history --
+    def _capture_state(self) -> str:
+        return json.dumps(self.project.to_dict(), sort_keys=True, separators=(",", ":"), default=str)
+
+    def _backup_paths(self, mode: str) -> list[str]:
+        if mode == "images":
+            keys = ("plane_image", "padded_plane_image", "llm_input", "clean_image")
+        elif mode == "outline":
+            keys = ("llm_input", "clean_image")
+        else:
+            return []
+        paths: set[str] = set()
+        for v in self.project.views:
+            for key in keys:
+                val = v.get(key)
+                if isinstance(val, str) and val:
+                    paths.add(str(Path(val).resolve()))
+        return sorted(paths)
+
+    @staticmethod
+    def _read_file(path: str) -> bytes | None:
+        try:
+            p = Path(path)
+            return p.read_bytes() if p.is_file() else None
+        except OSError:
+            return None
+
+    def _capture_files(self, paths: list[str]) -> dict[str, bytes | None]:
+        return {path: self._read_file(path) for path in paths}
+
+    def _begin_external_edit(self, backup: str = "none") -> dict[str, Any]:
+        paths = self._backup_paths(backup)
+        return {
+            "mode": backup,
+            "state": self._capture_state(),
+            "paths": paths,
+            "files": self._capture_files(paths),
+        }
+
+    def _commit_external_edit(self, label: str, ctx: dict[str, Any], *, coalesce_key: str | None = None) -> bool:
+        after = self._capture_state()
+        if after == ctx["state"]:
+            return False
+        files: dict[str, bytes | None] = {}
+        current_paths = set(ctx.get("paths") or [])
+        mode = str(ctx.get("mode") or "none")
+        if mode != "none":
+            current_paths.update(self._backup_paths(mode))
+        for path in sorted(current_paths):
+            before = ctx["files"].get(path)
+            now = self._read_file(path)
+            if now != before:
+                files[path] = before
+        self._push_history(label, ctx["state"], files, coalesce_key=coalesce_key)
+        return True
+
+    def _run_undoable(self, label: str, fn, *, backup: str = "none", coalesce_key: str | None = None):
+        ctx = self._begin_external_edit(backup)
+        result = fn()
+        self._commit_external_edit(label, ctx, coalesce_key=coalesce_key)
+        return result
+
+    def _push_history(
+        self, label: str, before_state: str, files: dict[str, bytes | None], *,
+        coalesce_key: str | None = None,
+    ) -> None:
+        now = time.monotonic()
+        if coalesce_key and self._undo_stack and not self._redo_stack:
+            last = self._undo_stack[-1]
+            if last.coalesce_key == coalesce_key and now - last.stamp < 1.2:
+                for path, content in files.items():
+                    last.files.setdefault(path, content)
+                last.stamp = now
+                return
+        self._undo_stack.append(_HistoryEntry(
+            label=label, state=before_state, files=files,
+            coalesce_key=coalesce_key, stamp=now,
+        ))
+        if len(self._undo_stack) > _MAX_HISTORY:
+            self._undo_stack = self._undo_stack[-_MAX_HISTORY:]
+        self._redo_stack.clear()
+        self._update_history_actions()
+
+    def _begin_undo_transaction(self, label: str, *, backup: str = "none") -> None:
+        if self._undo_tx_active:
+            return
+        self._undo_tx_active = True
+        if self._busy:
+            self._undo_pending = None
+            return
+        self._undo_pending = {"label": label, **self._begin_external_edit(backup)}
+
+    def _commit_undo_transaction(self) -> None:
+        pending = self._undo_pending
+        if not pending:
+            return
+        self._undo_pending = None
+        self._commit_external_edit(str(pending["label"]), pending)
+
+    def _end_undo_transaction(self) -> None:
+        self._undo_pending = None
+        self._undo_tx_active = False
+
+    def _restore_history_entry(self, entry: _HistoryEntry) -> None:
+        try:
+            data = json.loads(entry.state)
+            restored = PlaneProject.from_dict(data, self.project.dir)
+        except (json.JSONDecodeError, ValueError, TypeError, KeyError):
+            return
+        for path, content in entry.files.items():
+            p = Path(path)
+            try:
+                if content is None:
+                    p.unlink(missing_ok=True)
+                else:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(content)
+            except OSError:
+                pass
+        self.project = restored
+        self._undo_pending = None
+        self._undo_tx_active = False
+        try:
+            self.project.ensure_all_padded_views()
+        except Exception:  # noqa: BLE001
+            pass
+        ids = {str(v.get("id")) for v in self.project.views}
+        if self._selected_view_id not in ids:
+            self._selected_view_id = self.project.views[0]["id"] if self.project.views else None
+        if self._outline_view_id not in ids:
+            self._outline_view_id = None
+        if self._edit_view_id not in ids:
+            self._edit_view_id = None
+        if self._photo_selected_id not in ids:
+            self._photo_selected_id = self.project.views[0]["id"] if self.project.views else None
+        self.project.save()
+        self._refresh_all()
+        self._update_history_actions()
+
+    def _update_history_actions(self) -> None:
+        if hasattr(self, "undo_btn"):
+            self.undo_btn.setEnabled(bool(self._undo_stack) and not self._busy)
+            self.redo_btn.setEnabled(bool(self._redo_stack) and not self._busy)
+            undo_label = self._undo_stack[-1].label if self._undo_stack else ""
+            redo_label = self._redo_stack[-1].label if self._redo_stack else ""
+            self.undo_btn.setToolTip(f"Undo {undo_label} · {self._undo_hint}" if undo_label else f"Undo · {self._undo_hint}")
+            self.redo_btn.setToolTip(f"Redo {redo_label} · {self._redo_hint}" if redo_label else f"Redo · {self._redo_hint}")
+
+    def _clear_history(self) -> None:
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._undo_pending = None
+        self._undo_tx_active = False
+        self._update_history_actions()
+
+    def undo(self) -> None:
+        if self._busy:
+            return
+        if not self._undo_stack:
+            self._set_status("Nothing to undo.")
+            return
+        entry = self._undo_stack.pop()
+        current_state = self._capture_state()
+        current_files = self._capture_files(list(entry.files.keys())) if entry.files else {}
+        self._restore_history_entry(entry)
+        self._redo_stack.append(_HistoryEntry(entry.label, current_state, current_files))
+        self._update_history_actions()
+        self._set_status(f"Undid: {entry.label}.")
+
+    def redo(self) -> None:
+        if self._busy:
+            return
+        if not self._redo_stack:
+            self._set_status("Nothing to redo.")
+            return
+        entry = self._redo_stack.pop()
+        current_state = self._capture_state()
+        current_files = self._capture_files(list(entry.files.keys())) if entry.files else {}
+        self._restore_history_entry(entry)
+        self._undo_stack.append(_HistoryEntry(entry.label, current_state, current_files))
+        self._update_history_actions()
+        self._set_status(f"Redid: {entry.label}.")
 
     def _current_view(self) -> dict[str, Any] | None:
         if not self.project.views:
@@ -954,6 +1188,8 @@ class ProjectWindow(QMainWindow):
                 errors.append(f"{Path(p).name}: {exc}")
         if added:
             self.project.save()
+            self._clear_history()
+            self._edit_loaded_key = None
             self._photo_selected_id = self.project.views[-1]["id"] if self.project.views else None
             self._refresh_photos_page()
             self._refresh_step_header()
@@ -1127,6 +1363,7 @@ class ProjectWindow(QMainWindow):
         except (KeyError, ValueError) as exc:
             self._set_status(str(exc))
             return
+        self._clear_history()
         self._refresh_photos_page()
         self._refresh_step_header()
         label = "Auto" if role == "unknown" else role.capitalize()
@@ -1147,6 +1384,8 @@ class ProjectWindow(QMainWindow):
         except (KeyError, ValueError) as exc:
             self._set_status(str(exc))
             return
+        self._clear_history()
+        self._edit_loaded_key = None
         if was_processed:
             self._refresh_all()
         else:
@@ -1185,6 +1424,8 @@ class ProjectWindow(QMainWindow):
             if getattr(self, attr, None) == view_id:
                 setattr(self, attr, None)
         self.project.save()
+        self._clear_history()
+        self._edit_loaded_key = None
         self._refresh_all()
         self._set_status(f"Removed {name}. {len(self.project.views)} left.")
 
@@ -1210,6 +1451,8 @@ class ProjectWindow(QMainWindow):
         self.project.refresh_photo_checks()
         self.project.compute_guidance()
         self.project.save()
+        self._clear_history()
+        self._edit_loaded_key = None
         self._selected_view_id = self.project.views[0]["id"]
         self.go_step(1)
         self._refresh_all()
@@ -1284,6 +1527,8 @@ class ProjectWindow(QMainWindow):
     def _set_busy(self, busy: bool, *, title: str = "", message: str = "") -> None:
         self._busy = bool(busy)
         if busy:
+            self._undo_pending = None
+            self._undo_tx_active = False
             self.analysis_progress_title.setText(title or "Working…")
             self.analysis_progress_label.setText(message or "Working…")
             self.analysis_panel.show()
@@ -1318,6 +1563,7 @@ class ProjectWindow(QMainWindow):
             self.photos_rotate_combo.setEnabled(bool(self._photo_selected_id))
             self.photos_flip_check.setEnabled(bool(self._photo_selected_id))
             self.add_photos_btn.setEnabled(True)
+        self._update_history_actions()
 
     def _on_worker_progress(self, message: str) -> None:
         # Single progress location: the Analyze panel (spinner + bar + text).
@@ -1339,6 +1585,12 @@ class ProjectWindow(QMainWindow):
             self._outline_view_id = None
         if self._edit_view_id not in ids:
             self._edit_view_id = None
+        self._edit_loaded_key = None
+        try:
+            self.project.ensure_all_padded_views()
+        except Exception:  # noqa: BLE001
+            pass
+        self._clear_history()
 
     def _on_worker_finished(self, result: dict[str, Any]) -> None:
         worker = self._worker
@@ -1355,6 +1607,8 @@ class ProjectWindow(QMainWindow):
         self.project.refresh_photo_checks()
         self.project.compute_guidance()
         self.project.save()
+        self._clear_history()
+        self._edit_loaded_key = None
         self._selected_view_id = self.project.views[0]["id"] if self.project.views else None
         self.go_step(1)
         self._refresh_all()
@@ -1377,6 +1631,7 @@ class ProjectWindow(QMainWindow):
         self._worker = None
         self._set_busy(False)
         self._reload_project_from_disk()
+        self._clear_history()
         self._refresh_all()
         self._set_status(f"Analysis failed: {message}")
 
@@ -1387,6 +1642,7 @@ class ProjectWindow(QMainWindow):
         self._worker = None
         self._set_busy(False)
         self._reload_project_from_disk()
+        self._clear_history()
         self._refresh_all()
         self._set_status("Analysis cancelled — previous results kept.")
 
@@ -1470,6 +1726,7 @@ class ProjectWindow(QMainWindow):
             self.last_llm_applied = applied
             self.project.compute_guidance()
             self.project.save()
+            self._clear_history()
             if refresh:
                 self._refresh_all()
                 self._set_status(
@@ -1501,6 +1758,7 @@ class ProjectWindow(QMainWindow):
             return
         self.project.compute_guidance()
         self.project.save()
+        self._clear_history()
         self.last_llm_applied = applied
         self._refresh_all()
         self._set_status(f"AI hints applied: {applied.get('features', 0)} labels, {applied.get('ignored', 0)} items hidden.")
@@ -1539,6 +1797,18 @@ class ProjectWindow(QMainWindow):
         self.analyze_preview.cancel_guide()
         self._refresh_analyze_selection()
 
+    def _ensure_view_padded(self, view: dict[str, Any]) -> None:
+        """Generate the padded side canvas for older projects when needed."""
+        if str(view.get("role", "")) not in SIDE_ROLES or not view.get("processed"):
+            return
+        padded = view.get("padded_plane_image") or ""
+        if padded and Path(padded).is_file():
+            return
+        try:
+            self.project.ensure_padded_view_image(view["id"])
+        except Exception:  # noqa: BLE001
+            pass
+
     def _refresh_analyze_selection(self) -> None:
         v = self._current_view()
         if v is None:
@@ -1550,6 +1820,7 @@ class ProjectWindow(QMainWindow):
             self._refresh_guide_rows(None)
             return
         self.analyze_title.setText(f"{v['role'].upper()} · {v['name']}")
+        self._ensure_view_padded(v)
         use_clean = self._preview_cleaned
         if use_clean:
             # Show the rectified photo itself rather than the masked LLM input:
@@ -1570,6 +1841,8 @@ class ProjectWindow(QMainWindow):
         with QSignalBlocker(self.cleaned_btn), QSignalBlocker(self.original_btn):
             self.cleaned_btn.setChecked(use_clean)
             self.original_btn.setChecked(not use_clean)
+        repolish(self.cleaned_btn)
+        repolish(self.original_btn)
         with QSignalBlocker(self.role_combo), QSignalBlocker(self.rotate_combo), QSignalBlocker(self.flip_check):
             idx = self.role_combo.findData(v.get("role", "top"))
             self.role_combo.setCurrentIndex(max(0, idx))
@@ -1705,7 +1978,11 @@ class ProjectWindow(QMainWindow):
         old = guides.get(axis) or {}
         guides[axis] = {"p1": [round(float(p1[0]), 4), round(float(p1[1]), 4)], "p2": [round(float(p2[0]), 4), round(float(p2[1]), 4)], "length_mm": old.get("length_mm")}
         try:
-            self.project.set_view_guides(v["id"], guides)
+            self._run_undoable(
+                f"Set {axis} guide",
+                lambda: self.project.set_view_guides(v["id"], guides),
+                backup="images",
+            )
         except ValueError as exc:
             self._set_status(str(exc))
             self.analyze_preview.cancel_guide()
@@ -1741,7 +2018,11 @@ class ProjectWindow(QMainWindow):
         guides = {k: {"p1": list(val["p1"]), "p2": list(val["p2"]), "length_mm": val.get("length_mm")} for k, val in (v.get("guides") or {}).items()}
         guides[axis] = {"p1": list(g["p1"]), "p2": list(g["p2"]), "length_mm": length}
         try:
-            self.project.set_view_guides(v["id"], guides)
+            self._run_undoable(
+                f"Change {axis} guide length",
+                lambda: self.project.set_view_guides(v["id"], guides),
+                backup="images",
+            )
         except ValueError as exc:
             self._set_status(str(exc))
             self._refresh_analyze_selection()
@@ -1755,7 +2036,11 @@ class ProjectWindow(QMainWindow):
             return
         guides = {k: {"p1": list(g["p1"]), "p2": list(g["p2"]), "length_mm": g.get("length_mm")} for k, g in (v.get("guides") or {}).items() if k != axis}
         try:
-            self.project.set_view_guides(v["id"], guides)
+            self._run_undoable(
+                f"Clear {axis} guide",
+                lambda: self.project.set_view_guides(v["id"], guides),
+                backup="images",
+            )
         except ValueError as exc:
             self._set_status(str(exc))
             return
@@ -1784,6 +2069,8 @@ class ProjectWindow(QMainWindow):
         except (KeyError, ValueError) as exc:
             self._set_status(str(exc))
             return
+        self._clear_history()
+        self._edit_loaded_key = None
         self._refresh_all()
         self._set_status(f"{v['name']}: {str(role).capitalize()}, {rot}°" + (", flipped" if flip else "") + ".")
 
@@ -1826,6 +2113,7 @@ class ProjectWindow(QMainWindow):
             v = self.project.view(view_id)
         except KeyError:
             return
+        self._ensure_view_padded(v)
         adapter = ViewState(self.project, v)
         adapter.shape_edit_mode = True
         adapter.planes_edit_mode = False
@@ -1839,8 +2127,7 @@ class ProjectWindow(QMainWindow):
         origin = v.get("padded_origin_mm") or []
         size = v.get("padded_size_mm") or []
         if (
-            v.get("role") in PLAN_ROLES
-            and padded
+            padded
             and Path(padded).is_file()
             and len(origin) == 2
             and len(size) == 2
@@ -1879,7 +2166,7 @@ class ProjectWindow(QMainWindow):
                 self.top_bottom_note.setText("Edits apply to the shared outline.")
         else:
             self.top_bottom_note.setText("Side profile — drag points to match the photo edges.")
-        self.outline_hint.setText("Click edge to add · drag to move · Delete removes")
+        self.outline_hint.setText("Click edge to add point · drag to move · Delete removes")
         with QSignalBlocker(self.width_edit), QSignalBlocker(self.depth_edit), QSignalBlocker(self.height_edit), QSignalBlocker(self.base_z_edit), QSignalBlocker(self.thickness_edit):
             self.width_edit.setText(f"{self.project.width_mm:g}")
             self.depth_edit.setText(f"{self.project.depth_mm:g}")
@@ -1972,12 +2259,17 @@ class ProjectWindow(QMainWindow):
             return
         if kind == "shape":
             v = self.project.view(self._outline_view_id)
+            ctx = None if self._undo_tx_active else self._begin_external_edit("outline")
             try:
                 self.project.update_outline(v["id"], st.shape_draft)
             except ValueError as exc:
                 self._set_status(str(exc))
                 return
             self.project.save()
+            if self._undo_tx_active:
+                self._commit_undo_transaction()
+            elif ctx is not None:
+                self._commit_external_edit("Edit outline", ctx)
             self._refresh_outline_point_fields()
             self._refresh_outline_info_light(v)
             self._refresh_outline_measurements(v)
@@ -2012,11 +2304,15 @@ class ProjectWindow(QMainWindow):
             return
         st.shape_draft[idx] = [round(x, 4), round(y, 4)]
         try:
-            self.project.update_outline(self._outline_view_id, st.shape_draft)
+            self._run_undoable(
+                "Edit outline",
+                lambda: (self.project.update_outline(self._outline_view_id, st.shape_draft), self.project.save()),
+                backup="outline",
+                coalesce_key=f"outline-point:{self._outline_view_id}:{idx}",
+            )
         except ValueError as exc:
             self._set_status(str(exc))
             return
-        self.project.save()
         self._refresh_outline_point_fields()
         self._refresh_outline_measurements(self.project.view(self._outline_view_id))
         self.outline_canvas.update()
@@ -2032,11 +2328,14 @@ class ProjectWindow(QMainWindow):
         st.shape_draft.pop(idx)
         st.selected_shape_vertex = min(idx, len(st.shape_draft) - 1)
         try:
-            self.project.update_outline(self._outline_view_id, st.shape_draft)
+            self._run_undoable(
+                "Delete outline point",
+                lambda: (self.project.update_outline(self._outline_view_id, st.shape_draft), self.project.save()),
+                backup="outline",
+            )
         except ValueError as exc:
             self._set_status(str(exc))
             return
-        self.project.save()
         self._refresh_outline_point_fields()
         self._refresh_outline_info_light(self.project.view(self._outline_view_id))
         self._refresh_outline_measurements(self.project.view(self._outline_view_id))
@@ -2057,6 +2356,8 @@ class ProjectWindow(QMainWindow):
         self.project.rebuild_geometry(width_mm=w, depth_mm=d, height_mm=h, board_top_z_mm=z, board_thickness_mm=th)
         self.project.compute_guidance()
         self.project.save()
+        self._clear_history()
+        self._edit_loaded_key = None
         self._refresh_all()
         top = self.project.top_view()
         meas = (top or {}).get("outline_measurements") or {}
@@ -2070,57 +2371,98 @@ class ProjectWindow(QMainWindow):
 
     # -------------------------------------------------- step 4 parts/holes --
     def _refresh_parts_page(self) -> None:
+        if self._edit_scope == "holes":
+            try:
+                if self.project.normalize_plan_holes():
+                    self._refresh_guidance()
+            except Exception:  # noqa: BLE001
+                pass
+        entries = self._role_views()
+        if self._edit_scope == "holes":
+            entries = [v for v in entries if v.get("role") in PLAN_ROLES]
+        valid_ids = {str(v["id"]) for v in entries}
+        if self._edit_scope == "holes":
+            if self._edit_view_id not in valid_ids:
+                top = self.project.top_view()
+                if top is not None and str(top["id"]) in valid_ids:
+                    self._edit_view_id = str(top["id"])
+                elif entries:
+                    self._edit_view_id = str(entries[0]["id"])
+                else:
+                    self._edit_view_id = None
+        else:
+            if self._edit_view_id not in valid_ids:
+                self._edit_view_id = str(entries[0]["id"]) if entries else (self.project.views[0]["id"] if self.project.views else None)
         with QSignalBlocker(self.edit_view_combo):
             self.edit_view_combo.clear()
-            for v in self._role_views():
-                self.edit_view_combo.addItem(f"{v['role'].upper()} · {v['name']}", v["id"])
-            if self._edit_view_id:
-                idx = self.edit_view_combo.findData(self._edit_view_id)
-                if idx >= 0:
-                    self.edit_view_combo.setCurrentIndex(idx)
-        if self._edit_scope == "holes":
-            top = self.project.top_view()
-            if top is not None:
-                self._edit_view_id = top["id"]
-                idx = self.edit_view_combo.findData(top["id"])
-                if idx >= 0:
-                    with QSignalBlocker(self.edit_view_combo):
-                        self.edit_view_combo.setCurrentIndex(idx)
-                self.edit_view_combo.setEnabled(False)
-            else:
-                self.edit_view_combo.setEnabled(False)
-        else:
-            self.edit_view_combo.setEnabled(True)
-            if not self._edit_view_id or not any(v["id"] == self._edit_view_id for v in self.project.views):
-                self._edit_view_id = self.project.views[0]["id"] if self.project.views else None
+            for v in entries:
+                label = f"{v['role'].upper()} · {v['name']}"
+                self.edit_view_combo.addItem(label, v["id"])
+            idx = self.edit_view_combo.findData(self._edit_view_id)
+            if idx >= 0:
+                self.edit_view_combo.setCurrentIndex(idx)
+        self.edit_view_combo.setEnabled(bool(entries))
         with QSignalBlocker(self.parts_scope_btn), QSignalBlocker(self.holes_scope_btn):
             self.parts_scope_btn.setChecked(self._edit_scope == "parts")
             self.holes_scope_btn.setChecked(self._edit_scope == "holes")
+        with QSignalBlocker(self.edit_uncut_check):
+            if self._edit_scope == "parts":
+                self.edit_uncut_check.setEnabled(True)
+                self.edit_uncut_check.setChecked(self._parts_full_photo)
+            else:
+                self.edit_uncut_check.setEnabled(False)
+                self.edit_uncut_check.setChecked(True)
+        self.edit_uncut_check.setVisible(True)
         self._load_edit_view()
         if self._edit_scope == "parts":
             self.edit_add_btn.setText("+ Add part")
+            self.edit_add_btn.setToolTip("Add a part box at the board center.")
             self.edit_add_btn.setEnabled(self._edit_adapter is not None and self._edit_adapter.planes_edit_mode)
-            self.edit_uncut_check.setVisible(True)
-            self.edit_uncut_check.setEnabled(True)
-            self.edit_hint.setText("Drag to move · corner handles resize · green = board edge, dashed = uncut reference.")
+            self.edit_delete_btn.setToolTip("Delete the selected component and its linked copies.")
+            self.edit_uncut_check.setToolTip("Show the whole photo and a dashed outline without cut-outs.")
+            self.edit_view_combo.setToolTip("View to edit components in.")
+            self.edit_hint.setText(
+                "Drag to move · corner handles resize · Delete removes · "
+                "green = board edge, dashed = full-photo reference."
+            )
             self.part_box.show()
             self.parts_list_box.show()
             self.hole_box.hide()
             self.edit_title.setText("Part")
             self._refresh_parts_list()
         else:
-            self.edit_uncut_check.setVisible(False)
             self.edit_add_btn.setText("+ Add hole")
-            self.edit_add_btn.setEnabled(self._edit_adapter is not None and self._edit_adapter.view.get("role") == "top")
-            self.edit_hint.setText("Drag holes to move · Delete removes")
+            self.edit_add_btn.setToolTip("Place a new hole inside the board.")
+            role = str(self._edit_adapter.view.get("role", "")) if self._edit_adapter is not None else ""
+            self.edit_add_btn.setEnabled(self._edit_adapter is not None and role in PLAN_ROLES)
+            self.edit_delete_btn.setToolTip("Delete the selected hole.")
+            self.edit_uncut_check.setToolTip("Holes are always edited on the full photo.")
+            self.edit_view_combo.setToolTip("Top or bottom plan view — holes stay mirrored.")
+            plan_roles = {str(v.get("role")) for v in entries}
+            hint = "Drag holes to move · Delete removes"
+            if {"top", "bottom"} <= plan_roles:
+                hint += " · TOP/BOTTOM stay mirrored"
+            self.edit_hint.setText(hint)
             self.part_box.hide()
             self.parts_list_box.hide()
             self.hole_box.show()
             self.edit_title.setText("Hole")
 
-    def _load_edit_view(self) -> None:
+    def _load_edit_view(self, *, reset_view: bool | None = None) -> None:
         if self._edit_scope == "holes":
-            v = self.project.top_view()
+            v = None
+            if self._edit_view_id:
+                try:
+                    cand = self.project.view(self._edit_view_id)
+                except KeyError:
+                    cand = None
+                if cand is not None and cand.get("role") in PLAN_ROLES:
+                    v = cand
+            if v is None:
+                v = self.project.top_view()
+            if v is None:
+                plan_views = self.project.plan_views()
+                v = plan_views[0] if plan_views else None
         else:
             v = None
             if self._edit_view_id:
@@ -2132,10 +2474,16 @@ class ProjectWindow(QMainWindow):
                 v = self._current_view()
         if v is None:
             self._edit_adapter = None
+            self._edit_loaded_key = None
             self.edit_canvas.set_image(None)
             self._refresh_edit_inspector()
             return
+        self._ensure_view_padded(v)
         self._edit_view_id = v["id"]
+        key = (self._edit_scope, str(v["id"]))
+        if reset_view is None:
+            reset_view = key != self._edit_loaded_key
+        self._edit_loaded_key = key
         adapter = ViewState(self.project, v)
         if self._edit_scope == "parts":
             adapter.shape_edit_mode = False
@@ -2151,25 +2499,22 @@ class ProjectWindow(QMainWindow):
         self.edit_canvas.state = adapter
         img = v.get("plane_image") or ""
         img_rect: tuple[float, float, float, float] | None = None
-        if self._edit_scope == "parts":
-            self.edit_canvas.show_uncut_reference = bool(self.edit_uncut_check.isChecked())
-            padded = v.get("padded_plane_image") or ""
-            origin = v.get("padded_origin_mm") or []
-            size = v.get("padded_size_mm") or []
-            if padded and Path(padded).is_file() and len(origin) == 2 and len(size) == 2:
-                img = padded
-                x0, y0 = float(origin[0]), float(origin[1])
-                img_rect = (x0, y0, x0 + float(size[0]), y0 + float(size[1]))
-                lw, lh = adapter.board_dims()
-                pad = max(abs(x0), abs(y0), abs((x0 + float(size[0])) - lw), abs((y0 + float(size[1])) - lh), 12.0)
-                self.edit_canvas.set_view_pad_mm(pad)
-            else:
-                self.edit_canvas.set_view_pad_mm(12.0)
+        self.edit_canvas.show_uncut_reference = bool(self.edit_uncut_check.isChecked()) and self._edit_scope == "parts"
+        padded = v.get("padded_plane_image") or ""
+        origin = v.get("padded_origin_mm") or []
+        size = v.get("padded_size_mm") or []
+        use_padded = bool(padded) and Path(padded).is_file() and len(origin) == 2 and len(size) == 2
+        if use_padded:
+            img = padded
+            x0, y0 = float(origin[0]), float(origin[1])
+            img_rect = (x0, y0, x0 + float(size[0]), y0 + float(size[1]))
+            lw, lh = adapter.board_dims()
+            pad = max(abs(x0), abs(y0), abs((x0 + float(size[0])) - lw), abs((y0 + float(size[1])) - lh), 12.0)
+            self.edit_canvas.set_view_pad_mm(pad)
         else:
-            self.edit_canvas.show_uncut_reference = False
-            self.edit_canvas.set_view_pad_mm(0.0)
+            self.edit_canvas.set_view_pad_mm(12.0 if self._edit_scope == "parts" else 0.0)
         self.edit_canvas.set_image(img if img and Path(img).is_file() else None, rect_mm=img_rect)
-        self.edit_canvas.refresh_geometry(reset_view=True)
+        self.edit_canvas.refresh_geometry(reset_view=bool(reset_view))
         self._refresh_edit_inspector()
         self._update_parts_list_buttons()
 
@@ -2304,9 +2649,11 @@ class ProjectWindow(QMainWindow):
         if len(rows) < 2 or len(keys) < 2:
             self._set_status("Select two or more components to join.")
             return
-        self.project.join_part_keys(keys)
-        self.project.project_cutouts()
-        self.project.save()
+        def _apply() -> None:
+            self.project.join_part_keys(keys)
+            self.project.project_cutouts()
+            self.project.save()
+        self._run_undoable("Join components", _apply)
         self._refresh_parts_page()
         self._refresh_guidance()
         self._set_status(f"Joined {len(rows)} parts.")
@@ -2320,9 +2667,11 @@ class ProjectWindow(QMainWindow):
         if len(keys) < 2:
             self._set_status("Selected component has only one part.")
             return
-        self.project.split_part_keys(keys)
-        self.project.project_cutouts()
-        self.project.save()
+        def _apply() -> None:
+            self.project.split_part_keys(keys)
+            self.project.project_cutouts()
+            self.project.save()
+        self._run_undoable("Split component", _apply)
         self._refresh_parts_page()
         self._refresh_guidance()
         self._set_status(f"Split into {len(keys)} parts.")
@@ -2338,13 +2687,16 @@ class ProjectWindow(QMainWindow):
             return
         target = self.project.view(target_vid)
         keys = [str(k) for k in (rows[0].get("member_keys") or [])]
+        def _apply() -> dict[str, Any]:
+            res = self.project.assign_part_to_view(keys, target_vid, wall=target["role"] if target["role"] not in PLAN_ROLES else None)
+            self.project.project_cutouts()
+            self.project.save()
+            return res
         try:
-            result = self.project.assign_part_to_view(keys, target_vid, wall=target["role"] if target["role"] not in PLAN_ROLES else None)
+            result = self._run_undoable("Copy component", _apply)
         except ValueError as exc:
             self._set_status(str(exc))
             return
-        self.project.project_cutouts()
-        self.project.save()
         self._refresh_parts_page()
         self._refresh_guidance()
         self._focus_part_in_current_view([str(result.get("member_key") or "")])
@@ -2361,9 +2713,11 @@ class ProjectWindow(QMainWindow):
             self._set_status("Select a component first.")
             return
         wall = self.parts_wall_combo.currentData() or None
-        self.project.set_part_wall(keys, wall)
-        self.project.project_cutouts()
-        self.project.save()
+        def _apply() -> None:
+            self.project.set_part_wall(keys, wall)
+            self.project.project_cutouts()
+            self.project.save()
+        self._run_undoable("Set component wall", _apply)
         self._refresh_parts_page()
         self._refresh_guidance()
         self._set_status(
@@ -2377,7 +2731,7 @@ class ProjectWindow(QMainWindow):
             self._set_status("Select a component to remove.")
             return
         labels = ", ".join(str(r.get("label", "component")) for r in rows[:3])
-        self.project.remove_part_keys(keys)
+        self._run_undoable("Remove component", lambda: self.project.remove_part_keys(keys))
         self._refresh_parts_page()
         self._refresh_guidance()
         self._set_status(f"Removed {labels}.")
@@ -2390,7 +2744,10 @@ class ProjectWindow(QMainWindow):
             return
         all_disabled = all(bool(r.get("disabled")) for r in rows)
         target_disabled = not all_disabled
-        self.project.set_parts_disabled(keys, target_disabled)
+        def _apply() -> None:
+            self.project.set_parts_disabled(keys, target_disabled, save=False)
+            self.project.save()
+        self._run_undoable("Disable components" if target_disabled else "Enable components", _apply)
         self._refresh_parts_page()
         self._refresh_guidance()
         self._set_status(
@@ -2400,17 +2757,23 @@ class ProjectWindow(QMainWindow):
         )
 
     def _on_uncut_toggled(self, checked: bool) -> None:
+        if self._edit_scope == "parts":
+            self._parts_full_photo = bool(checked)
         self.edit_canvas.show_uncut_reference = bool(checked) and self._edit_scope == "parts"
         self.edit_canvas.update()
 
     def _on_edit_view_combo(self) -> None:
-        if self._edit_scope != "parts":
-            return
         vid = self.edit_view_combo.currentData()
-        if vid:
-            self._edit_view_id = str(vid)
-            self._load_edit_view()
-            self._refresh_parts_page()
+        if not vid:
+            return
+        try:
+            v = self.project.view(str(vid))
+        except KeyError:
+            return
+        if self._edit_scope == "holes" and v.get("role") not in PLAN_ROLES:
+            return
+        self._edit_view_id = str(vid)
+        self._refresh_parts_page()
 
     def set_edit_scope(self, scope: str) -> None:
         self._edit_scope = "holes" if scope == "holes" else "parts"
@@ -2438,9 +2801,11 @@ class ProjectWindow(QMainWindow):
             st.plane_draft.append(f)
             st.selected_plane_id = f["id"]
             st.plane_dirty = True
-            self.project.update_features(v["id"], st.plane_draft)
-            self.project.project_cutouts()
-            self.project.save()
+            def _apply() -> None:
+                self.project.update_features(v["id"], st.plane_draft)
+                self.project.project_cutouts()
+                self.project.save()
+            self._run_undoable("Add component", _apply)
             self._refresh_edit_inspector()
             self.f_label.setFocus()
             self.f_label.selectAll()
@@ -2455,6 +2820,7 @@ class ProjectWindow(QMainWindow):
         st = self._edit_adapter
         if st is None:
             return
+        self.edit_add_btn.setText("+ Add hole")
         self._sync_holes_from_adapter()
         self._refresh_edit_inspector()
         self.edit_canvas.update()
@@ -2466,6 +2832,8 @@ class ProjectWindow(QMainWindow):
         st.hole_add_mode = False
         st.selected_hole_id = None
         st.selected_plane_id = None
+        if self._edit_scope == "holes":
+            self.edit_add_btn.setText("+ Add hole")
         self._refresh_edit_inspector()
         self.edit_canvas.update()
 
@@ -2486,7 +2854,7 @@ class ProjectWindow(QMainWindow):
             if not pid:
                 return
             v = self.project.view(self._edit_view_id or st.view["id"])
-            self.project.remove_part_keys([f"{v['id']}:{pid}"])
+            self._run_undoable("Remove component", lambda: self.project.remove_part_keys([f"{v['id']}:{pid}"]))
             self._refresh_parts_page()
             self._refresh_guidance()
             self._set_status("Removed component.")
@@ -2496,14 +2864,16 @@ class ProjectWindow(QMainWindow):
                 return
             st.hole_draft = [h for h in st.hole_draft if h.id != hid]
             st.selected_hole_id = None
-            self._sync_holes_from_adapter()
+            self._run_undoable("Delete hole", self._sync_holes_from_adapter)
             self._refresh_edit_inspector()
             self.edit_canvas.update()
 
     def _sync_holes_from_adapter(self) -> None:
         st = self._edit_adapter
-        top = self.project.top_view()
-        if st is None or top is None:
+        if st is None:
+            return
+        view_id = str(st.view.get("id") or "")
+        if not view_id or st.view.get("role") not in PLAN_ROLES:
             return
         holes = []
         for h in st.hole_draft:
@@ -2514,7 +2884,7 @@ class ProjectWindow(QMainWindow):
                 "evidence": {"label": "manual" if h.source == "manual" else "edited"},
                 "accepted": True,
             })
-        self.project.update_plan_holes(holes)
+        self.project.update_plan_holes(holes, from_view_id=view_id)
 
     def _on_edit_canvas_changed(self, kind: str) -> None:
         if self._updating or self._edit_adapter is None:
@@ -2531,6 +2901,7 @@ class ProjectWindow(QMainWindow):
                 if str(f.get("source", "")) in ("cv", "vlm+cv"):
                     f["source"] = "manual"
             v = self.project.view(self._edit_view_id or st.view["id"])
+            ctx = None if self._undo_tx_active else self._begin_external_edit()
             try:
                 self.project.update_features(v["id"], st.plane_draft)
             except ValueError as exc:
@@ -2538,11 +2909,20 @@ class ProjectWindow(QMainWindow):
                 return
             self.project.project_cutouts()
             self.project.save()
+            if self._undo_tx_active:
+                self._commit_undo_transaction()
+            elif ctx is not None:
+                self._commit_external_edit("Edit component", ctx)
             self._refresh_edit_inspector()
             self.edit_canvas.update()
             return
         if kind == "hole":
+            ctx = None if self._undo_tx_active else self._begin_external_edit()
             self._sync_holes_from_adapter()
+            if self._undo_tx_active:
+                self._commit_undo_transaction()
+            elif ctx is not None:
+                self._commit_external_edit("Edit hole", ctx)
             self._refresh_edit_inspector()
             self.edit_canvas.update()
 
@@ -2649,13 +3029,18 @@ class ProjectWindow(QMainWindow):
         if str(f.get("source", "")) in ("cv", "vlm+cv", "projected"):
             f["source"] = "manual"
         v = self.project.view(self._edit_view_id or st.view["id"])
-        try:
+        def _apply() -> None:
             self.project.update_features(v["id"], st.plane_draft)
+            self.project.project_cutouts()
+            self.project.save()
+        try:
+            self._run_undoable(
+                "Edit component", _apply,
+                coalesce_key=f"part:{v['id']}:{f.get('id')}",
+            )
         except ValueError as exc:
             self._on_edit_error(str(exc))
             return
-        self.project.project_cutouts()
-        self.project.save()
         self._refresh_edit_inspector()
         self.edit_canvas.update()
 
@@ -2675,7 +3060,10 @@ class ProjectWindow(QMainWindow):
             return
         self._clear_edit_error()
         h.x_mm, h.y_mm, h.diameter_mm = round(x, 4), round(y, 4), round(d, 4)
-        self._sync_holes_from_adapter()
+        self._run_undoable(
+            "Edit hole", self._sync_holes_from_adapter,
+            coalesce_key=f"hole:{st.view.get('id')}:{h.id}",
+        )
         self._refresh_edit_inspector()
         self.edit_canvas.update()
 

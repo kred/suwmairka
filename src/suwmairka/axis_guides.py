@@ -339,7 +339,7 @@ def project_guide(
     }
 
 
-def _side_content_rect(view: Mapping[str, Any]) -> tuple[float, float, float, float]:
+def side_content_rect(view: Mapping[str, Any]) -> tuple[float, float, float, float]:
     """Pixel rectangle occupied by the side crop inside the plane image."""
     img_w, img_h = (float(v) for v in (view.get("image_px") or [1, 1]))
     raw = view.get("plane_content_rect_px")
@@ -405,7 +405,7 @@ def plane_to_preview_norm(
         return [(float(x) / w, float(y) / h) for x, y in px]
     raw = apply_affine(np.linalg.inv(view_guide_matrix(view)), pts)
     img_w, img_h = (float(v) for v in (view.get("image_px") or [1, 1]))
-    rect = _side_content_rect(view)
+    rect = side_content_rect(view)
     bbox = view.get("source_bbox_px") or [0.0, 0.0, float(_oriented_photo_dims(view)[0]), float(_oriented_photo_dims(view)[1])]
     w, h = _oriented_photo_dims(view)
     ox, oy, ox2, oy2 = (float(v) for v in rect)
@@ -450,7 +450,7 @@ def preview_norm_to_plane(
         px = [[u * w, v * h] for u, v in norm]
         return [[float(x), float(y)] for x, y in apply_homography(H, px)]
     img_w, img_h = (float(v) for v in (view.get("image_px") or [1, 1]))
-    rect = _side_content_rect(view)
+    rect = side_content_rect(view)
     bbox = view.get("source_bbox_px") or [0.0, 0.0, float(_oriented_photo_dims(view)[0]), float(_oriented_photo_dims(view)[1])]
     w, h = _oriented_photo_dims(view)
     ox, oy, ox2, oy2 = (float(v) for v in rect)

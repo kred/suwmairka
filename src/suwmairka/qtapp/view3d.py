@@ -515,7 +515,7 @@ class ValidationView2D(QWidget):
         v = self._view()
         path = ""
         if v is not None:
-            keys = ("padded_plane_image", "plane_image", "llm_input", "photo") if str(v.get("role")) in ("top", "bottom") else ("plane_image", "llm_input", "photo")
+            keys = ("padded_plane_image", "plane_image", "llm_input", "photo")
             for key in keys:
                 p = str(v.get(key) or "")
                 if p and QImage(p).isNull() is False:
@@ -561,8 +561,7 @@ class ValidationView2D(QWidget):
         origin = view.get("padded_origin_mm") or []
         psize = view.get("padded_size_mm") or []
         if (
-            role in ("top", "bottom")
-            and view.get("padded_plane_image")
+            view.get("padded_plane_image")
             and len(origin) == 2
             and len(psize) == 2
         ):

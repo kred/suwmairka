@@ -41,6 +41,7 @@ from .axis_guides import (
     compute_guide_correction,
     is_identity,
     project_guide,
+    side_content_rect,
     transform_guides,
     validate_guides,
     view_guide_matrix,
@@ -1378,6 +1379,7 @@ class PlaneProject:
                 "outline_source": "auto",
                 "shared_outline": False,
                 "plane_image": result["plane_image"],
+                "padded_plane_image": "",
                 "image_px": result["image_px"],
                 "features": feats,
                 "source_bbox_px": result["source_bbox_px"],
@@ -1388,6 +1390,12 @@ class PlaneProject:
         guide_T = view_guide_matrix(v)
         if not is_identity(guide_T):
             self._transform_view_by_matrix(v, guide_T)
+        padded_fields = self._write_side_padded_image(v, apply_guide=True)
+        if padded_fields:
+            v.update(padded_fields)
+        else:
+            for key in ("padded_origin_mm", "padded_size_mm", "padded_px_per_mm"):
+                v.pop(key, None)
         self._store_outline_measurements(v, v["outline_mm"])
 
     def analyze_side_views(self) -> list[dict[str, Any]]:
@@ -1669,6 +1677,172 @@ class PlaneProject:
         self.compute_guidance()
         self.save()
 
+    def _write_side_padded_image(self, view: dict[str, Any], *, apply_guide: bool = False) -> dict[str, Any]:
+        """Render the full oriented side photo into a padded plane-mm frame.
+
+        The regular side ``plane_image`` is cropped to the detected silhouette
+        bbox and fixed to the 0..wall x 0..height envelope.  Guide scaling or a
+        missed object part can therefore clip the board.  This padded canvas
+        keeps the same source-to-plane mapping but adds a contextual margin on
+        every side, using the whole oriented source photo so landmarks remain
+        visible for guides and part/hole placement.
+        """
+        if str(view.get("role", "")) not in SIDE_ROLES or not view.get("id"):
+            return {}
+        photo = view.get("photo") or ""
+        if not photo or not Path(photo).is_file():
+            return {}
+        try:
+            source = self._side_transform_image(
+                load_image_rgb(photo),
+                int(view.get("rotation_deg") or 0) % 360,
+                bool(view.get("flip_h")),
+            )
+        except Exception:  # noqa: BLE001
+            return {}
+        h_src, w_src = source.shape[:2]
+        local_w, local_h = plane_dims(view["role"], self.width_mm, self.depth_mm, self.height_mm)
+        target = view.get("image_px") or []
+        try:
+            target_w, target_h = float(target[0]), float(target[1])
+        except (IndexError, TypeError, ValueError):
+            return {}
+        if target_w < 2 or target_h < 2 or local_w <= 1e-9 or local_h <= 1e-9:
+            return {}
+        bbox = view.get("source_bbox_px") or [0, 0, w_src, h_src]
+        try:
+            cx0, cy0, cx1, cy1 = (float(v) for v in bbox)
+        except (TypeError, ValueError):
+            return {}
+        if cx1 - cx0 < 1.0 or cy1 - cy0 < 1.0:
+            return {}
+        ox, oy, ox2, oy2 = side_content_rect(view)
+        if ox2 - ox < 1.0 or oy2 - oy < 1.0:
+            return {}
+        ppm_x = target_w / local_w
+        ppm_y = target_h / local_h
+        sx = (ox2 - ox) / (cx1 - cx0)
+        sy = (oy2 - oy) / (cy1 - cy0)
+        A = np.array([
+            [sx, 0.0, ox - cx0 * sx],
+            [0.0, sy, oy - cy0 * sy],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        raw_px_to_mm = np.diag([1.0 / ppm_x, 1.0 / ppm_y, 1.0])
+        T = view_guide_matrix(view) if apply_guide else np.eye(3, dtype=np.float64)
+        pad_mm = max(8.0, min(PLANE_PAD_MM, 0.5 * max(local_w, local_h)))
+        frame_x0, frame_y0 = -pad_mm, -pad_mm
+        frame_x1, frame_y1 = local_w + pad_mm, local_h + pad_mm
+        outline = view.get("outline_mm") or []
+        if len(outline) >= 2:
+            try:
+                pts = np.asarray(outline, dtype=np.float64).reshape(-1, 2)
+                if np.all(np.isfinite(pts)):
+                    frame_x0 = min(frame_x0, float(pts[:, 0].min()) - pad_mm)
+                    frame_y0 = min(frame_y0, float(pts[:, 1].min()) - pad_mm)
+                    frame_x1 = max(frame_x1, float(pts[:, 0].max()) + pad_mm)
+                    frame_y1 = max(frame_y1, float(pts[:, 1].max()) + pad_mm)
+            except (TypeError, ValueError):
+                pass
+        size_w = max(1.0, frame_x1 - frame_x0)
+        size_h = max(1.0, frame_y1 - frame_y0)
+        raw_w = size_w * ppm_x
+        raw_h = size_h * ppm_y
+        # Keep the padded canvas at a practical preview resolution while
+        # always covering the nominal frame and the current transformed outline.
+        max_side = 1600.0
+        out_scale = min(1.0, max_side / max(float(raw_w), float(raw_h)))
+        out_w_px = max(2, int(round(raw_w * out_scale)))
+        out_h_px = max(2, int(round(raw_h * out_scale)))
+        origin_x, origin_y = frame_x0, frame_y0
+        out_ppm_x = out_w_px / size_w
+        out_ppm_y = out_h_px / size_h
+        mm_to_pad_px = np.array([
+            [out_ppm_x, 0.0, -origin_x * out_ppm_x],
+            [0.0, out_ppm_y, -origin_y * out_ppm_y],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        M = mm_to_pad_px @ T @ raw_px_to_mm @ A
+        try:
+            padded = cv2.warpAffine(
+                source, M[:2], (out_w_px, out_h_px), flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT, borderValue=(238, 238, 234),
+            )
+        except Exception:  # noqa: BLE001
+            return {}
+        path = self.dir / "views" / str(view["id"]) / "plane_padded.png"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(padded).save(path)
+        except OSError:
+            return {}
+        return {
+            "padded_plane_image": str(path),
+            "padded_origin_mm": [round(origin_x, 4), round(origin_y, 4)],
+            "padded_size_mm": [round(size_w, 4), round(size_h, 4)],
+            "padded_px_per_mm": [round(out_ppm_x, 4), round(out_ppm_y, 4)],
+        }
+
+    def ensure_padded_view_image(self, view_id: str) -> dict[str, Any]:
+        """Create the padded side canvas lazily for older project files."""
+        v = self.view(view_id)
+        if str(v.get("role", "")) not in SIDE_ROLES or not v.get("processed"):
+            return v
+        padded = v.get("padded_plane_image") or ""
+        if padded and Path(padded).is_file():
+            porigin = v.get("padded_origin_mm") or []
+            psize = v.get("padded_size_mm") or []
+            lorigin = v.get("llm_origin_mm") or []
+            lsize = v.get("llm_size_mm") or []
+            llm = v.get("llm_input") or ""
+            current = (
+                bool(v.get("llm_padded"))
+                and bool(llm) and Path(llm).is_file()
+                and len(porigin) == 2 and len(psize) == 2
+                and len(lorigin) == 2 and len(lsize) == 2
+                and abs(float(porigin[0]) - float(lorigin[0])) < 0.01
+                and abs(float(porigin[1]) - float(lorigin[1])) < 0.01
+                and abs(float(psize[0]) - float(lsize[0])) < 0.01
+                and abs(float(psize[1]) - float(lsize[1])) < 0.01
+            )
+            if not current:
+                self._build_llm_inputs()
+                self.save()
+            return v
+        plane = v.get("plane_image") or ""
+        if not plane or not Path(plane).is_file():
+            return v
+        fields = self._write_side_padded_image(v, apply_guide=True)
+        if not fields:
+            return v
+        v.update(fields)
+        self._build_llm_inputs()
+        self.save()
+        return v
+
+    def ensure_all_padded_views(self) -> bool:
+        """Migrate every processed side view to a padded canvas once on project load."""
+        changed = False
+        for v in list(self.views):
+            if str(v.get("role", "")) not in SIDE_ROLES or not v.get("processed"):
+                continue
+            before = self._capture_view_padded_signature(v)
+            self.ensure_padded_view_image(str(v["id"]))
+            if self._capture_view_padded_signature(v) != before:
+                changed = True
+        return changed
+
+    @staticmethod
+    def _capture_view_padded_signature(view: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            str(view.get("padded_plane_image") or ""),
+            tuple(view.get("padded_origin_mm") or []),
+            tuple(view.get("padded_size_mm") or []),
+            str(view.get("llm_input") or ""),
+            tuple(view.get("llm_origin_mm") or []),
+            tuple(view.get("llm_size_mm") or []),
+        )
+
     def _warp_view_image(self, view: dict[str, Any], key: str, origin: Sequence[float], size: Sequence[float], C: np.ndarray) -> None:
         path = view.get(key)
         if not path or not Path(path).is_file():
@@ -1701,7 +1875,18 @@ class PlaneProject:
             self._warp_view_image(view, "padded_plane_image", origin, size, C)
         if view.get("outline_mm"):
             mapped = apply_affine(C, view["outline_mm"])
-            view["outline_mm"] = normalize_polygon_mm(mapped, local_w, local_h, margin_mm=OUTLINE_EDIT_MARGIN_MM)
+            margin = float(OUTLINE_EDIT_MARGIN_MM)
+            if mapped:
+                m = np.asarray(mapped, dtype=np.float64)
+                needed = max(
+                    0.0,
+                    float(-m[:, 0].min()),
+                    float(m[:, 0].max() - local_w),
+                    float(-m[:, 1].min()),
+                    float(m[:, 1].max() - local_h),
+                )
+                margin = max(margin, needed + 1.0)
+            view["outline_mm"] = normalize_polygon_mm(mapped, local_w, local_h, margin_mm=margin)
         sx, tx = float(C[0, 0]), float(C[0, 2])
         sy, ty = float(C[1, 1]), float(C[1, 2])
         if role in PLAN_ROLES:
@@ -1762,6 +1947,9 @@ class PlaneProject:
         role = str(v.get("role", ""))
         if role not in ROLES:
             raise ValueError("Assign a view role before placing guides")
+        if role in SIDE_ROLES and v.get("processed"):
+            self.ensure_padded_view_image(view_id)
+            v = self.view(view_id)
         cleaned = validate_guides(guides, role)
         T_old = view_guide_matrix(v)
         C = compute_guide_correction(
@@ -1779,7 +1967,12 @@ class PlaneProject:
             v.pop("guide_transform", None)
         else:
             v["guide_transform"] = [[round(float(x), 8) for x in row] for row in T_new]
+        if role in SIDE_ROLES and v.get("processed") and not is_identity(C):
+            padded_fields = self._write_side_padded_image(v, apply_guide=True)
+            if padded_fields:
+                v.update(padded_fields)
         self._sync_outline_after_guide(v)
+        self._sync_plan_holes_after_guide(v)
         return v
 
     def _copy_guide(self, guide: Mapping[str, Any]) -> dict[str, Any]:
@@ -2268,8 +2461,42 @@ class PlaneProject:
             return True
         return False
 
-    def update_plan_holes(self, holes: Sequence[dict[str, Any]]) -> None:
-        """Write canonical (top-frame) mounting holes to all plan views (mirrored for bottom)."""
+    def _sync_plan_holes_after_guide(self, view: dict[str, Any]) -> None:
+        """Keep top/bottom holes physically mirrored after a guide transforms a plan view."""
+        if view.get("role") not in PLAN_ROLES:
+            return
+        top = view if view.get("role") == "top" else self.top_view()
+        top_exists = top is not None
+        if view.get("role") == "bottom" and top_exists:
+            canonical = [dict(h) for h in ((top.get("board") or {}).get("holes") or []) if isinstance(h, dict)]
+        else:
+            canonical = [dict(h) for h in ((view.get("board") or {}).get("holes") or []) if isinstance(h, dict)]
+        self._write_plan_holes(canonical, mode=self.plan_alignment() if top_exists else "same", top_exists=top_exists)
+
+    def _write_plan_holes(
+        self, holes: Sequence[dict[str, Any]], *, mode: str, top_exists: bool,
+    ) -> None:
+        W, D = self.width_mm, self.depth_mm
+        for v in self.plan_views():
+            if not isinstance(v.get("board"), dict):
+                continue
+            out: list[dict[str, Any]] = []
+            for h in holes:
+                g = dict(h)
+                if v["role"] == "bottom" and top_exists:
+                    mapped = transform_plan_points([[float(g["x_mm"]), float(g["y_mm"])]], mode, W, D)[0]
+                    g["x_mm"], g["y_mm"] = round(float(mapped[0]), 4), round(float(mapped[1]), 4)
+                out.append(g)
+            v["board"]["holes"] = out
+            v.setdefault("metrics", {})["holes"] = len(out)
+
+    def update_plan_holes(self, holes: Sequence[dict[str, Any]], *, from_view_id: str | None = None) -> None:
+        """Write mounting holes to all plan views (mirrored for bottom).
+
+        ``holes`` are canonical top-frame coordinates by default.  When
+        ``from_view_id`` identifies a bottom plan view, its local coordinates
+        are mapped back to the top frame first so bottom editing stays aligned.
+        """
         W, D = self.width_mm, self.depth_mm
         top_exists = bool(self.views_for_role("top"))
         clean: list[dict[str, Any]] = []
@@ -2289,19 +2516,69 @@ class PlaneProject:
             h.setdefault("accepted", True)
             clean.append(h)
         mode = self.plan_alignment() if top_exists else "same"
-        for v in self.plan_views():
-            if not isinstance(v.get("board"), dict):
-                continue
-            out = []
-            for h in clean:
-                g = dict(h)
-                if v["role"] == "bottom" and top_exists:
-                    mapped = transform_plan_points([[float(h["x_mm"]), float(h["y_mm"])]], mode, W, D)[0]
-                    g["x_mm"], g["y_mm"] = round(mapped[0], 4), round(mapped[1], 4)
-                out.append(g)
-            v["board"]["holes"] = out
-            v.setdefault("metrics", {})["holes"] = len(out)
+        if from_view_id:
+            src = self.view(from_view_id)
+            if src.get("role") not in PLAN_ROLES:
+                raise ValueError("holes can only be edited on top/bottom plan views")
+            if src.get("role") == "bottom" and top_exists:
+                for h in clean:
+                    mapped = transform_plan_points([[h["x_mm"], h["y_mm"]]], mode, W, D)[0]
+                    h["x_mm"], h["y_mm"] = round(float(mapped[0]), 4), round(float(mapped[1]), 4)
+        self._write_plan_holes(clean, mode=mode, top_exists=top_exists)
         self.save()
+
+    def normalize_plan_holes(self) -> bool:
+        """Repair drifted bottom holes without discarding bottom-only detections."""
+        plan_views = [v for v in self.plan_views() if isinstance(v.get("board"), dict)]
+        if len(plan_views) <= 1:
+            return False
+        top = self.top_view()
+        top_exists = top is not None and isinstance(top.get("board"), dict)
+        mode = self.plan_alignment() if top_exists else "same"
+        W, D = self.width_mm, self.depth_mm
+        top_holes = [dict(h) for h in ((top or {}).get("board", {}).get("holes") or []) if isinstance(h, dict)]
+        bottom_views = [v for v in plan_views if v.get("role") == "bottom"]
+        canonical: list[dict[str, Any]] = [dict(h) for h in top_holes]
+        for bv in bottom_views:
+            for raw in (bv.get("board") or {}).get("holes") or []:
+                if not isinstance(raw, dict):
+                    continue
+                h = dict(raw)
+                mapped = list(transform_plan_points([[float(h.get("x_mm", 0.0)), float(h.get("y_mm", 0.0))]], mode, W, D)[0]) if top_exists else [float(h.get("x_mm", 0.0)), float(h.get("y_mm", 0.0))]
+                h["x_mm"], h["y_mm"] = round(float(mapped[0]), 4), round(float(mapped[1]), 4)
+                hid = str(h.get("id") or "")
+                match = None
+                for c in canonical:
+                    if hid and str(c.get("id") or "") == hid:
+                        match = c
+                        break
+                if match is None:
+                    try:
+                        hx, hy, hd = float(h.get("x_mm", 0.0)), float(h.get("y_mm", 0.0)), float(h.get("diameter_mm", 0.0))
+                        for c in canonical:
+                            cx, cy, cd = float(c.get("x_mm", 0.0)), float(c.get("y_mm", 0.0)), float(c.get("diameter_mm", 0.0))
+                            if math.hypot(hx - cx, hy - cy) <= 1.6 and (abs(hd - cd) <= 1.8 or min(hd, cd) <= 1.2):
+                                match = c
+                                break
+                    except (TypeError, ValueError):
+                        match = None
+                if match is None:
+                    canonical.append(h)
+        if not canonical:
+            return False
+        before = [
+            [(h.get("id"), h.get("x_mm"), h.get("y_mm"), h.get("diameter_mm")) for h in ((v.get("board") or {}).get("holes") or [])]
+            for v in plan_views
+        ]
+        self._write_plan_holes(canonical, mode=mode, top_exists=top_exists)
+        after = [
+            [(h.get("id"), h.get("x_mm"), h.get("y_mm"), h.get("diameter_mm")) for h in ((v.get("board") or {}).get("holes") or [])]
+            for v in plan_views
+        ]
+        if after == before:
+            return False
+        self.save()
+        return True
 
     def join_part_keys(self, member_keys: Sequence[str]) -> list[str]:
         """Manually merge detections (from any views) into one physical component."""
@@ -3442,12 +3719,13 @@ class PlaneProject:
         return 0.0, 0.0, float(local_w), float(local_h)
 
     def _build_llm_inputs(self) -> None:
-        """Create cleaned plane images for the VLM, including overhang margin.
+        """Create rectified images for the VLM, including padded margins.
 
         Plan views use the same padded rectified photo shown in Parts & holes
         (PLANE_PAD_MM around the PCB edge) so connectors that protrude outside
         the PCB outline remain visible to the model instead of being cropped at
-        the detected board edge.  Side views keep their silhouette crop.
+        the detected board edge.  Side views use their padded full-photo canvas
+        so landmarks and the whole board edge stay visible.
         """
         for v in self.views:
             role = str(v.get("role", ""))
@@ -3456,8 +3734,7 @@ class PlaneProject:
             origin = v.get("padded_origin_mm") or []
             size = v.get("padded_size_mm") or []
             use_padded = (
-                role in PLAN_ROLES
-                and bool(padded)
+                bool(padded)
                 and Path(padded).is_file()
                 and len(origin) == 2
                 and len(size) == 2

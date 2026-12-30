@@ -67,7 +67,7 @@ class ViewState:
         v = self.view
         origin = v.get("padded_origin_mm") or []
         size = v.get("padded_size_mm") or []
-        if v.get("role") in PLAN_ROLES and len(origin) == 2 and len(size) == 2:
+        if len(origin) == 2 and len(size) == 2:
             try:
                 x0, y0 = float(origin[0]), float(origin[1])
                 sw, sh = float(size[0]), float(size[1])

@@ -371,6 +371,8 @@ class BoardCanvas(CanvasBase):
     """Rectified board editor with holes, detected candidates, shape vertices and 3D part planes."""
 
     changed = Signal(str)  # "shape" | "hole" | "plane" | "selection"
+    edit_started = Signal()
+    edit_finished = Signal()
     toast = Signal(str)
     error = Signal(str)
     hole_added = Signal()
@@ -1016,7 +1018,9 @@ class BoardCanvas(CanvasBase):
                     self.state.hole_dirty = True
                     moved = True
             if moved:
+                self.edit_started.emit()
                 self.changed.emit("shape" if self.state.shape_edit_mode else ("plane" if self.state.planes_edit_mode else "hole"))
+                self.edit_finished.emit()
                 self.update()
                 event.accept()
                 return
@@ -1101,6 +1105,7 @@ class BoardCanvas(CanvasBase):
             idx = self.find_shape_vertex_at(pos)
             if idx is not None:
                 self.state.selected_shape_vertex = idx
+                self.edit_started.emit()
                 self.drag = {"kind": "vertex", "index": idx, "origin": [float(p) for p in self._poly()[idx]], "press": QPointF(pos), "moved": False}
                 self._apply_hover_cursor()
                 self.update()
@@ -1109,6 +1114,7 @@ class BoardCanvas(CanvasBase):
                 return
             edge = self.find_shape_edge_at(pos)
             if edge is not None:
+                self.edit_started.emit()
                 new_idx = self.insert_shape_point_at(pos)
                 if new_idx is not None:
                     # A normal click leaves the new point exactly on the edge; moving
@@ -1125,6 +1131,7 @@ class BoardCanvas(CanvasBase):
                     self.update()
                     event.accept()
                     return
+                self.edit_finished.emit()
             self.state.selected_shape_vertex = None
             self.hover_kind = None
             self.changed.emit("selection")
@@ -1138,6 +1145,7 @@ class BoardCanvas(CanvasBase):
             if sel is not None:
                 corner = self.find_plane_corner_at(pos, sel)
                 if corner is not None:
+                    self.edit_started.emit()
                     self.drag = {
                         "kind": "plane_resize", "id": str(sel["id"]), "handle": corner,
                         "origin": [float(sel.get("x_mm", 0.0)), float(sel.get("y_mm", 0.0)),
@@ -1151,6 +1159,7 @@ class BoardCanvas(CanvasBase):
             hit = self.find_plane_at(pos)
             if hit is not None:
                 self.state.selected_plane_id = str(hit["id"])
+                self.edit_started.emit()
                 self.drag = {
                     "kind": "plane_move", "id": str(hit["id"]),
                     "origin": [float(hit.get("x_mm", 0.0)), float(hit.get("y_mm", 0.0))],
@@ -1179,6 +1188,7 @@ class BoardCanvas(CanvasBase):
 
             dia = max(2.0, float(self._default_hole_dia()))
             hole = HoleDraft(hid, _clamp(ms[0], 0.0, w), _clamp(ms[1], 0.0, h), dia, "manual")
+            self.edit_started.emit()
             self.state.hole_draft.append(hole)
             self.state.selected_hole_id = hid
             self.state.hole_add_mode = False
@@ -1187,12 +1197,14 @@ class BoardCanvas(CanvasBase):
             self.changed.emit("hole")
             self.hole_added.emit()
             self.update()
+            self.edit_finished.emit()
             event.accept()
             return
 
         hole = self._hole_hit(pos)
         if hole is not None:
             self.state.selected_hole_id = hole.id
+            self.edit_started.emit()
             self.drag = {"kind": "hole", "id": hole.id, "press": QPointF(pos), "moved": False}
             self._apply_hover_cursor()
             self.update()
@@ -1202,6 +1214,7 @@ class BoardCanvas(CanvasBase):
         cand = self._candidate_hit(pos)
         if cand is not None:
             hid = str(cand.get("id"))
+            self.edit_started.emit()
             self.state.hole_draft.append(
                 HoleDraft(hid, float(cand["x_mm"]), float(cand["y_mm"]), float(cand["diameter_mm"]), str(cand.get("source") or "detected"))
             )
@@ -1374,6 +1387,7 @@ class BoardCanvas(CanvasBase):
                 self.changed.emit("shape")
             elif kind == "hole" and moved:
                 self.changed.emit("hole")
+            self.edit_finished.emit()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -1387,7 +1401,9 @@ class BoardCanvas(CanvasBase):
         if event.button() == Qt.MouseButton.LeftButton and self.state.shape_edit_mode:
             # A double-click on an edge should still add exactly one point.
             if self.find_shape_vertex_at(event.position()) is None and self.find_shape_edge_at(event.position()) is not None:
+                self.edit_started.emit()
                 self.insert_shape_point_at(event.position())
+                self.edit_finished.emit()
                 event.accept()
                 return
         super().mouseDoubleClickEvent(event)

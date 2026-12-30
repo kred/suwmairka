@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image, ImageDraw
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QApplication
 
@@ -302,9 +302,17 @@ def test_analyze_is_non_blocking_with_progress_remove_and_ai_explanation(qapp, t
         # Original preview shows the same EXIF/rotation-oriented photo that processing uses.
         win.original_btn.click()
         qapp.processEvents()
+        assert win.original_btn.isChecked() and not win.cleaned_btn.isChecked()
+        assert win.original_btn.property("role") == win.cleaned_btn.property("role") == "modeToggle"
         assert Path(win.analyze_preview.source_path or "").resolve() == Path(win.project.oriented_photo_path(top_v["id"])).resolve()
         win.cleaned_btn.click()
         qapp.processEvents()
+        assert win.cleaned_btn.isChecked() and not win.original_btn.isChecked()
+        # Clicking the already active mode keeps it selected.
+        win.cleaned_btn.click()
+        qapp.processEvents()
+        assert win.cleaned_btn.isChecked() and not win.original_btn.isChecked()
+        assert win._undo_hint and win._redo_hint
 
         # Remove a photo from the Analyze list.
         target_id = next(v["id"] for v in win.project.views if v["role"] == "front")
@@ -532,11 +540,26 @@ def test_parts_view_shows_full_padded_photo_without_cutout_clipping(qapp, tmp_pa
         assert win.edit_canvas.show_uncut_reference is False
         img_off = win.edit_canvas.grab().toImage()
         assert bytes(img_on.constBits()) != bytes(img_off.constBits())
-        # Holes scope uses clipped board view again.
+        # Holes scope keeps the full padded photo visible as well so holes and
+        # landmarks are not cropped by the outline cut.
         win.set_edit_scope("holes")
         qapp.processEvents()
         assert win.edit_canvas.show_uncut_reference is False
-        assert win.edit_canvas.view_pad_mm == 0.0
+        assert win.edit_canvas.view_pad_mm >= 12.0
+        hole_rect = win.edit_canvas.image_rect_mm
+        assert hole_rect is not None and hole_rect[0] < 0 and hole_rect[1] < 0
+        # The full-photo option stays visible as a locked-on indicator for consistency.
+        assert win.edit_uncut_check.isVisible()
+        assert not win.edit_uncut_check.isEnabled()
+        assert win.edit_uncut_check.isChecked()
+        assert "full photo" in win.edit_uncut_check.toolTip().lower()
+        assert "mirror" not in win.edit_hint.text().lower()
+        # Returning to Parts restores the user's full-photo preference.
+        win.set_edit_scope("parts")
+        qapp.processEvents()
+        assert win.edit_uncut_check.isVisible() and win.edit_uncut_check.isEnabled()
+        assert not win.edit_uncut_check.isChecked()
+        assert win.edit_canvas.show_uncut_reference is False
     finally:
         win.close()
         win.deleteLater()
@@ -865,7 +888,9 @@ def test_analyze_guidelines_align_view_and_can_be_cleared(qapp, tmp_path: Path) 
     proj = win.project
     proj.width_mm, proj.depth_mm, proj.height_mm = 55.0, 18.0, 12.0
     blank = tmp_path / "blank.png"
-    Image.new("RGB", (440, 144), (40, 120, 80)).save(blank)
+    pat = Image.new("RGB", (440, 144), (40, 120, 80))
+    ImageDraw.Draw(pat).rectangle([30, 20, 240, 90], fill=(200, 100, 50))
+    pat.save(blank)
     top = proj.add_photo(blank, role="top")
     rect = [[2.0, 0.0], [52.0, 0.0], [52.0, 18.0], [2.0, 18.0]]
     top.update({
@@ -935,6 +960,23 @@ def test_analyze_guidelines_align_view_and_can_be_cleared(qapp, tmp_path: Path) 
         top = win.project.view(view_id)
         assert top["guides"] == {} and "guide_transform" not in top
         assert top["outline_measurements"]["width_mm"] == pytest.approx(50.0)
+        # Guide edits are undoable and restore the warped image files too.
+        img_before = Path(blank).read_bytes()
+        win._on_guide_committed("X", [2.0, 9.0], [52.0, 9.0])
+        qapp.processEvents()
+        img_after = Path(blank).read_bytes()
+        assert img_after != img_before and win.undo_btn.isEnabled()
+        win.undo()
+        qapp.processEvents()
+        assert win.project.view(view_id).get("guides") in ({}, None)
+        assert Path(blank).read_bytes() == img_before
+        win.redo()
+        qapp.processEvents()
+        assert win.project.view(view_id)["guides"]["X"]["length_mm"] is None
+        assert Path(blank).read_bytes() == img_after
+        win.undo()
+        qapp.processEvents()
+        assert win.project.view(view_id).get("guides") in ({}, None)
         # Drawing mode toggles pending state and cancels on Escape via canvas.
         win._on_guide_draw("X")
         qapp.processEvents()
@@ -947,6 +989,118 @@ def test_analyze_guidelines_align_view_and_can_be_cleared(qapp, tmp_path: Path) 
         qapp.processEvents()
         assert win._guide_pending_axis is None
         assert win._guide_rows["X"]["btn"].text() == "Draw"
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_undo_redo_component_removal_preserves_zoom_and_holes_edit_bottom(qapp, tmp_path: Path) -> None:
+    from suwmairka.plane_project import PlaneProject
+
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    proj: PlaneProject = win.project
+    proj.width_mm, proj.depth_mm, proj.height_mm = 55.0, 18.0, 12.0
+    blank = tmp_path / "blank.png"
+    Image.new("RGB", (440, 144), (230, 230, 225)).save(blank)
+    top = proj.add_photo(blank, role="top")
+    bottom = proj.add_photo(blank, role="bottom")
+    for v in (top, bottom):
+        v.update({
+            "processed": True,
+            "method": "calibrated_plan",
+            "outline_mm": [[0, 0], [55, 0], [55, 18], [0, 18]],
+            "plane_image": str(blank),
+            "image_px": [440, 144],
+            "shared_outline": True,
+            "outline_source": "manual_edit",
+            "metrics": {},
+            "board": {
+                "outline_mm": [[0, 0], [55, 0], [55, 18], [0, 18]],
+                "corners_px": [[0.0, 0.0], [440.0, 0.0], [440.0, 144.0], [0.0, 144.0]],
+                "width_mm": 55.0, "height_mm": 18.0, "holes": [],
+                "rectified_px_per_mm": [8.0, 8.0],
+            },
+            "features": [],
+            "plan_alignment": "flipx",
+        })
+    top["features"] = proj._retag_features(top, [
+        {"id": "C1", "kind": "connector", "label": "USB-C", "x_mm": 10.0, "y_mm": 0.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.2, "source": "cv"},
+    ])
+    bottom["features"] = proj._retag_features(bottom, [
+        {"id": "B1", "kind": "connector", "label": "USB-C", "x_mm": 33.0, "y_mm": 0.0, "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.2, "source": "cv"},
+    ])
+    proj.manual_joins = [["V1:C1", "V2:B1"]]
+    proj.update_plan_holes([{"id": "H1", "x_mm": 20.0, "y_mm": 9.0, "diameter_mm": 4.0, "source": "manual"}])
+    proj.save()
+    win.show()
+    qapp.processEvents()
+    try:
+        win.go_step(3)
+        win.set_edit_scope("parts")
+        qapp.processEvents()
+        assert win.parts_list.count() == 1
+        win.edit_canvas.zoom_at(QPointF(200.0, 140.0), 3.0)
+        qapp.processEvents()
+        zoom = win.edit_canvas.view.zoom
+        assert zoom == pytest.approx(3.0)
+        win.parts_list.clearSelection()
+        win.parts_list.item(0).setSelected(True)
+        qapp.processEvents()
+        # Backspace on the canvas removes the selected component without resetting zoom.
+        QApplication.sendEvent(win.edit_canvas, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Backspace, Qt.KeyboardModifier.NoModifier))
+        qapp.processEvents()
+        assert win.parts_list.count() == 0
+        assert win.edit_canvas.view.zoom == pytest.approx(zoom)
+        assert win.undo_btn.isEnabled() and not win.redo_btn.isEnabled()
+        assert "Remove component" in win.undo_btn.toolTip()
+        assert any(hint in win.undo_btn.toolTip() for hint in ("⌘Z", "Ctrl+Z"))
+        win.undo()
+        qapp.processEvents()
+        assert win.parts_list.count() == 1
+        assert win.edit_canvas.view.zoom == pytest.approx(zoom)
+        assert win.redo_btn.isEnabled()
+        assert "Remove component" in win.redo_btn.toolTip()
+        assert any(hint in win.redo_btn.toolTip() for hint in ("⌘⇧Z", "⇧⌘Z", "Ctrl+Shift+Z"))
+        assert any(str(k) == "V1:C1" for k in (win.parts_list.item(0).data(Qt.ItemDataRole.UserRole) or {}).get("member_keys") or [])
+        win.redo()
+        qapp.processEvents()
+        assert win.parts_list.count() == 0
+        win.undo()
+        qapp.processEvents()
+        assert win.parts_list.count() == 1
+
+        # Holes can be edited on both top and bottom; bottom edits mirror to top.
+        win.set_edit_scope("holes")
+        qapp.processEvents()
+        assert win.edit_view_combo.isEnabled() and win.edit_view_combo.count() == 2
+        assert "mirror" in win.edit_hint.text().lower()
+        # Add-hole mode label resets when cancelled with Escape.
+        win.edit_add_btn.click()
+        qapp.processEvents()
+        assert win.edit_add_btn.text() != "+ Add hole"
+        win._edit_escape()
+        qapp.processEvents()
+        assert win.edit_add_btn.text() == "+ Add hole"
+        bottom_idx = win.edit_view_combo.findData("V2")
+        assert bottom_idx >= 0
+        win.edit_view_combo.setCurrentIndex(bottom_idx)
+        qapp.processEvents()
+        assert win._edit_adapter is not None and win._edit_adapter.view["id"] == "V2"
+        bh = win._edit_adapter.hole_draft[0]
+        assert bh.x_mm == pytest.approx(55.0 - 20.0)
+        win._edit_adapter.selected_hole_id = bh.id
+        win._refresh_edit_inspector()
+        qapp.processEvents()
+        _set(win.h_x, "34.0")
+        qapp.processEvents()
+        top_hole = (win.project.top_view().get("board") or {}).get("holes")[0]
+        bottom_hole = next(v for v in win.project.views if v["role"] == "bottom")["board"]["holes"][0]
+        assert top_hole["x_mm"] == pytest.approx(21.0)
+        assert bottom_hole["x_mm"] == pytest.approx(34.0)
+        win.undo()
+        qapp.processEvents()
+        assert (win.project.top_view().get("board") or {}).get("holes")[0]["x_mm"] == pytest.approx(20.0)
+        assert next(v for v in win.project.views if v["role"] == "bottom")["board"]["holes"][0]["x_mm"] == pytest.approx(35.0)
     finally:
         win.close()
         win.deleteLater()

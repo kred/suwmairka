@@ -311,6 +311,33 @@ QPushButton[role="scope"]:checked {{
     border: 1px solid #2b6f99;
 }}
 QPushButton[role="scope"]:disabled {{ color: #56677d; }}
+QPushButton[role="modeToggle"] {{
+    color: {MUTED};
+    background-color: #0a1422;
+    border: 1px solid {LINE};
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QPushButton[role="modeToggle"]:hover {{ color: {TEXT}; background-color: #122035; border-color: #3a5170; }}
+QPushButton[role="modeToggle"]:checked {{
+    color: #b8f7dd;
+    background-color: #0e2f29;
+    border: 1px solid #3a8b73;
+    font-weight: 700;
+}}
+QPushButton[role="modeToggle"]:checked:hover {{
+    color: #d9fff0;
+    background-color: #123a32;
+    border-color: #4aa98c;
+}}
+QPushButton[role="modeToggle"]:focus {{ border: 1px solid {CYAN}; }}
+QPushButton[role="modeToggle"]:disabled {{
+    color: #5c6d84;
+    background-color: #0b1421;
+    border-color: #1e2b3d;
+}}
 QPushButton[size="small"] {{ padding: 5px 9px; font-size: 11px; border-radius: 7px; }}
 QPushButton[size="big"] {{ padding: 12px 16px; font-size: 14px; border-radius: 10px; }}
 QPushButton[size="icon"] {{ padding: 2px; min-width: 28px; max-width: 28px; min-height: 26px; max-height: 28px; font-size: 15px; border-radius: 7px; }}
