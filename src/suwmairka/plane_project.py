@@ -1134,6 +1134,134 @@ class PlaneProject:
         cy = max(0.0, float(local_h) - (z_ref + ch))
         return cy, ch
 
+    # -- guide-aware local <-> raw <-> canonical world coordinate maps ------
+    #
+    # Each view stores geometry in calibrated local coordinates q = T * r,
+    # where r is the nominal rectified plane frame (0..W/D/H) and T is the
+    # view's cumulative guide transform.  Raw frames of all views share the
+    # same nominal physical frame, so cross-view joins must go
+    # q_source -> r_source -> r_target -> q_target.  Mapping calibrated
+    # coordinates directly with the nominal mirror/border formulas only works
+    # when both views happen to have identity T (or matching guide frames).
+
+    @staticmethod
+    def _view_box_to_raw(view: dict[str, Any], box: Mapping[str, Any]) -> dict[str, float]:
+        sx, tx, sy, ty = axis_scale_translation(view)
+        x, y = float(box.get("x_mm", 0.0)), float(box.get("y_mm", 0.0))
+        w, h = float(box.get("w_mm", 0.0)), float(box.get("h_mm", 0.0))
+        rx0, rx1 = (x - tx) / sx, (x + w - tx) / sx
+        ry0, ry1 = (y - ty) / sy, (y + h - ty) / sy
+        return {
+            "x_mm": min(rx0, rx1), "y_mm": min(ry0, ry1),
+            "w_mm": abs(rx1 - rx0), "h_mm": abs(ry1 - ry0),
+        }
+
+    @staticmethod
+    def _view_box_from_raw(view: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, float]:
+        sx, tx, sy, ty = axis_scale_translation(view)
+        x, y = float(raw.get("x_mm", 0.0)), float(raw.get("y_mm", 0.0))
+        w, h = float(raw.get("w_mm", 0.0)), float(raw.get("h_mm", 0.0))
+        qx0, qx1 = sx * x + tx, sx * (x + w) + tx
+        qy0, qy1 = sy * y + ty, sy * (y + h) + ty
+        return {
+            "x_mm": min(qx0, qx1), "y_mm": min(qy0, qy1),
+            "w_mm": abs(qx1 - qx0), "h_mm": abs(qy1 - qy0),
+        }
+
+    def _plan_box_to_top_world(self, view: dict[str, Any], box: Mapping[str, Any]) -> dict[str, float]:
+        raw = self._view_box_to_raw(view, box)
+        if str(view.get("role", "")) == "bottom":
+            raw = transform_plan_boxes([raw], self.plan_alignment(), self.width_mm, self.depth_mm)[0]
+        top = self.top_view()
+        if top is None:
+            return {k: float(raw[k]) for k in ("x_mm", "y_mm", "w_mm", "h_mm")}
+        return self._view_box_from_raw(top, raw)
+
+    def _top_world_box_to_plan(self, view: dict[str, Any], box: Mapping[str, Any]) -> dict[str, float]:
+        top = self.top_view()
+        raw = self._view_box_to_raw(top, box) if top is not None else {
+            k: float(box.get(k, 0.0)) for k in ("x_mm", "y_mm", "w_mm", "h_mm")
+        }
+        if str(view.get("role", "")) == "bottom":
+            raw = transform_plan_boxes([raw], self.plan_alignment(), self.width_mm, self.depth_mm)[0]
+        return self._view_box_from_raw(view, raw)
+
+    def _side_vertical_rect_for_view(
+        self, view: dict[str, Any], height_mm: float, side: str,
+    ) -> tuple[float, float]:
+        role = str(view.get("role", ""))
+        _lw, local_h = plane_dims(role, self.width_mm, self.depth_mm, self.height_mm)
+        _sx, _tx, sy, ty = axis_scale_translation(view)
+        z_ref = max(0.0, min(float(self.height_mm), float(self.board_top_z_mm)))
+        raw_board_top_y = float(self.height_mm) - z_ref
+        q_board_top_y = sy * raw_board_top_y + ty
+        ch = max(0.2, min(float(local_h), float(height_mm or 2.0)))
+        if str(side) == "bottom":
+            thickness = max(0.2, float(self.board_thickness_mm))
+            q_base = sy * (raw_board_top_y + thickness) + ty
+            return q_base, ch
+        max_above = max(0.2, min(float(local_h), q_board_top_y))
+        ch = max(0.2, min(ch, max_above))
+        cy = max(0.0, q_board_top_y - ch)
+        return cy, ch
+
+    def _side_box_for_world(
+        self,
+        view: dict[str, Any],
+        box: Mapping[str, Any],
+        *,
+        height_mm: float,
+        side: str,
+    ) -> dict[str, float]:
+        """Map a canonical top-world box to a side view's calibrated local box."""
+        role = str(view.get("role", ""))
+        W, D = self.width_mm, self.depth_mm
+        top = self.top_view()
+        raw_top = self._view_box_to_raw(top, box) if top is not None else {
+            k: float(box.get(k, 0.0)) for k in ("x_mm", "y_mm", "w_mm", "h_mm")
+        }
+        x, y = raw_top["x_mm"], raw_top["y_mm"]
+        w, h = raw_top["w_mm"], raw_top["h_mm"]
+        if role == "front":
+            ru0, ru1 = W - (x + w), W - x
+        elif role == "back":
+            ru0, ru1 = x, x + w
+        elif role == "right":
+            ru0, ru1 = y, y + h
+        else:  # left
+            ru0, ru1 = D - (y + h), D - y
+        raw_side = {"x_mm": min(ru0, ru1), "y_mm": 0.0, "w_mm": abs(ru1 - ru0), "h_mm": 1.0}
+        q = self._view_box_from_raw(view, raw_side)
+        cy, ch = self._side_vertical_rect_for_view(view, height_mm, side)
+        return {"x_mm": q["x_mm"], "y_mm": cy, "w_mm": q["w_mm"], "h_mm": ch}
+
+    def _side_feature_to_world_axis(
+        self, view: dict[str, Any], feature: Mapping[str, Any], group: Mapping[str, Any],
+    ) -> tuple[float, float, float, float]:
+        role = str(view.get("role", ""))
+        W, D = self.width_mm, self.depth_mm
+        raw_side = self._view_box_to_raw(view, feature)
+        u0, uw = raw_side["x_mm"], raw_side["w_mm"]
+        x0, y0 = float(group.get("x_mm", 0.0)), float(group.get("y_mm", 0.0))
+        w, d = float(group.get("w_mm", 0.0)), float(group.get("h_mm", 0.0))
+        if role == "front":
+            raw_x0, raw_w = W - (u0 + uw), uw
+            raw_top = {"x_mm": raw_x0, "y_mm": y0, "w_mm": raw_w, "h_mm": d}
+            q = self._view_box_from_raw(self.top_view(), raw_top) if self.top_view() is not None else raw_top
+            return q["x_mm"], y0, q["w_mm"], d
+        if role == "back":
+            raw_top = {"x_mm": u0, "y_mm": y0, "w_mm": uw, "h_mm": d}
+            q = self._view_box_from_raw(self.top_view(), raw_top) if self.top_view() is not None else raw_top
+            return q["x_mm"], y0, q["w_mm"], d
+        if role == "right":
+            raw_top = {"x_mm": x0, "y_mm": u0, "w_mm": w, "h_mm": uw}
+            q = self._view_box_from_raw(self.top_view(), raw_top) if self.top_view() is not None else raw_top
+            return x0, q["y_mm"], w, q["h_mm"]
+        raw_y0 = D - (u0 + uw)
+        raw_top = {"x_mm": x0, "y_mm": raw_y0, "w_mm": w, "h_mm": uw}
+        q = self._view_box_from_raw(self.top_view(), raw_top) if self.top_view() is not None else raw_top
+        return x0, q["y_mm"], w, q["h_mm"]
+
     def _side_profile_metrics(self, img: np.ndarray) -> dict[str, Any] | None:
         seg = _side_object_mask(img)
         if seg is None:
@@ -1191,7 +1319,8 @@ class PlaneProject:
         }
 
     def _score_side_role(
-        self, profile: np.ndarray, role: str, connectors: list[dict[str, Any]], *, all_projected: bool = False
+        self, profile: np.ndarray, role: str, connectors: list[dict[str, Any]], *,
+        all_projected: bool = False, view: dict[str, Any] | None = None,
     ) -> tuple[float, list[tuple[float, float]]]:
         W, D = self.width_mm, self.depth_mm
         ivs: list[tuple[float, float]] = []
@@ -1204,7 +1333,16 @@ class PlaneProject:
                     wall = _wall_for_connector(c, W, D)
                 if wall != role:
                     continue
-            a, b, _lw = self._wall_interval_for_box(c, role, W, D)
+            if view is not None:
+                mapped = self._side_box_for_world(
+                    view, c,
+                    height_mm=float(c.get("height_mm", 6.0) or 6.0),
+                    side=str(c.get("side", "top")),
+                )
+                raw = self._view_box_to_raw(view, mapped)
+                a, b = float(raw["x_mm"]), float(raw["x_mm"] + raw["w_mm"])
+            else:
+                a, b, _lw = self._wall_interval_for_box(c, role, W, D)
             ivs.append((max(0.0, a), min(lw, b)))
         if not ivs or len(profile) < 10:
             return -1.0, ivs
@@ -1309,9 +1447,11 @@ class PlaneProject:
                         a_c, b_c, _lw = self._wall_interval_for_box(c, role, self.width_mm, self.depth_mm)
                         primary_width += max(0.0, b_c - a_c)
                 role_prior = 0.35 * min(1.0, primary_width / max(1e-6, lw_role))
+                role_view = {**v, "role": role}
                 for cand in candidates:
                     score, ivs = self._score_side_role(
-                        cand["profile"]["upper_profile"], role, connectors, all_projected=not face_like
+                        cand["profile"]["upper_profile"], role, connectors,
+                        all_projected=not face_like, view=role_view,
                     )
                     score = float(score) + role_prior if score > -0.5 else float(score)
                     role_scores[role] = max(role_scores.get(role, -1.0), score)
@@ -1549,11 +1689,18 @@ class PlaneProject:
             g_sx = abs(g_sx) if abs(g_sx) > 1e-6 else 1.0
             g_sy = abs(g_sy) if abs(g_sy) > 1e-6 else 1.0
             wall_conns = [c for c in connectors if self._wall_for_part(c) == role]
-            all_intervals = [self._wall_interval_for_box(c, role, self.width_mm, self.depth_mm)[:2] for c in connectors]
+
+            def _interval_for(c: dict[str, Any]) -> tuple[float, float]:
+                mapped = self._side_box_for_world(
+                    v, c,
+                    height_mm=float(c.get("height_mm", 6.0) or 6.0),
+                    side=str(c.get("side", "top")),
+                )
+                return float(mapped["x_mm"]), float(mapped["x_mm"] + mapped["w_mm"])
             # Choose direct vs mirrored wall coordinate direction by template match.
-            direct_score, _ = self._score_side_role(prof["upper_profile"], role, connectors)
+            direct_score, _ = self._score_side_role(prof["upper_profile"], role, connectors, view=v)
             flipped_profile = prof["upper_profile"][::-1]
-            mirrored_score, _ = self._score_side_role(flipped_profile, role, connectors)
+            mirrored_score, _ = self._score_side_role(flipped_profile, role, connectors, view=v)
             mirrored = bool(mirrored_score > direct_score + 1e-6)
 
             def u_to_px(u_mm: float) -> float:
@@ -1587,7 +1734,7 @@ class PlaneProject:
 
             segments: list[dict[str, Any]] = []
             for c in wall_conns:
-                a, b, _ = self._wall_interval_for_box(c, role, self.width_mm, self.depth_mm)
+                a, b = _interval_for(c)
                 pa, pb = sorted((u_to_px(a), u_to_px(b)))
                 ia = max(x0, int(round(pa)))
                 ib = min(x1, int(round(pb)))
@@ -1990,6 +2137,7 @@ class PlaneProject:
                 if src == "manual":
                     preserved.append(f)
                 elif (src == "assigned" or bool(f.get("confirmed"))) and _links_plan(f):
+                    f["geometry_locked"] = True
                     preserved.append(f)
             v.pop("guides", None)
             v.pop("guide_transform", None)
@@ -2070,7 +2218,9 @@ class PlaneProject:
         )
         Image.fromarray(warped).save(path)
 
-    def _transform_view_by_matrix(self, view: dict[str, Any], C: np.ndarray) -> None:
+    def _transform_view_by_matrix(
+        self, view: dict[str, Any], C: np.ndarray, *, transform_side_features: bool = False,
+    ) -> None:
         """Apply a local-plane correction to the processed view outputs."""
         if is_identity(C):
             return
@@ -2097,7 +2247,7 @@ class PlaneProject:
             view["outline_mm"] = normalize_polygon_mm(mapped, local_w, local_h, margin_mm=margin)
         sx, tx = float(C[0, 0]), float(C[0, 2])
         sy, ty = float(C[1, 1]), float(C[1, 2])
-        if role in PLAN_ROLES:
+        if role in PLAN_ROLES or (role in SIDE_ROLES and transform_side_features):
             for f in view.get("features") or []:
                 if not isinstance(f, dict):
                     continue
@@ -2106,6 +2256,8 @@ class PlaneProject:
                     f["y_mm"] = round(float(f.get("y_mm", 0.0)) * sy + ty, 4)
                     f["w_mm"] = round(abs(float(f.get("w_mm", 0.0))) * abs(sx), 4)
                     f["h_mm"] = round(abs(float(f.get("h_mm", 0.0))) * abs(sy), 4)
+                    if role in SIDE_ROLES and "height_mm" in f:
+                        f["height_mm"] = f["h_mm"]
                 except (TypeError, ValueError):
                     continue
             board = view.get("board")
@@ -2168,7 +2320,7 @@ class PlaneProject:
         )
         new_guides = transform_guides(cleaned, C) if cleaned else {}
         if not is_identity(C):
-            self._transform_view_by_matrix(v, C)
+            self._transform_view_by_matrix(v, C, transform_side_features=True)
         v["guides"] = new_guides
         T_new = C @ T_old
         if is_identity(T_new):
@@ -2412,7 +2564,11 @@ class PlaneProject:
             )
             if vertical_only:
                 new_f["confirmed"] = True
-            elif moved or height_changed:
+            if v["role"] in SIDE_ROLES and (vertical_only or moved or height_changed):
+                # Explicit side-view placement is a manual geometry override;
+                # automatic plan regeneration must not silently discard it.
+                new_f["geometry_locked"] = True
+            if not vertical_only and (moved or height_changed):
                 changed.append((new_f, old_f, moved, height_changed))
         v["features"] = out
         synced = False
@@ -2500,13 +2656,12 @@ class PlaneProject:
         return None
 
     def _plan_physical_box(self, view: dict[str, Any], feature: dict[str, Any]) -> dict[str, Any]:
-        transform = "same" if view.get("role") == "top" else self.plan_alignment()
-        mapped = transform_plan_boxes([feature], transform, self.width_mm, self.depth_mm)[0]
+        mapped = self._plan_box_to_top_world(view, feature)
         return {
-            "x_mm": float(mapped.get("x_mm", 0.0)),
-            "y_mm": float(mapped.get("y_mm", 0.0)),
-            "w_mm": float(mapped.get("w_mm", 0.0)),
-            "h_mm": float(mapped.get("h_mm", 0.0)),
+            "x_mm": float(mapped["x_mm"]),
+            "y_mm": float(mapped["y_mm"]),
+            "w_mm": float(mapped["w_mm"]),
+            "h_mm": float(mapped["h_mm"]),
         }
 
     def _physical_box_from_side(
@@ -2515,19 +2670,10 @@ class PlaneProject:
         if group is None:
             return None
         role = str(view.get("role", ""))
-        W, D, H = self.width_mm, self.depth_mm, self.height_mm
-        u0 = float(feature.get("x_mm", 0.0))
-        along = float(feature.get("w_mm", 0.0))
-        x0, y0 = float(group.get("x_mm", 0.0)), float(group.get("y_mm", 0.0))
-        w, d = float(group.get("w_mm", 0.0)), float(group.get("h_mm", 0.0))
-        if role == "front":
-            x0, w = W - (u0 + along), along
-        elif role == "back":
-            x0, w = u0, along
-        elif role == "right":
-            y0, d = u0, along
-        elif role == "left":
-            y0, d = D - (u0 + along), along
+        if role not in SIDE_ROLES:
+            return None
+        x0, y0, w, d = self._side_feature_to_world_axis(view, feature, group)
+        H = self.height_mm
         height = max(0.2, min(float(H), float(feature.get("h_mm", group.get("height_mm", 2.0)) or 2.0)))
         return {
             "x0": x0, "y0": y0, "w": max(0.2, w), "d": max(0.2, d),
@@ -2538,14 +2684,11 @@ class PlaneProject:
     def _apply_physical_box_to_plan(
         self, target_view: dict[str, Any], target: dict[str, Any], phys: dict[str, Any], *, update_height: bool,
     ) -> None:
-        W, D = self.width_mm, self.depth_mm
-        geom = {
+        world_box = {
             "x_mm": float(phys["x0"]), "y_mm": float(phys["y0"]),
             "w_mm": float(phys["w"]), "h_mm": float(phys["d"]),
         }
-        if target_view.get("role") == "bottom":
-            mapped = transform_plan_boxes([geom], self.plan_alignment(), W, D)[0]
-            geom["x_mm"], geom["y_mm"] = mapped["x_mm"], mapped["y_mm"]
+        geom = self._top_world_box_to_plan(target_view, world_box)
         for key in ("x_mm", "y_mm", "w_mm", "h_mm"):
             target[key] = round(float(geom[key]), 4)
         if update_height:
@@ -2555,21 +2698,19 @@ class PlaneProject:
     def _apply_physical_box_to_side(
         self, target_view: dict[str, Any], target: dict[str, Any], phys: dict[str, Any],
     ) -> None:
-        W, D, H = self.width_mm, self.depth_mm, self.height_mm
         role = str(target_view.get("role", ""))
-        local_w, local_h = plane_dims(role, W, D, H)
-        x0, y0 = float(phys["x0"]), float(phys["y0"])
-        w, d = float(phys["w"]), float(phys["d"])
-        if role == "front":
-            cx, cw = W - (x0 + w), w
-        elif role == "back":
-            cx, cw = x0, w
-        elif role == "right":
-            cx, cw = y0, d
-        else:  # left
-            cx, cw = D - (y0 + d), d
+        local_w, _local_h = plane_dims(role, self.width_mm, self.depth_mm, self.height_mm)
+        world_box = {
+            "x_mm": float(phys["x0"]), "y_mm": float(phys["y0"]),
+            "w_mm": float(phys["w"]), "h_mm": float(phys["d"]),
+        }
         side = str(target.get("side") or phys.get("side") or "top")
-        cy, ch = self._side_vertical_rect(float(phys.get("height", 2.0) or 2.0), side, local_h)
+        mapped = self._side_box_for_world(
+            target_view, world_box,
+            height_mm=float(phys.get("height", 2.0) or 2.0), side=side,
+        )
+        cx, cw = mapped["x_mm"], mapped["w_mm"]
+        cy, ch = mapped["y_mm"], mapped["h_mm"]
         cx = max(0.0, min(max(0.0, local_w - 0.2), cx))
         cw = max(0.2, min(cw, max(0.2, local_w - cx)))
         target["x_mm"] = round(cx, 4)
@@ -2655,15 +2796,26 @@ class PlaneProject:
                     else:
                         # Shift along the wall only; preserve each wall feature's
                         # own width and vertical placement (which may be tuned).
+                        # Canonical top-world deltas pass through raw nominal
+                        # coordinates and the side view's own calibration.
+                        top = self.top_view()
+                        if top is not None:
+                            top_sx, _ttx, top_sy, _tty = axis_scale_translation(top)
+                            raw_dx = dx / top_sx
+                            raw_dy = dy / top_sy
+                        else:
+                            raw_dx, raw_dy = dx, dy
                         role = str(tv.get("role", ""))
                         if role == "front":
-                            shift = -dx
+                            side_raw_delta = -raw_dx
                         elif role == "back":
-                            shift = dx
+                            side_raw_delta = raw_dx
                         elif role == "right":
-                            shift = dy
+                            side_raw_delta = raw_dy
                         else:  # left
-                            shift = -dy
+                            side_raw_delta = -raw_dy
+                        side_sx, _stx, _ssy, _sty = axis_scale_translation(tv)
+                        shift = side_sx * side_raw_delta
                         if abs(shift) > 1e-9:
                             nx = max(0.0, min(max(0.0, local_w - old_w), old_x + shift))
                             tf["x_mm"] = round(nx, 4)
@@ -2865,6 +3017,7 @@ class PlaneProject:
                 sf["assigned_from"] = canonical_key
                 sf["projected_from"] = canonical_key
                 sf["confirmed"] = True
+                sf["geometry_locked"] = True
                 if not sf.get("wall"):
                     sf["wall"] = str(sv.get("role", ""))
         # Joining several detections in the same view should look like one box
@@ -3285,26 +3438,24 @@ class PlaneProject:
             raise ValueError("Place this part on Top or Bottom first, then add side views.")
         source_key, sv, sf = plan_entries[0]
         srole = str(sv.get("role", ""))
-        top_box = transform_plan_boxes([sf], mode if srole == "bottom" else "same", W, D)[0]
+        top_box = self._plan_box_to_top_world(sv, sf)
         wall_role = str(wall or target_role)
         if wall_role not in SIDE_ROLES:
             raise ValueError("wall must be front/back/left/right")
         local_w, local_h = plane_dims(wall_role, W, D, H)
-        x0, y0 = float(top_box.get("x_mm", 0.0)), float(top_box.get("y_mm", 0.0))
-        w, d = float(top_box.get("w_mm", 1.0)), float(top_box.get("h_mm", 1.0))
-        if wall_role == "front":
-            cx, cw = W - (x0 + w), w
-        elif wall_role == "back":
-            cx, cw = x0, w
-        elif wall_role == "right":
-            cx, cw = y0, d
-        else:
-            cx, cw = D - (y0 + d), d
-        cy, ch = self._side_vertical_rect(float(top_box.get("height_mm", 6.0) or 6.0), srole, local_h)
+        mapped = self._side_box_for_world(
+            target, top_box,
+            height_mm=float(sf.get("height_mm", top_box.get("height_mm", 6.0)) or 6.0),
+            side=srole,
+        )
+        cx, cw = float(mapped["x_mm"]), float(mapped["w_mm"])
+        cy, ch = float(mapped["y_mm"]), float(mapped["h_mm"])
         z_ref = max(0.0, min(H, self.board_top_z_mm))
         bottom_z = 0.0 if srole == "bottom" else z_ref
         cx = max(0.0, min(local_w - 0.2, cx))
         cw = max(0.2, min(cw, local_w - cx))
+        # Assigned placements carry an explicit user wall/placement choice.
+        geometry_locked = bool(target_role in SIDE_ROLES and existing is not None)
         plan_keys = sorted(k for k, _sv, _sf in plan_entries)
         payload = {
             "kind": str(sf.get("kind") or "connector"),
@@ -3314,6 +3465,7 @@ class PlaneProject:
             "height_mm": round(ch, 3), "z_mm": round(bottom_z, 3),
             "confidence": float(sf.get("confidence", 0.5) or 0.5),
             "source": "assigned", "confirmed": True,
+            "geometry_locked": geometry_locked,
             "color": str(sf.get("color") or KIND_COLORS.get("connector", "#f97316")),
             "assigned_from": source_key, "wall": wall_role, "side": srole,
             "projected_from": source_key,
@@ -3343,6 +3495,7 @@ class PlaneProject:
                     continue
                 if self._feature_links_to_group(f, all_keys, group_ids, local_ids):
                     f["confirmed"] = True
+                    f["geometry_locked"] = True
                     if not f.get("wall"):
                         f["wall"] = role_v
         for key in plan_keys:
@@ -4448,7 +4601,7 @@ class PlaneProject:
                     float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0)),
                     float(f.get("w_mm", 0.0)), float(f.get("h_mm", 0.0)),
                 ]
-                mapped = transform_plan_boxes([g], transform, W, D)[0]
+                mapped = self._plan_box_to_top_world(v, g)
                 g["x_mm"], g["y_mm"] = float(mapped["x_mm"]), float(mapped["y_mm"])
                 g["w_mm"], g["h_mm"] = float(mapped["w_mm"]), float(mapped["h_mm"])
                 g["physical_rect_mm"] = [g["x_mm"], g["y_mm"], g["w_mm"], g["h_mm"]]
@@ -4503,8 +4656,17 @@ class PlaneProject:
                     return True, max(iou, min_ov * 0.85) + label_bonus
                 return False, 0.0
             if ca and cb:
-                if iou >= 0.25 or min_ov >= 0.50:
-                    return True, max(iou, min_ov * 0.85) + 0.20
+                la, lb = _label_key(a), _label_key(b)
+                same_label = not la or not lb or la == lb or la in lb or lb in la
+                if same_label:
+                    if iou >= 0.25 or min_ov >= 0.50:
+                        return True, max(iou, min_ov * 0.85) + 0.20
+                    return False, 0.0
+                # Different connector labels (e.g. a misdetected USB-A and
+                # "Power connector" at an overhanging edge) may only merge on
+                # near-identical overlap, not just any >25% connector IoU.
+                if iou >= 0.65:
+                    return True, max(iou, min_ov * 0.85) + 0.10
                 return False, 0.0
             if ca or cb:
                 if iou >= 0.28 or (min_ov >= 0.50 and ratio <= 2.6):
@@ -4832,38 +4994,104 @@ class PlaneProject:
             return None
         return _wall_for_connector(part, self.width_mm, self.depth_mm)
 
-    def project_cutouts(self) -> None:
+    def project_cutouts(self, *, refresh_only: bool = False) -> bool:
+        """Refresh side-wall cutouts from the current plan assembly.
+
+        Linked auto-projected cutouts are regenerated from current geometry even
+        when they were previously confirmed: ``confirmed`` records user review,
+        not a frozen rectangle.  Only cutouts explicitly marked
+        ``geometry_locked`` (edited directly on the side view) or detached
+        standalone cutouts keep their stored coordinates.  Reused feature IDs
+        keep manual joins/splits and assignments stable across refreshes.
+        With ``refresh_only=True`` existing projections are healed in place but
+        no brand-new cutouts are added (used when opening a saved project).
+        """
         # Use all physical connectors (top side plus bottom-only connectors
         # from the joint top/bottom assembly) so both sides generate wall cutouts.
         conns = [c for c in self.joint_parts() if self._is_connector_feature(c) or any(str(k) in self.part_walls for k in (c.get("member_keys") or []))]
         z_ref = max(0.0, min(self.height_mm, self.board_top_z_mm))
         split_pairs = {frozenset(pair) for pair in self.manual_splits if len(pair) >= 2}
+        changed_any = False
         for v in self.views:
             role = v["role"]
             if role in PLAN_ROLES:
                 continue
             local_w, local_h = plane_dims(role, self.width_mm, self.depth_mm, self.height_mm)
+            old_features = [f for f in (v.get("features") or []) if isinstance(f, dict)]
+
+            def _link_score(f: dict[str, Any], c: dict[str, Any]) -> int:
+                keys = {str(k) for k in (c.get("member_keys") or [])}
+                score = 0
+                pf = str(f.get("projected_from") or "")
+                if pf and (pf == str(c.get("id") or "") or pf in keys):
+                    score = max(score, 3)
+                if str(f.get("assigned_from") or "") in keys:
+                    score = max(score, 2)
+                if keys & {str(k) for k in (f.get("source_part_keys") or [])}:
+                    score = max(score, 2)
+                return score
+
+            def _linked(f: dict[str, Any], c: dict[str, Any]) -> bool:
+                return _link_score(f, c) > 0
+
             kept: list[dict[str, Any]] = []
-            for f in v.get("features") or []:
+            stale_projected: list[dict[str, Any]] = []
+            for f in old_features:
                 src = str(f.get("source") or "")
-                if src == "projected" and not f.get("confirmed"):
-                    # Auto-projected cutouts are regenerated below; manually
-                    # confirmed ones and assigned features are kept.
+                if src == "projected" and not f.get("geometry_locked"):
+                    linked = bool(
+                        f.get("projected_from") or f.get("assigned_from")
+                        or any(str(k) for k in (f.get("source_part_keys") or []))
+                    )
+                    confirmed = bool(f.get("confirmed"))
+                    if not linked:
+                        if not confirmed:
+                            stale_projected.append(f)
+                            continue
+                        kept.append(f)
+                        continue
+                    if not confirmed:
+                        stale_projected.append(f)
+                        continue
+                    # Confirmed cutouts usually reflect a deliberate user
+                    # placement.  Refresh them only when their stored member
+                    # links are stale while their current primary link still
+                    # exists (e.g. a projection created from an old split/merge
+                    # whose bottom/side members no longer belong to the part).
+                    matches = [c for c in conns if _link_score(f, c) > 0]
+                    if not matches:
+                        kept.append(f)  # orphaned confirmed placement stays standalone
+                        continue
+
+                    def _candidate_rank(c: dict[str, Any]) -> tuple[int, float]:
+                        mapped = self._side_box_for_world(
+                            v, c,
+                            height_mm=float(c.get("height_mm", 6.0) or 6.0),
+                            side=str(c.get("side", "top")),
+                        )
+                        ax0, ay0 = float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0))
+                        ax1, ay1 = ax0 + float(f.get("w_mm", 0.0)), ay0 + float(f.get("h_mm", 0.0))
+                        bx0, by0 = float(mapped["x_mm"]), float(mapped["y_mm"])
+                        bx1, by1 = bx0 + float(mapped["w_mm"]), by0 + float(mapped["h_mm"])
+                        inter = max(0.0, min(ax1, bx1) - max(ax0, bx0)) * max(0.0, min(ay1, by1) - max(ay0, by0))
+                        area_a = max(1e-6, (ax1 - ax0) * (ay1 - ay0))
+                        area_b = max(1e-6, (bx1 - bx0) * (by1 - by0))
+                        return _link_score(f, c), inter / max(1e-9, area_a + area_b - inter)
+
+                    best = max(matches, key=_candidate_rank)
+                    current_keys = {str(k) for k in (best.get("member_keys") or [])}
+                    stored_keys = {str(k) for k in (f.get("source_part_keys") or []) if str(k)}
+                    primary = str(f.get("projected_from") or f.get("assigned_from") or "")
+                    primary_ok = bool(primary) and (primary == str(best.get("id") or "") or primary in current_keys)
+                    if primary_ok and stored_keys - current_keys:
+                        stale_projected.append(f)
+                        continue
+                    kept.append(f)
                     continue
                 kept.append(f)
 
-            def _linked(f: dict[str, Any], c: dict[str, Any]) -> bool:
-                keys = {str(k) for k in (c.get("member_keys") or [])}
-                pf = str(f.get("projected_from") or "")
-                if pf and (pf == str(c.get("id") or "") or pf in keys):
-                    return True
-                if str(f.get("assigned_from") or "") in keys:
-                    return True
-                if keys & {str(k) for k in (f.get("source_part_keys") or [])}:
-                    return True
-                return False
-
             projected: list[dict[str, Any]] = []
+            used_ids: set[str] = {str(f.get("id")) for f in kept if f.get("id")}
             for c in conns:
                 wall = self._wall_for_part(c)
                 if not wall or wall != role:
@@ -4871,35 +5099,55 @@ class PlaneProject:
                 c_keys = {str(k) for k in (c.get("member_keys") or [])}
                 if any(
                     frozenset((f"{v['id']}:{f.get('id')}", ck)) in split_pairs
-                    for f in v.get("features") or [] if isinstance(f, dict)
+                    for f in old_features
                     for ck in c_keys
                 ):
                     # A cutout explicitly split from this part stays standalone;
                     # do not silently regenerate another projected copy.
                     continue
                 if any(_linked(f, c) for f in kept if not f.get("disabled")):
-                    # Keep an existing manual/confirmed or explicitly assigned
-                    # cutout instead of creating a duplicate.
+                    # Keep an existing manual/locked/assigned cutout instead of
+                    # creating a duplicate.
                     continue
-                x0, y0 = float(c["x_mm"]), float(c["y_mm"])
-                w, d = float(c["w_mm"]), float(c["h_mm"])
-                if role == "front":
-                    cx, cw = self.width_mm - (x0 + w), w
-                elif role == "back":
-                    cx, cw = x0, w
-                elif role == "right":
-                    cx, cw = y0, d
-                else:  # left
-                    cx, cw = self.depth_mm - (y0 + d), d
+                if refresh_only and not any(
+                    _link_score(f, c) > 0 and str(f.get("id")) not in used_ids
+                    for f in stale_projected
+                ):
+                    continue
                 conn_side = str(c.get("side", "top"))
-                cy, ch = self._side_vertical_rect(float(c.get("height_mm", 6.0) or 6.0), conn_side, local_h)
+                mapped = self._side_box_for_world(
+                    v, c,
+                    height_mm=float(c.get("height_mm", 6.0) or 6.0),
+                    side=conn_side,
+                )
+                cx, cw = float(mapped["x_mm"]), float(mapped["w_mm"])
+                cy, ch = float(mapped["y_mm"]), float(mapped["h_mm"])
                 bottom_z = 0.0 if conn_side == "bottom" else z_ref
-                cx = max(0.0, min(local_w - 0.2, cx))
-                cw = max(0.2, min(cw, local_w - cx))
-                n = self._next_feature_num()
+                cx = max(0.0, min(max(0.0, local_w - 0.2), cx))
+                cw = max(0.2, min(cw, max(0.2, local_w - cx)))
+                prev = None
+                best_score = 0
+                for cand in stale_projected:
+                    if str(cand.get("id")) in used_ids:
+                        continue
+                    score = _link_score(cand, c)
+                    if score > best_score:
+                        best_score, prev = score, cand
+                if prev is not None:
+                    fid = str(prev.get("id") or "")
+                    n = int(prev.get("n") or 0) or (int(fid[1:]) if fid.startswith("F") and fid[1:].isdigit() else 0)
+                    confirmed = bool(prev.get("confirmed", False))
+                else:
+                    n = self._next_feature_num()
+                    fid = f"F{n}"
+                    confirmed = False
+                if not n:
+                    n = self._next_feature_num()
+                    fid = f"F{n}"
+                used_ids.add(fid)
                 projected.append(
                     {
-                        "id": f"F{n}",
+                        "id": fid,
                         "n": n,
                         "kind": "connector",
                         "label": f"{c.get('label', 'Connector')} cutout",
@@ -4911,7 +5159,7 @@ class PlaneProject:
                         "z_mm": round(bottom_z, 3),
                         "confidence": float(c.get("confidence", 0.5)),
                         "source": "projected",
-                        "confirmed": False,
+                        "confirmed": confirmed,
                         "color": str(c.get("color") or KIND_COLORS.get("connector", "#f97316")),
                         "projected_from": c.get("id"),
                         "source_part_keys": [str(k) for k in (c.get("member_keys") or [])],
@@ -4919,7 +5167,11 @@ class PlaneProject:
                         "side": conn_side,
                     }
                 )
-            v["features"] = kept + projected
+            new_features = kept + projected
+            if new_features != old_features:
+                v["features"] = new_features
+                changed_any = True
+        return changed_any
 
     def rebuild_geometry(
         self,
@@ -5181,14 +5433,28 @@ def _wall_for_connector(conn: dict[str, Any], width_mm: float, depth_mm: float) 
     x, y = float(conn["x_mm"]), float(conn["y_mm"])
     w, d = float(conn["w_mm"]), float(conn["h_mm"])
     dists = {
-        "front": y,  # top edge in the top view (y=0)
-        "back": depth_mm - (y + d),
-        "left": x,
-        "right": width_mm - (x + w),
+        "front": max(0.0, y),  # top edge in the top view (y=0)
+        "back": max(0.0, depth_mm - (y + d)),
+        "left": max(0.0, x),
+        "right": max(0.0, width_mm - (x + w)),
     }
-    # Tie-break shared corner edges by the larger contact length along that wall.
+    # Overhanging connectors can be outside two walls at a corner; clamp the
+    # negative gap to zero so the shared edge is resolved by contact length.
     contact = {"front": w, "back": w, "left": d, "right": d}
-    return min(dists.items(), key=lambda kv: (round(kv[1], 3), -contact[kv[0]]))[0]
+    raw_gap = {
+        "front": y, "back": depth_mm - (y + d),
+        "left": x, "right": width_mm - (x + w),
+    }
+    # Touching/overhanging edges sort first; among several overhanging edges
+    # prefer the smaller overhang magnitude, then the larger contact length.
+    return min(
+        dists.items(),
+        key=lambda kv: (
+            round(kv[1], 3),
+            round(abs(raw_gap[kv[0]]) if raw_gap[kv[0]] < 0 else 0.0, 3),
+            -contact[kv[0]],
+        ),
+    )[0]
 
 
 def build_ports_export(project: PlaneProject) -> dict[str, Any]:

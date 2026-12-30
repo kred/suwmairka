@@ -245,9 +245,13 @@ def test_new_guide_is_shared_to_matching_views_from_geometry(tmp_path: Path) -> 
     assert front["guides"]["X"]["p1"][0] == pytest.approx(55.0 - top["guides"]["X"]["p1"][0])
     assert front["guides"]["X"]["p2"][0] == pytest.approx(55.0 - top["guides"]["X"]["p2"][0])
     assert front["guides"]["X"]["p1"][1] == pytest.approx(6.0)
-    # Seeding from applied geometry is an identity calibration in the other views.
-    assert view_guide_matrix(front) == pytest.approx(np.eye(3))
-    assert view_guide_matrix(bottom) == pytest.approx(np.eye(3))
+    # Shared guides calibrate the other views into the same measured scale,
+    # not identity: a 57 mm guide stays 57 mm in every view that shares it.
+    for other in (bottom, front):
+        m = view_guide_matrix(other)
+        assert m[0, 0] == pytest.approx(view_guide_matrix(top)[0, 0])
+        span = abs(other["guides"]["X"]["p2"][0] - other["guides"]["X"]["p1"][0])
+        assert span == pytest.approx(57.0)
 
     proj.set_view_guides("V1", {
         **{k: dict(g) for k, g in proj.view("V1")["guides"].items()},
@@ -477,3 +481,68 @@ def test_z_guide_blank_length_anchors_pcb_slab_below_board_top() -> None:
     moved2 = transform_guides(off, C2)
     assert moved2["Z"]["p1"][1] == pytest.approx(12.0)
     assert moved2["Z"]["p2"][1] == pytest.approx(13.6)
+
+
+def test_side_guide_moves_features_and_clear_restores(tmp_path: Path) -> None:
+    proj = _shared_project(tmp_path)
+    front = proj.view("V3")
+    front["features"] = proj._retag_features(front, [{
+        "id": "F1", "kind": "connector", "label": "USB", "x_mm": 10.0, "y_mm": 5.0,
+        "w_mm": 10.0, "h_mm": 3.0, "height_mm": 3.0, "source": "manual", "confirmed": True,
+    }])
+    proj.set_view_guides("V3", {"X": {"p1": [5.0, 6.0], "p2": [50.0, 6.0], "length_mm": 55.0}})
+    v = proj.view("V3")
+    feat = v["features"][0]
+    scale = 55.0 / 45.0
+    offset = 27.5 * (1.0 - scale)
+    assert feat["x_mm"] == pytest.approx(10.0 * scale + offset, abs=1e-3)
+    assert feat["w_mm"] == pytest.approx(10.0 * scale, abs=1e-3)
+    assert feat["y_mm"] == pytest.approx(5.0) and feat["h_mm"] == pytest.approx(3.0)
+    assert feat["height_mm"] == pytest.approx(3.0)
+    proj.clear_view_guides("V3")
+    cleared = proj.view("V3")
+    feat = cleared["features"][0]
+    assert feat["x_mm"] == pytest.approx(10.0, abs=1e-3)
+    assert feat["w_mm"] == pytest.approx(10.0, abs=1e-3)
+
+
+def test_cross_view_projection_uses_each_views_calibrated_frame(tmp_path: Path) -> None:
+    proj = _shared_project(tmp_path)
+    top = proj.view("V1")
+    top["features"] = proj._retag_features(top, [{
+        "id": "F1", "kind": "connector", "label": "USB-A", "x_mm": 10.0, "y_mm": 0.0,
+        "w_mm": 10.0, "h_mm": 4.0, "height_mm": 3.0, "source": "cv",
+    }])
+    proj.set_view_guides("V1", {"X": {"p1": [0.0, 8.0], "p2": [40.0, 8.0], "length_mm": 57.0}})
+    top = proj.view("V1")
+    front = proj.view("V3")
+    # Give the front view its own independent calibration (different scale and offset).
+    front["guide_transform"] = [[0.9, 0.0, 2.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    proj.project_cutouts()
+    cut = next(f for f in proj.view("V3")["features"] if f.get("source") == "projected")
+    top_feat = top["features"][0]
+    sx_top, tx_top, _, _ = view_guide_matrix(top)[0, 0], view_guide_matrix(top)[0, 2], 0, 0
+    raw_x0 = (top_feat["x_mm"] - tx_top) / sx_top
+    raw_x1 = (top_feat["x_mm"] + top_feat["w_mm"] - tx_top) / sx_top
+    # Front is horizontally mirrored in the raw nominal plane, then calibrated.
+    q0 = 0.9 * (55.0 - raw_x1) + 2.0
+    q1 = 0.9 * (55.0 - raw_x0) + 2.0
+    assert cut["x_mm"] == pytest.approx(q0, abs=1e-2)
+    assert cut["w_mm"] == pytest.approx(q1 - q0, abs=1e-2)
+    assert cut["y_mm"] == pytest.approx(12.0 - 3.0)
+
+
+def test_offcenter_shared_guide_propagates_same_calibration_without_mirror_drift(tmp_path: Path) -> None:
+    proj = _shared_project(tmp_path)
+    proj.set_view_guides("V1", {"X": {"p1": [0.0, 8.0], "p2": [40.0, 8.0], "length_mm": 57.0}})
+    top = proj.view("V1")
+    front = proj.view("V3")
+    mt = view_guide_matrix(top)
+    mf = view_guide_matrix(front)
+    assert mf[0, 0] == pytest.approx(mt[0, 0])
+    assert mf[0, 2] != pytest.approx(mt[0, 2])  # mirrored midpoint around the 55 mm board
+    assert abs(front["guides"]["X"]["p2"][0] - front["guides"]["X"]["p1"][0]) == pytest.approx(57.0)
+    # Raw guide endpoints in the front view map back onto the mirrored top endpoints.
+    raw_front = (front["guides"]["X"]["p1"][0] - mf[0, 2]) / mf[0, 0]
+    raw_top = (top["guides"]["X"]["p1"][0] - mt[0, 2]) / mt[0, 0]
+    assert raw_front == pytest.approx(55.0 - raw_top)

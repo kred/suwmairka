@@ -1079,3 +1079,54 @@ def test_joining_same_view_detections_merges_visible_box_and_split_restores(tmp_
     assert (feats["C2"]["x_mm"], feats["C2"]["y_mm"], feats["C2"]["w_mm"], feats["C2"]["h_mm"]) == pytest.approx((30.0, 5.0, 4.0, 4.0))
     assert (feats["C3"]["x_mm"], feats["C3"]["y_mm"], feats["C3"]["w_mm"], feats["C3"]["h_mm"]) == pytest.approx((33.0, 6.0, 5.0, 3.0))
     assert len(proj.joint_parts(include_side_only=True, include_side_members=True)) == 2
+
+
+def test_confirmed_projected_cutout_refreshes_stale_links_and_keeps_id(tmp_path: Path) -> None:
+    proj, top, bottom, front, right = _linked_view_project(tmp_path)
+    cut = next(f for f in front["features"] if f.get("source") == "projected")
+    cut_id = cut["id"]
+    cut_x = float(cut["x_mm"])
+    cut["confirmed"] = True
+    # Move the stored top box and refresh cutouts: a confirmed placement with
+    # clean links is preserved (it may be a deliberate user adjustment).
+    for f in top["features"]:
+        if f["id"] == "C1":
+            f["x_mm"] = 20.0
+    for f in bottom["features"]:
+        if f["id"] == "B1":
+            f["x_mm"] = 55.0 - 20.0 - 12.0
+    proj.project_cutouts()
+    kept = next(f for f in front["features"] if f["id"] == cut_id)
+    assert kept["x_mm"] == pytest.approx(cut_x)
+    # A stale member key on the confirmed projection marks it for refresh; the
+    # feature ID is reused so manual joins/assignments stay valid.
+    kept["source_part_keys"] = [*kept.get("source_part_keys", []), "V9:F999"]
+    proj.project_cutouts()
+    refreshed = next(f for f in front["features"] if f["id"] == cut_id)
+    assert refreshed["x_mm"] != pytest.approx(cut_x)
+    assert "V9:F999" not in refreshed["source_part_keys"]
+    assert refreshed["projected_from"] == "top:C1"
+    # Repeated refreshes are stable: no new IDs and no coordinate churn.
+    ids_before = sorted(f["id"] for f in front["features"])
+    proj.project_cutouts()
+    assert sorted(f["id"] for f in front["features"]) == ids_before
+
+
+def test_overlapping_different_connector_labels_do_not_merge(tmp_path: Path) -> None:
+    proj, top, bottom, front, right = _linked_view_project(tmp_path)
+    # Replace the bottom USB-C with a Power connector whose mapped box overlaps
+    # the top USB-C by ~31% IoU. Different labels must stay separate parts.
+    bottom["features"] = proj._retag_features(bottom, [{
+        "id": "B9", "kind": "connector", "label": "Power connector", "x_mm": 27.0, "y_mm": 0.0,
+        "w_mm": 12.0, "h_mm": 5.0, "height_mm": 3.2, "source": "cv",
+    }])
+    labels = [p["label"] for p in proj.joint_parts()]
+    assert "USB-C" in labels and "Power connector" in labels
+    assert not any("USB-C / Power" in label or "Power connector" in label and "USB-C" in label for label in labels)
+
+
+def test_corner_overhanging_connector_uses_contact_tiebreak() -> None:
+    from suwmairka.plane_project import _wall_for_connector
+
+    conn = {"x_mm": 50.775, "y_mm": -2.75, "w_mm": 6.65, "h_mm": 7.04}
+    assert _wall_for_connector(conn, 55.0, 18.0) == "right"

@@ -279,6 +279,20 @@ def _global_axis_to_guide(
     raise ValueError(f"Guide axis {axis} is not visible in role {role}")
 
 
+def _diag_inverse(matrix: np.ndarray, point: Sequence[float]) -> list[float]:
+    sx = float(matrix[0, 0]) if abs(float(matrix[0, 0])) > 1e-9 else 1.0
+    sy = float(matrix[1, 1]) if abs(float(matrix[1, 1])) > 1e-9 else 1.0
+    return [
+        (float(point[0]) - float(matrix[0, 2])) / sx,
+        (float(point[1]) - float(matrix[1, 2])) / sy,
+    ]
+
+
+def _diag_forward_axis(matrix: np.ndarray, axis_index: int, value: float) -> float:
+    scale = float(matrix[axis_index, axis_index]) if abs(float(matrix[axis_index, axis_index])) > 1e-9 else 1.0
+    return scale * float(value) + float(matrix[axis_index, 2])
+
+
 def project_guide(
     source_view: Mapping[str, Any],
     source_role: str,
@@ -295,48 +309,69 @@ def project_guide(
 ) -> dict[str, Any]:
     """Project a guide to another view, seeded from the calculated geometry.
 
-    Plan-to-plan guides map exactly through the measured top/bottom alignment.
-    For views that share only one physical axis (for example top X -> front X),
-    the along-axis endpoints map physically and the perpendicular coordinate is
-    placed at the target outline centre so the guide starts near real geometry.
+    Guide endpoints are stored in each view's *calibrated* local coordinates.
+    Raw rectified plane frames share the nominal physical frame, so projection
+    maps calibrated source -> raw source -> physical/raw target -> calibrated
+    target.  This preserves the target's existing guide transform and keeps
+    shared physical lengths consistent across calibrated top/bottom/side views.
     """
     axis = str(axis).upper()
     if source_role not in ROLE_LOCAL_AXES or target_role not in ROLE_LOCAL_AXES:
         raise ValueError("Assign roles before sharing guides")
     if axis not in ROLE_LOCAL_AXES[source_role] or axis not in ROLE_LOCAL_AXES[target_role]:
         raise ValueError(f"{axis} guide is not available in both views")
+    T_src = view_guide_matrix(source_view)
+    T_tgt = view_guide_matrix(target_view)
     p1 = [float(guide["p1"][0]), float(guide["p1"][1])]
     p2 = [float(guide["p2"][0]), float(guide["p2"][1])]
     if source_role in ("top", "bottom") and target_role in ("top", "bottom"):
-        top1 = _plan_point_to_top(p1, source_role, plan_mode, width_mm, depth_mm, top_exists)
-        top2 = _plan_point_to_top(p2, source_role, plan_mode, width_mm, depth_mm, top_exists)
+        r1 = _diag_inverse(T_src, p1)
+        r2 = _diag_inverse(T_src, p2)
+        top1 = _plan_point_to_top(r1, source_role, plan_mode, width_mm, depth_mm, top_exists)
+        top2 = _plan_point_to_top(r2, source_role, plan_mode, width_mm, depth_mm, top_exists)
         out1 = _plan_point_to_top(top1, target_role, plan_mode, width_mm, depth_mm, top_exists)
         out2 = _plan_point_to_top(top2, target_role, plan_mode, width_mm, depth_mm, top_exists)
+        q1 = [
+            _diag_forward_axis(T_tgt, 0, out1[0]),
+            _diag_forward_axis(T_tgt, 1, out1[1]),
+        ]
+        q2 = [
+            _diag_forward_axis(T_tgt, 0, out2[0]),
+            _diag_forward_axis(T_tgt, 1, out2[1]),
+        ]
         return {
-            "p1": [round(out1[0], 4), round(out1[1], 4)],
-            "p2": [round(out2[0], 4), round(out2[1], 4)],
+            "p1": [round(q1[0], 4), round(q1[1], 4)],
+            "p2": [round(q2[0], 4), round(q2[1], 4)],
             "length_mm": guide.get("length_mm"),
         }
     si = ROLE_LOCAL_AXES[source_role][axis]
     ti = ROLE_LOCAL_AXES[target_role][axis]
+    r1 = _diag_inverse(T_src, p1)
+    r2 = _diag_inverse(T_src, p2)
     g1 = _guide_axis_to_global(
-        axis, source_role, p1[si], p1,
+        axis, source_role, r1[si], r1,
         width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
     )
     g2 = _guide_axis_to_global(
-        axis, source_role, p2[si], p2,
+        axis, source_role, r2[si], r2,
         width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
     )
     cx, cy = _view_center(target_view, target_role, width_mm, depth_mm, height_mm)
     out1 = [cx, cy]
     out2 = [cx, cy]
-    out1[ti] = _global_axis_to_guide(
-        axis, target_role, g1,
-        width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
+    out1[ti] = _diag_forward_axis(
+        T_tgt, ti,
+        _global_axis_to_guide(
+            axis, target_role, g1,
+            width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
+        ),
     )
-    out2[ti] = _global_axis_to_guide(
-        axis, target_role, g2,
-        width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
+    out2[ti] = _diag_forward_axis(
+        T_tgt, ti,
+        _global_axis_to_guide(
+            axis, target_role, g2,
+            width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
+        ),
     )
     return {
         "p1": [round(out1[0], 4), round(out1[1], 4)],

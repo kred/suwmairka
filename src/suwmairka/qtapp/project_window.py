@@ -1756,6 +1756,8 @@ class ProjectWindow(QMainWindow):
         try:
             self.project.migrate_side_geometry()
             self.project.ensure_all_padded_views()
+            if self.project.project_cutouts(refresh_only=True):
+                self.project.save()
         except Exception:  # noqa: BLE001
             pass
         self._clear_history()
