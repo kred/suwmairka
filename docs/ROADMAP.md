@@ -14,7 +14,7 @@
 ## Next
 
 - Broader real-board validation across phones, lighting, backgrounds, and bare vs populated boards.
-- Lens-distortion estimation and optional calibration-grid correction.
+- Line-based perspective/parallel-perpendicular correction ([research note](LINE_CORRECTION_RESEARCH.md)) and optional lens-distortion correction.
 - More robust populated-board hole ranking and outline segmentation on cluttered backgrounds.
 - Improved side-photo height calibration and full polygon boolean cut-outs.
 - Undo/redo history in the desktop editor.

@@ -118,6 +118,6 @@ class ZoomControls(QWidget):
 
     def set_zoom(self, zoom: float) -> None:
         at_fit = abs(zoom - 1.0) < 0.01
-        self.label.setText("Fit" if at_fit else f"{zoom * 100:.0f}%")
+        self.label.setText("1.0×" if at_fit else f"{zoom * 100:.0f}%")
         self.out_btn.setEnabled(not at_fit)
         self.fit_btn.setEnabled(not at_fit)

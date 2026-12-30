@@ -7,12 +7,14 @@ import uuid
 from pathlib import Path
 
 import pytest
+from PIL import Image
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
 from suwmairka.qtapp.canvases import (
     BoardCanvas,
+    PreviewImageWidget,
     SHAPE_EDGE_HIT_PX,
     SHAPE_VERTEX_HALF_PX,
     SHAPE_VERTEX_HIT_PX,
@@ -216,3 +218,71 @@ def test_board_canvas_live_invalid_outline_styling_and_arrow_nudge(qapp) -> None
         assert state.selected_shape_vertex == 0
     finally:
         canvas.close()
+
+
+def test_preview_widget_zoom_pan_and_guide_click_at_zoom(qapp, tmp_path: Path) -> None:
+    img = tmp_path / "preview.png"
+    Image.new("RGB", (400, 200), (40, 120, 80)).save(img)
+    widget = PreviewImageWidget()
+    widget.resize(500, 300)
+    widget.show()
+    qapp.processEvents()
+    try:
+        widget.set_source(str(img))
+        to_norm = lambda pts: [(p[0] / 100.0, p[1] / 50.0) for p in pts]
+        from_norm = lambda pts: [[p[0] * 100.0, p[1] * 50.0] for p in pts]
+        widget.set_guides({}, to_norm=to_norm, from_norm=from_norm, enabled=True)
+        qapp.processEvents()
+        assert widget.view.zoom == 1.0
+
+        # Wheel zoom anchors the content point under the pointer; programmatic
+        # zoom is clamped to the same limits as the outline editor.
+        anchor = QPointF(210.0, 160.0)
+        before = widget._norm_from_pos(anchor)
+        assert before is not None
+        _wheel(widget, anchor, 240)
+        assert 1.3 < widget.view.zoom < 2.0
+        after = widget._norm_from_pos(anchor)
+        assert after is not None
+        assert math.hypot(after[0] - before[0], after[1] - before[1]) < 1e-6
+        widget.zoom_at(anchor, 999.0)
+        assert widget.view.zoom == ZOOM_MAX == 16.0
+        widget.zoom_at(anchor, 0.01)
+        assert widget.view.zoom == ZOOM_MIN == 1.0
+
+        # Draw a guide by clicking two landmarks while zoomed, and verify the
+        # plane coordinates are still recovered precisely.
+        widget.zoom_at(QPointF(250.0, 150.0), 1.5)
+        got: list[tuple[str, list, list]] = []
+        widget.guide_committed.connect(lambda ax, p1, p2: got.append((ax, p1, p2)))
+        widget.begin_guide("X")
+        w0 = widget._widget_from_norm(to_norm([[20.0, 25.0]])[0])
+        w1 = widget._widget_from_norm(to_norm([[80.0, 25.0]])[0])
+        assert w0 is not None and w1 is not None
+        assert 0 <= w0.x() <= widget.width() and 0 <= w1.x() <= widget.width()
+        _click(widget, w0)
+        _click(widget, w1)
+        qapp.processEvents()
+        assert len(got) == 1 and got[0][0] == "X"
+        assert got[0][1][0] == pytest.approx(20.0, abs=0.5)
+        assert got[0][2][0] == pytest.approx(80.0, abs=0.5)
+
+        # Left-drag on empty canvas pans without committing a guide when zoomed.
+        widget.set_guides(
+            {"X": {"p1": got[0][1], "p2": got[0][2], "length_mm": None}},
+            to_norm=to_norm, from_norm=from_norm, enabled=True,
+        )
+        pan_before = widget.view.pan_x
+        start = QPointF(30.0, 30.0)
+        end = QPointF(start.x() + 24.0, start.y() + 12.0)
+        _send_mouse(widget, QEvent.Type.MouseButtonPress, start, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+        _send_mouse(widget, QEvent.Type.MouseMove, end, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+        _send_mouse(widget, QEvent.Type.MouseButtonRelease, end, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+        qapp.processEvents()
+        assert widget.view.pan_x != pytest.approx(pan_before)
+        assert len(got) == 1
+
+        widget.fit_view()
+        assert widget.view.zoom == 1.0 and widget.view.pan_x == 0.0 and widget.view.pan_y == 0.0
+    finally:
+        widget.close()

@@ -906,6 +906,15 @@ def test_analyze_guidelines_align_view_and_can_be_cleared(qapp, tmp_path: Path) 
         assert not win._guide_rows["Z"]["tag"].isVisible()
         assert not win._guide_rows["Z"]["box"].isVisible()
         assert win._guide_rows["X"]["length"].placeholderText() == "auto 55"
+        # Analyze preview supports zoom + fit and keeps the zoom control in sync.
+        assert win.analyze_zoom.label.text() == "1.0×"
+        win.analyze_preview.zoom_in()
+        qapp.processEvents()
+        assert win.analyze_preview.view.zoom > 1.0
+        assert win.analyze_zoom.label.text() != "1.0×"
+        win.analyze_zoom.fit_btn.click()
+        qapp.processEvents()
+        assert win.analyze_preview.view.zoom == 1.0
         assert not win._guide_rows["X"]["length"].isEnabled() and not win._guide_rows["X"]["clear"].isEnabled()
         win._on_guide_committed("X", [2.0, 9.0], [52.0, 9.0])
         qapp.processEvents()

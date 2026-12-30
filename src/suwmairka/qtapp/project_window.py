@@ -306,9 +306,13 @@ class ProjectWindow(QMainWindow):
         prow.addWidget(self.analyze_title, 1)
         self.cleaned_btn = make_button("Cleaned", variant="outline", size="small")
         self.original_btn = make_button("Original", variant="ghost", size="small")
+        self.cleaned_btn.setToolTip("Rectified photo used for analysis and guides.")
+        self.original_btn.setToolTip("Full original photo with rotation/flip applied.")
         for b in (self.cleaned_btn, self.original_btn):
             b.setCheckable(True)
             prow.addWidget(b)
+        self.analyze_zoom = ZoomControls()
+        prow.addWidget(self.analyze_zoom)
         cl.addLayout(prow)
         self.analyze_preview = PreviewImageWidget()
         self.analyze_preview.setMinimumHeight(360)
@@ -723,6 +727,10 @@ class ProjectWindow(QMainWindow):
         self.original_btn.clicked.connect(lambda: self.set_preview_mode(cleaned=False))
         self.analyze_preview.guide_committed.connect(self._on_guide_committed)
         self.analyze_preview.guide_cancelled.connect(self._on_guide_cancelled)
+        self.analyze_preview.view_changed.connect(self.analyze_zoom.set_zoom)
+        self.analyze_zoom.zoom_in.connect(self.analyze_preview.zoom_in)
+        self.analyze_zoom.zoom_out.connect(self.analyze_preview.zoom_out)
+        self.analyze_zoom.fit.connect(self.analyze_preview.fit_view)
         self.outline_add_btn.toggled.connect(self._on_outline_add_toggled)
         self.outline_delete_btn.clicked.connect(self._delete_outline_selection)
         self.outline_canvas.changed.connect(self._on_outline_canvas_changed)
@@ -1544,7 +1552,14 @@ class ProjectWindow(QMainWindow):
         self.analyze_title.setText(f"{v['role'].upper()} · {v['name']}")
         use_clean = self._preview_cleaned
         if use_clean:
-            path = v.get("llm_input") or v.get("plane_image") or v.get("photo")
+            # Show the rectified photo itself rather than the masked LLM input:
+            # landmarks that the cleanup hides remain visible for guide work.
+            path = (
+                v.get("padded_plane_image")
+                or v.get("plane_image")
+                or v.get("llm_input")
+                or v.get("photo")
+            )
         else:
             try:
                 path = self.project.oriented_photo_path(v["id"])
@@ -1655,7 +1670,7 @@ class ProjectWindow(QMainWindow):
         elif not preview_ok:
             self.guide_hint.setText("Preview image unavailable for this view.")
         else:
-            self.guide_hint.setText("Click two points on the photo; drag endpoints to adjust.")
+            self.guide_hint.setText("Click two points; drag endpoints to adjust. Guides are shared across matching views.")
         self.guide_section.setVisible(True)
         self.guide_box.setVisible(True)
         use_clean = self._preview_cleaned if use_clean is None else use_clean

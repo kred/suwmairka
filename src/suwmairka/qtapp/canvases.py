@@ -1402,10 +1402,11 @@ class BoardCanvas(CanvasBase):
 
 
 class PreviewImageWidget(QWidget):
-    """Fit-to-box preview supporting PNG/JPG, SVG, and optional guide overlays."""
+    """Zoomable fit-to-box preview supporting PNG/JPG, SVG, and guide overlays."""
 
     guide_committed = Signal(str, list, list)
     guide_cancelled = Signal()
+    view_changed = Signal(float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1423,12 +1424,163 @@ class PreviewImageWidget(QWidget):
         self._cursor_pos: QPointF | None = None
         self._drag_axis: str | None = None
         self._drag_end: int | None = None
+        self.view = ViewTransform()
+        self._panning = False
+        self._pan_candidate = False
+        self._pending_click = False
+        self._pan_last = QPointF()
+        self._press_pos = QPointF()
+        self._space_down = False
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumHeight(250)
         self.setSizePolicy(self.sizePolicy().horizontalPolicy().Expanding, self.sizePolicy().verticalPolicy().Expanding)
 
+    # -- content / zoom transform -------------------------------------------
+
+    def _content_size(self) -> tuple[float, float]:
+        if self._svg is not None:
+            vb = self._svg.viewBoxF()
+            if vb.width() <= 0 or vb.height() <= 0:
+                vb = QRectF(0, 0, max(1, self._svg.defaultSize().width()), max(1, self._svg.defaultSize().height()))
+            return max(1.0, vb.width()), max(1.0, vb.height())
+        if not self._image.isNull():
+            return float(self._image.width()), float(self._image.height())
+        return 0.0, 0.0
+
+    def _fit_scale(self) -> float:
+        cw, ch = self._content_size()
+        if cw <= 0 or ch <= 0:
+            return 1.0
+        return ViewTransform.fit_scale(float(self.width()), float(self.height()), cw, ch, 10.0)
+
+    def _scale_origin(self) -> tuple[float, float, float, float, float]:
+        cw, ch = self._content_size()
+        if cw <= 0 or ch <= 0:
+            return 0.0, 0.0, 1.0, 0.0, 0.0
+        s = self._fit_scale() * self.view.zoom
+        ox, oy = self.view.origin(float(self.width()), float(self.height()), cw, ch, s)
+        return cw, ch, s, ox, oy
+
+    def _update_image_rect(self) -> QRectF:
+        cw, ch, s, ox, oy = self._scale_origin()
+        if cw <= 0 or ch <= 0:
+            self._image_rect = QRectF()
+        else:
+            self._image_rect = QRectF(ox, oy, cw * s, ch * s)
+        return self._image_rect
+
+    def _clamp_pan(self) -> None:
+        if self.view.zoom <= 1.0001:
+            self.view.pan_x = 0.0
+            self.view.pan_y = 0.0
+            return
+        cw, ch = self._content_size()
+        if cw <= 0 or ch <= 0:
+            return
+        s = self._fit_scale() * self.view.zoom
+        vw, vh = float(self.width()), float(self.height())
+        keep = 64.0
+        sw, sh = cw * s, ch * s
+        min_x = keep - vw / 2.0 - sw / 2.0
+        max_x = vw / 2.0 - keep + sw / 2.0
+        min_y = keep - vh / 2.0 - sh / 2.0
+        max_y = vh / 2.0 - keep + sh / 2.0
+        if min_x > max_x:
+            min_x = max_x = 0.0
+        if min_y > max_y:
+            min_y = max_y = 0.0
+        self.view.pan_x = clamp(self.view.pan_x, min_x, max_x)
+        self.view.pan_y = clamp(self.view.pan_y, min_y, max_y)
+
+    def _emit_view(self) -> None:
+        self.view_changed.emit(float(self.view.zoom))
+
+    def fit_view(self) -> None:
+        self.view.reset()
+        self._pan_candidate = False
+        self._pending_click = False
+        self._emit_view()
+        self._update_image_rect()
+        self.update()
+
+    def zoom_in(self) -> None:
+        self.zoom_at(QPointF(self.width() / 2.0, self.height() / 2.0), self.view.zoom * 1.25)
+
+    def zoom_out(self) -> None:
+        self.zoom_at(QPointF(self.width() / 2.0, self.height() / 2.0), self.view.zoom / 1.25)
+
+    def zoom_at(self, anchor: QPointF, new_zoom: float) -> None:
+        """Set fit-relative zoom keeping the image point under anchor fixed."""
+        cw, ch = self._content_size()
+        if cw <= 0 or ch <= 0:
+            return
+        old_zoom = self.view.zoom
+        new_zoom = clamp(float(new_zoom), ZOOM_MIN, ZOOM_MAX)
+        if abs(new_zoom - old_zoom) < 1e-9:
+            return
+        vw, vh = float(self.width()), float(self.height())
+        fit = self._fit_scale()
+        old_s = fit * old_zoom
+        new_s = fit * new_zoom
+        ox, oy = self.view.origin(vw, vh, cw, ch, old_s)
+        cx = (anchor.x() - ox) / max(1e-9, old_s)
+        cy = (anchor.y() - oy) / max(1e-9, old_s)
+        self.view.zoom = new_zoom
+        self.view.pan_x = anchor.x() - (vw / 2.0 + (cx - cw / 2.0) * new_s)
+        self.view.pan_y = anchor.y() - (vh / 2.0 + (cy - ch / 2.0) * new_s)
+        self._clamp_pan()
+        self._emit_view()
+        self._update_image_rect()
+        self.update()
+
+    def _begin_pan(self, pos: QPointF) -> None:
+        self._panning = True
+        self._pan_last = QPointF(pos)
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def _update_pan(self, pos: QPointF) -> None:
+        if not self._panning:
+            return
+        dx = pos.x() - self._pan_last.x()
+        dy = pos.y() - self._pan_last.y()
+        self._pan_last = QPointF(pos)
+        if self.view.zoom <= 1.0001:
+            return
+        self.view.pan_x += dx
+        self.view.pan_y += dy
+        self._clamp_pan()
+        self._update_image_rect()
+        self.update()
+
+    def _end_pan(self) -> None:
+        if self._panning:
+            self._panning = False
+            self._restore_cursor()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if not self.has_content():
+            event.ignore()
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            delta = event.pixelDelta().y() * 2.0
+        if delta == 0:
+            event.ignore()
+            return
+        factor = 1.0018 ** max(-480.0, min(480.0, float(delta)))
+        self.zoom_at(event.position(), self.view.zoom * factor)
+        event.accept()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._clamp_pan()
+        self._update_image_rect()
+
+    # -- sources / guides ---------------------------------------------------
+
     def set_source(self, path: str | None) -> None:
+        changed = path != self.source_path
         self.source_path = path
         self._image = QImage()
         self._svg = None
@@ -1444,6 +1596,13 @@ class PreviewImageWidget(QWidget):
                     self._svg = None
             else:
                 self._image = QImage(path)
+        if changed:
+            self.view.reset()
+            self._pan_candidate = False
+            self._pending_click = False
+            self._emit_view()
+        self._clamp_pan()
+        self._update_image_rect()
         self.update()
 
     def set_guides(self, guides: dict[str, dict] | None, *, to_norm=None, from_norm=None, enabled: bool = True) -> None:
@@ -1456,13 +1615,9 @@ class PreviewImageWidget(QWidget):
             self._pending_p1 = None
             self._drag_axis = None
             self._drag_end = None
-            self.setCursor(Qt.CursorShape.ArrowCursor)
-        elif self._drag_axis is not None:
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
-        elif self._pending_axis:
-            self.setCursor(Qt.CursorShape.CrossCursor)
-        else:
-            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self._pan_candidate = False
+            self._pending_click = False
+        self._restore_cursor()
         self.update()
 
     def begin_guide(self, axis: str | None) -> None:
@@ -1473,9 +1628,11 @@ class PreviewImageWidget(QWidget):
         self._pending_p1 = None
         self._drag_axis = None
         self._drag_end = None
+        self._pan_candidate = False
+        self._pending_click = False
         if axis:
             self.setFocus(Qt.FocusReason.OtherFocusReason)
-        self.setCursor(Qt.CursorShape.CrossCursor if axis else Qt.CursorShape.ArrowCursor)
+        self._restore_cursor()
         self.update()
 
     def cancel_guide(self) -> None:
@@ -1483,14 +1640,16 @@ class PreviewImageWidget(QWidget):
         self._pending_p1 = None
         self._drag_axis = None
         self._drag_end = None
-        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self._pan_candidate = False
+        self._pending_click = False
+        self._restore_cursor()
         self.update()
 
     def has_content(self) -> bool:
         return bool(self._svg is not None or not self._image.isNull())
 
     def _norm_from_pos(self, pos: QPointF) -> tuple[float, float] | None:
-        rect = self._image_rect
+        rect = self._update_image_rect()
         if rect.width() <= 1 or rect.height() <= 1:
             return None
         if not rect.contains(pos):
@@ -1508,7 +1667,7 @@ class PreviewImageWidget(QWidget):
         return [(float(u), float(v)) for u, v in self._guide_to_norm(pts)]
 
     def _widget_from_norm(self, norm: tuple[float, float]) -> QPointF | None:
-        rect = self._image_rect
+        rect = self._update_image_rect()
         if rect.width() <= 1 or rect.height() <= 1:
             return None
         return QPointF(rect.x() + norm[0] * rect.width(), rect.y() + norm[1] * rect.height())
@@ -1526,48 +1685,92 @@ class PreviewImageWidget(QWidget):
                     best = (d, axis, end)
         return None if best is None else (best[1], best[2])
 
+    def _restore_cursor(self) -> None:
+        if self._panning or self._drag_axis is not None:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif self._guide_enabled and self._pending_axis:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        elif self._guide_enabled and not self._image.isNull() and self._cursor_pos is not None and self._endpoint_at(self._cursor_pos) is not None:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def _place_guide_point(self, norm: tuple[float, float]) -> None:
+        mm = self._plane_from_norm([norm])
+        if not mm:
+            return
+        if self._pending_p1 is None:
+            self._pending_p1 = mm[0]
+            self.update()
+            return
+        axis = self._pending_axis
+        if axis is None:
+            return
+        p1 = list(self._pending_p1)
+        p2 = mm[0]
+        self._pending_axis = None
+        self._pending_p1 = None
+        self._restore_cursor()
+        self.update()
+        self.guide_committed.emit(axis, p1, p2)
+
+    # -- mouse / keyboard ---------------------------------------------------
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() != Qt.MouseButton.LeftButton or not self._guide_enabled or self._image.isNull():
+        pos = event.position()
+        self._cursor_pos = pos
+        if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton) or (
+            event.button() == Qt.MouseButton.LeftButton and self._space_down
+        ):
+            if self.has_content():
+                self._begin_pan(pos)
+                event.accept()
+                return
+            super().mousePressEvent(event)
+            return
+        if event.button() != Qt.MouseButton.LeftButton or not self.has_content():
             super().mousePressEvent(event)
             return
         self.setFocus(Qt.FocusReason.MouseFocusReason)
-        pos = event.position()
-        norm = self._norm_from_pos(pos)
-        if norm is None:
-            return
-        self._cursor_pos = pos
-        if self._pending_axis:
-            mm = self._plane_from_norm([norm])
-            if not mm:
-                return
-            if self._pending_p1 is None:
-                self._pending_p1 = mm[0]
-            else:
-                axis = self._pending_axis
-                p1 = list(self._pending_p1)
-                p2 = mm[0]
-                self._pending_axis = None
-                self._pending_p1 = None
-                self.setCursor(Qt.CursorShape.ArrowCursor)
-                self.guide_committed.emit(axis, p1, p2)
-            self.update()
-            event.accept()
-            return
-        hit = self._endpoint_at(pos)
-        if hit is not None:
-            self._drag_axis, self._drag_end = hit
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            event.accept()
-            return
-        super().mousePressEvent(event)
+        if self._guide_enabled and not self._image.isNull():
+            norm = self._norm_from_pos(pos)
+            if norm is not None:
+                if self._pending_axis:
+                    # Defer placing the point to release so a drag can pan.
+                    self._pan_candidate = True
+                    self._pending_click = True
+                    self._press_pos = QPointF(pos)
+                    event.accept()
+                    return
+                hit = self._endpoint_at(pos)
+                if hit is not None:
+                    self._drag_axis, self._drag_end = hit
+                    self._pan_candidate = False
+                    self._pending_click = False
+                    self._restore_cursor()
+                    self.update()
+                    event.accept()
+                    return
+        self._pan_candidate = True
+        self._pending_click = False
+        self._press_pos = QPointF(pos)
+        event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if not self._guide_enabled:
-            super().mouseMoveEvent(event)
-            return
         pos = event.position()
         self._cursor_pos = pos
-        if self._drag_axis and self._drag_end is not None:
+        if self._panning:
+            self._update_pan(pos)
+            event.accept()
+            return
+        if self._pan_candidate and (pos - self._press_pos).manhattanLength() > 3:
+            self._begin_pan(self._press_pos)
+            self._pan_candidate = False
+            self._pending_click = False
+            self._update_pan(pos)
+            event.accept()
+            return
+        if self._drag_axis is not None and self._drag_end is not None:
             norm = self._norm_from_pos(pos)
             if norm is not None:
                 mm = self._plane_from_norm([norm])
@@ -1578,18 +1781,47 @@ class PreviewImageWidget(QWidget):
                         self.update()
             event.accept()
             return
-        if self._pending_axis:
+        if self._guide_enabled and self._pending_axis:
+            self._restore_cursor()
             self.update()
-        else:
-            self.setCursor(Qt.CursorShape.OpenHandCursor if self._endpoint_at(pos) is not None else Qt.CursorShape.ArrowCursor)
+            event.accept()
+            return
+        if self._guide_enabled:
+            self._restore_cursor()
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if self._drag_axis and self._drag_end is not None and event.button() == Qt.MouseButton.LeftButton:
+        pos = event.position()
+        if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            if self._panning:
+                self._end_pan()
+                event.accept()
+                return
+            super().mouseReleaseEvent(event)
+            return
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+        if self._panning:
+            self._update_pan(pos)
+            self._end_pan()
+            event.accept()
+            return
+        if self._pan_candidate:
+            self._pan_candidate = False
+            pending_click = self._pending_click
+            self._pending_click = False
+            if pending_click and self._guide_enabled and self._pending_axis:
+                norm = self._norm_from_pos(pos)
+                if norm is not None:
+                    self._place_guide_point(norm)
+            event.accept()
+            return
+        if self._drag_axis is not None and self._drag_end is not None:
             axis = self._drag_axis
             self._drag_axis = None
             self._drag_end = None
-            self.setCursor(Qt.CursorShape.OpenHandCursor if self._endpoint_at(event.position()) is not None else Qt.CursorShape.ArrowCursor)
+            self._restore_cursor()
             g = self._guides.get(axis)
             if g is not None:
                 self.guide_committed.emit(axis, list(g["p1"]), list(g["p2"]))
@@ -1598,17 +1830,52 @@ class PreviewImageWidget(QWidget):
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
-        if event.key() == Qt.Key.Key_Escape and (self._pending_axis or self._drag_axis):
+        key = event.key()
+        if key == Qt.Key.Key_Escape and (self._pending_axis or self._drag_axis or self._pan_candidate):
             self.cancel_guide()
             self.guide_cancelled.emit()
             event.accept()
             return
+        if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+            self.zoom_in()
+            event.accept()
+            return
+        if key == Qt.Key.Key_Minus:
+            self.zoom_out()
+            event.accept()
+            return
+        if key in (Qt.Key.Key_0, Qt.Key.Key_F):
+            self.fit_view()
+            event.accept()
+            return
+        if key == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self._space_down = True
+            event.accept()
+            return
         super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self._space_down = False
+            self._pan_candidate = False
+            if not self._panning:
+                self._restore_cursor()
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self._space_down = False
+        super().focusOutEvent(event)
 
     def _paint_guides(self, p: QPainter) -> None:
         if not self._guides and not self._pending_axis:
             return
-        image_rect = self._image_rect
+        image_rect = self._update_image_rect()
+        viewport = QRectF(self.rect()).adjusted(2.0, 2.0, -2.0, -2.0)
+        label_bounds = image_rect.intersected(viewport)
+        if label_bounds.width() < 80.0 or label_bounds.height() < 30.0:
+            label_bounds = viewport
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         for axis, g in list(self._guides.items()):
@@ -1643,15 +1910,15 @@ class PreviewImageWidget(QWidget):
             if abs(w1.x() - w0.x()) >= abs(w1.y() - w0.y()):
                 px = mid.x() - pw / 2.0
                 py = mid.y() - ph - 6.0
-                if py < image_rect.top() + 2.0:
+                if py < label_bounds.top() + 2.0:
                     py = mid.y() + 6.0
             else:
                 px = mid.x() + 8.0
-                if px + pw > image_rect.right() - 2.0:
+                if px + pw > label_bounds.right() - 2.0:
                     px = mid.x() - pw - 8.0
                 py = mid.y() - ph / 2.0
-            px = max(image_rect.left() + 2.0, min(px, image_rect.right() - pw - 2.0))
-            py = max(image_rect.top() + 2.0, min(py, image_rect.bottom() - ph - 2.0))
+            px = max(label_bounds.left() + 2.0, min(px, label_bounds.right() - pw - 2.0))
+            py = max(label_bounds.top() + 2.0, min(py, label_bounds.bottom() - ph - 2.0))
             pill = QRectF(px, py, pw, ph)
             p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 150), 1.0))
             p.setBrush(QColor(7, 16, 28, 235))
@@ -1686,7 +1953,7 @@ class PreviewImageWidget(QWidget):
             font.setPixelSize(10)
             font.setBold(True)
             fm = QFontMetricsF(font)
-            chip = QRectF(image_rect.left() + 8.0, image_rect.top() + 8.0, fm.horizontalAdvance(text) + 28.0, 22.0)
+            chip = QRectF(14.0, 14.0, fm.horizontalAdvance(text) + 28.0, 22.0)
             p.save()
             p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 150), 1.0))
             p.setBrush(QColor(7, 16, 28, 232))
@@ -1704,20 +1971,13 @@ class PreviewImageWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         p.fillRect(self.rect(), QColor("#07101c"))
-        avail = QRectF(self.rect()).adjusted(10, 10, -10, -10)
-        if avail.width() <= 4 or avail.height() <= 4:
+        if self.width() <= 20 or self.height() <= 20:
             p.end()
             return
+        target = self._update_image_rect()
         if self._svg is not None:
-            vb = self._svg.viewBoxF()
-            if vb.width() <= 0 or vb.height() <= 0:
-                vb = QRectF(0, 0, max(1, self._svg.defaultSize().width()), max(1, self._svg.defaultSize().height()))
-            target = self._fit_rect(avail, vb.width(), vb.height())
-            self._image_rect = target
             self._svg.render(p, target)
         elif not self._image.isNull():
-            target = self._fit_rect(avail, self._image.width(), self._image.height())
-            self._image_rect = target
             p.drawImage(target, self._image)
             self._paint_guides(p)
         else:

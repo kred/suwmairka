@@ -12,6 +12,7 @@ from suwmairka.axis_guides import (
     compute_guide_correction,
     plane_to_preview_norm,
     preview_norm_to_plane,
+    project_guide,
     transform_guides,
     validate_guides,
     view_guide_matrix,
@@ -158,3 +159,212 @@ def test_plan_preview_mapping_round_trips_cleaned_and_original(tmp_path: Path) -
         norm = plane_to_preview_norm(top, pts, 55.0, 18.0, use_clean=clean)
         back = preview_norm_to_plane(top, norm, 55.0, 18.0, use_clean=clean)
         assert np.allclose(back, pts, atol=0.05)
+
+
+def _manual_plan_view(proj: PlaneProject, image: Path, role: str, outline: list[list[float]]) -> dict:
+    v = proj.add_photo(image, role=role)
+    lw, lh = (55.0, 18.0)
+    v.update({
+        "processed": True,
+        "status": "ok",
+        "method": "calibrated_plan",
+        "outline_mm": [list(p) for p in outline],
+        "plane_image": str(image),
+        "padded_plane_image": "",
+        "image_px": [440, 144],
+        "outline_source": "auto",
+        "shared_outline": False,
+        "metrics": {},
+        "board": {
+            "corners_px": [[0.0, 0.0], [440.0, 0.0], [440.0, 144.0], [0.0, 144.0]],
+            "outline_kind": "polygon",
+            "outline_mm": [list(p) for p in outline],
+            "width_mm": lw,
+            "height_mm": lh,
+            "rectified_px_per_mm": [8.0, 8.0],
+            "holes": [],
+            "hole_candidates": [],
+            "edge_support": [],
+        },
+        "features": [],
+    })
+    return v
+
+
+def _manual_side_view(proj: PlaneProject, image: Path, role: str, lw: float, lh: float) -> dict:
+    v = proj.add_photo(image, role=role)
+    v.update({
+        "processed": True,
+        "status": "ok",
+        "method": "paper_foreground",
+        "outline_mm": [[0.0, 0.0], [lw, 0.0], [lw, lh], [0.0, lh]],
+        "plane_image": str(image),
+        "image_px": [440, 200],
+        "image_size_px": [440, 200],
+        "source_bbox_px": [0, 0, 440, 200],
+        "plane_content_rect_px": [0, 0, 440, 200],
+        "outline_source": "auto",
+        "features": [],
+    })
+    return v
+
+
+def _shared_project(tmp_path: Path) -> PlaneProject:
+    proj = PlaneProject(tmp_path / "shared", width_mm=55.0, depth_mm=18.0, height_mm=12.0)
+    top_img = tmp_path / "top.png"
+    bot_img = tmp_path / "bottom.png"
+    front_img = tmp_path / "front.png"
+    right_img = tmp_path / "right.png"
+    for img in (top_img, bot_img, front_img, right_img):
+        Image.new("RGB", (440, 200), (40, 120, 80)).save(img)
+    _manual_plan_view(proj, top_img, "top", [[2.0, 1.0], [52.0, 1.0], [52.0, 16.0], [2.0, 16.0]])
+    _manual_plan_view(proj, bot_img, "bottom", [[3.0, 18.0], [53.0, 18.0], [53.0, 2.0], [3.0, 2.0]])
+    _manual_side_view(proj, front_img, "front", 55.0, 12.0)
+    _manual_side_view(proj, right_img, "right", 18.0, 12.0)
+    for v in proj.plan_views():
+        v["plan_alignment"] = "flipx"
+    return proj
+
+
+def test_new_guide_is_shared_to_matching_views_from_geometry(tmp_path: Path) -> None:
+    proj = _shared_project(tmp_path)
+    top = proj.view("V1")
+    proj.set_view_guides("V1", {"X": {"p1": [5.0, 8.0], "p2": [50.0, 8.0], "length_mm": 57.0}})
+    top = proj.view("V1")
+    bottom = proj.view("V2")
+    front = proj.view("V3")
+    right = proj.view("V4")
+    # X applies to top/bottom/front/back, not to left/right.
+    assert "X" in bottom["guides"] and "X" in front["guides"]
+    assert "X" not in (right.get("guides") or {})
+    assert bottom["guides"]["X"]["length_mm"] == front["guides"]["X"]["length_mm"] == 57.0
+    # Bottom receives the mirror of the top endpoints (flipx plan alignment).
+    assert bottom["guides"]["X"]["p1"][0] == pytest.approx(55.0 - top["guides"]["X"]["p1"][0])
+    assert bottom["guides"]["X"]["p2"][0] == pytest.approx(55.0 - top["guides"]["X"]["p2"][0])
+    # Front gets the same physical X span at the calculated outline centre height.
+    assert front["guides"]["X"]["p1"][0] == pytest.approx(top["guides"]["X"]["p1"][0])
+    assert front["guides"]["X"]["p2"][0] == pytest.approx(top["guides"]["X"]["p2"][0])
+    assert front["guides"]["X"]["p1"][1] == pytest.approx(6.0)
+    # Seeding from applied geometry is an identity calibration in the other views.
+    assert view_guide_matrix(front) == pytest.approx(np.eye(3))
+    assert view_guide_matrix(bottom) == pytest.approx(np.eye(3))
+
+    proj.set_view_guides("V1", {
+        **{k: dict(g) for k, g in proj.view("V1")["guides"].items()},
+        "Y": {"p1": [4.5, 1.0], "p2": [4.5, 17.0], "length_mm": 18.0},
+    })
+    top = proj.view("V1")
+    bottom = proj.view("V2")
+    front = proj.view("V3")
+    right = proj.view("V4")
+    assert "Y" in bottom["guides"] and "Y" in right["guides"]
+    assert "Y" not in (front.get("guides") or {})
+    assert bottom["guides"]["Y"]["p1"][0] == pytest.approx(55.0 - top["guides"]["Y"]["p1"][0])
+    assert right["guides"]["Y"]["p1"][0] == pytest.approx(top["guides"]["Y"]["p1"][1])
+    assert right["guides"]["Y"]["p2"][0] == pytest.approx(top["guides"]["Y"]["p2"][1])
+    # Changing the physical length keeps shared views in sync.
+    guides = {k: dict(g) for k, g in top["guides"].items()}
+    guides["X"]["length_mm"] = 60.0
+    proj.set_view_guides("V1", guides)
+    assert proj.view("V2")["guides"]["X"]["length_mm"] == pytest.approx(60.0)
+    assert proj.view("V3")["guides"]["X"]["length_mm"] == pytest.approx(60.0)
+
+
+def test_top_bottom_shared_outline_stays_mirrored_after_guides(tmp_path: Path) -> None:
+    proj = _shared_project(tmp_path)
+    proj.set_view_guides("V1", {"X": {"p1": [5.0, 8.0], "p2": [50.0, 8.0], "length_mm": None}})
+    top = proj.view("V1")
+    bottom = proj.view("V2")
+    mirrored = [[55.0 - x, y] for x, y in top["outline_mm"]]
+    assert sorted(tuple(round(v, 3) for v in p) for p in bottom["outline_mm"]) == sorted(
+        tuple(round(v, 3) for v in p) for p in mirrored
+    )
+    top_outline_before = [list(p) for p in top["outline_mm"]]
+    # Editing/calibrating the bottom photo must not move the shared outline away from top.
+    bottom_guides = {k: dict(g) for k, g in bottom["guides"].items()}
+    bottom_guides["X"]["p1"][0] -= 0.5
+    bottom_guides["X"]["p2"][0] += 0.5
+    proj.set_view_guides("V2", bottom_guides)
+    top = proj.view("V1")
+    bottom = proj.view("V2")
+    assert np.allclose(top["outline_mm"], top_outline_before, atol=1e-3)
+    assert sorted(tuple(round(v, 3) for v in p) for p in bottom["outline_mm"]) == sorted(
+        tuple(round(v, 3) for v in p) for p in [[55.0 - x, y] for x, y in top["outline_mm"]]
+    )
+    assert abs(view_guide_matrix(bottom)[0, 0] - 1.0) > 1e-3
+
+
+def test_project_guide_maps_plan_and_side_axes() -> None:
+    top = {"role": "top", "outline_mm": [[0, 0], [55, 0], [55, 18], [0, 18]]}
+    bottom = {"role": "bottom", "outline_mm": [[55, 0], [0, 0], [0, 18], [55, 18]]}
+    front = {"role": "front", "outline_mm": [[2, 1], [50, 1], [50, 11], [2, 11]]}
+    guide = {"p1": [4.5, 0.0], "p2": [4.5, 18.0], "length_mm": 18.0}
+    moved = project_guide(top, "top", bottom, "bottom", "Y", guide, width_mm=55, depth_mm=18, height_mm=12)
+    assert moved["p1"] == pytest.approx([50.5, 0.0]) and moved["p2"] == pytest.approx([50.5, 18.0])
+    moved_front = project_guide(
+        {"outline_mm": [[0, 0], [55, 0], [55, 18], [0, 18]]}, "top", front, "front", "X",
+        {"p1": [0.0, 3.0], "p2": [55.0, 3.0], "length_mm": None},
+        width_mm=55, depth_mm=18, height_mm=12,
+    )
+    assert moved_front["p1"] == pytest.approx([0.0, 6.0])
+    assert moved_front["p2"] == pytest.approx([55.0, 6.0])
+    # Z guide shared from front -> right keeps vertical positions and uses right outline centre x.
+    moved_z = project_guide(
+        front, "front", {"outline_mm": [[3, 0], [15, 0], [15, 12], [3, 12]]}, "right", "Z",
+        {"p1": [20.0, 10.84], "p2": [20.0, 12.0], "length_mm": None},
+        width_mm=55, depth_mm=18, height_mm=12,
+    )
+    assert moved_z["p1"] == pytest.approx([9.0, 10.84])
+    assert moved_z["p2"] == pytest.approx([9.0, 12.0])
+
+
+def test_side_preview_mapping_uses_letterboxed_content_rect(tmp_path: Path) -> None:
+    img = tmp_path / "side.png"
+    Image.new("RGB", (440, 200), (40, 120, 80)).save(img)
+    # 55x12 mm plane drawn into a 1100x240 image as a 829x240 crop centred at x=135.
+    view = {
+        "role": "front",
+        "image_px": [1100, 240],
+        "image_size_px": [1600, 1200],
+        "source_bbox_px": [200, 200, 1000, 1200],
+        "plane_content_rect_px": [135, 0, 965, 240],
+        "plane_image": str(img),
+    }
+    lw, lh = 55.0, 12.0
+    for pt in ([10.0, 3.0], [27.5, 6.0], [45.0, 10.0]):
+        norm = plane_to_preview_norm(view, [pt], lw, lh, use_clean=False)[0]
+        assert 0.0 <= norm[0] <= 1.0 and 0.0 <= norm[1] <= 1.0
+        back = preview_norm_to_plane(view, [norm], lw, lh, use_clean=False)
+        assert np.allclose(back, [pt], atol=1e-6)
+    # The fallback recreates the same content rectangle for older project files.
+    legacy = {k: v for k, v in view.items() if k != "plane_content_rect_px"}
+    p = [27.5, 6.0]
+    assert np.allclose(
+        plane_to_preview_norm(legacy, [p], lw, lh, use_clean=False),
+        plane_to_preview_norm(view, [p], lw, lh, use_clean=False),
+        atol=0.01,
+    )
+    # Landing near the content centre maps to the middle of the source crop.
+    norm = plane_to_preview_norm(view, [[27.5, 6.0]], lw, lh, use_clean=False)[0]
+    assert norm[0] == pytest.approx((200 + 0.5 * 800) / 1600, abs=0.005)
+    assert norm[1] == pytest.approx((200 + 0.5 * 1000) / 1200, abs=0.005)
+
+
+def test_side_processing_stores_content_rect_for_preview_mapping(tmp_path: Path) -> None:
+    from test_side_z import _front_side_image, _manual_top_project as _side_project
+
+    proj, _ = _side_project(tmp_path)
+    side = tmp_path / "front.png"
+    _front_side_image(side)
+    proj.add_photo(side, role="front")
+    proj.view("V2")["role_source"] = "manual"
+    proj.process_all()
+    v = proj.view("V2")
+    assert isinstance(v.get("plane_content_rect_px"), list) and len(v["plane_content_rect_px"]) == 4
+    rect = v["plane_content_rect_px"]
+    assert rect[2] > rect[0] and rect[3] > rect[1]
+    # Clean/original round trips remain consistent for a point inside the crop.
+    for clean in (True, False):
+        pts = [[27.5, 6.0]]
+        norm = plane_to_preview_norm(v, pts, 55.0, 12.0, use_clean=clean)
+        assert np.allclose(preview_norm_to_plane(v, norm, 55.0, 12.0, use_clean=clean), pts, atol=0.05)

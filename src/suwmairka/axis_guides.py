@@ -186,6 +186,186 @@ def compute_guide_correction(
     return c
 
 
+def _plan_point_to_top(point: Sequence[float], role: str, mode: str, width_mm: float, depth_mm: float, top_exists: bool) -> list[float]:
+    """Map a plan-view local point to the top physical frame (and back; all modes are involutions)."""
+    x, y = float(point[0]), float(point[1])
+    if role == "bottom" and top_exists:
+        if mode == "flipx":
+            x = width_mm - x
+        elif mode == "flipy":
+            y = depth_mm - y
+        elif mode == "rot180":
+            x, y = width_mm - x, depth_mm - y
+    return [x, y]
+
+
+def _view_center(view: Mapping[str, Any], role: str, width_mm: float, depth_mm: float, height_mm: float) -> tuple[float, float]:
+    if role in ("top", "bottom"):
+        w, h = float(width_mm), float(depth_mm)
+    elif role in ("front", "back"):
+        w, h = float(width_mm), float(height_mm)
+    else:
+        w, h = float(depth_mm), float(height_mm)
+    outline = view.get("outline_mm") or []
+    if len(outline) >= 3:
+        try:
+            pts = np.asarray(outline, dtype=np.float64).reshape(-1, 2)
+            return (
+                float((pts[:, 0].min() + pts[:, 0].max()) * 0.5),
+                float((pts[:, 1].min() + pts[:, 1].max()) * 0.5),
+            )
+        except (TypeError, ValueError):
+            pass
+    return w * 0.5, h * 0.5
+
+
+def _guide_axis_to_global(
+    axis: str, role: str, value: float, point: Sequence[float], *,
+    width_mm: float, depth_mm: float, plan_mode: str, top_exists: bool,
+) -> float:
+    if axis == "X":
+        if role == "top":
+            return value
+        if role == "bottom":
+            return _plan_point_to_top(point, role, plan_mode, width_mm, depth_mm, top_exists)[0] if top_exists else value
+        if role == "front":
+            return value
+        if role == "back":
+            return width_mm - value
+    elif axis == "Y":
+        if role == "top":
+            return value
+        if role == "bottom":
+            return _plan_point_to_top(point, role, plan_mode, width_mm, depth_mm, top_exists)[1] if top_exists else value
+        if role == "right":
+            return value
+        if role == "left":
+            return depth_mm - value
+    elif axis == "Z":
+        return value
+    raise ValueError(f"Guide axis {axis} is not visible in role {role}")
+
+
+def _global_axis_to_guide(
+    axis: str, role: str, value: float, *,
+    width_mm: float, depth_mm: float, plan_mode: str, top_exists: bool,
+) -> float:
+    if axis == "X":
+        if role == "top":
+            return value
+        if role == "bottom":
+            return width_mm - value if (top_exists and plan_mode in ("flipx", "rot180")) else value
+        if role == "front":
+            return value
+        if role == "back":
+            return width_mm - value
+    elif axis == "Y":
+        if role == "top":
+            return value
+        if role == "bottom":
+            return depth_mm - value if (top_exists and plan_mode in ("flipy", "rot180")) else value
+        if role == "right":
+            return value
+        if role == "left":
+            return depth_mm - value
+    elif axis == "Z":
+        return value
+    raise ValueError(f"Guide axis {axis} is not visible in role {role}")
+
+
+def project_guide(
+    source_view: Mapping[str, Any],
+    source_role: str,
+    target_view: Mapping[str, Any],
+    target_role: str,
+    axis: str,
+    guide: Mapping[str, Any],
+    *,
+    width_mm: float,
+    depth_mm: float,
+    height_mm: float,
+    plan_mode: str = "flipx",
+    top_exists: bool = True,
+) -> dict[str, Any]:
+    """Project a guide to another view, seeded from the calculated geometry.
+
+    Plan-to-plan guides map exactly through the measured top/bottom alignment.
+    For views that share only one physical axis (for example top X -> front X),
+    the along-axis endpoints map physically and the perpendicular coordinate is
+    placed at the target outline centre so the guide starts near real geometry.
+    """
+    axis = str(axis).upper()
+    if source_role not in ROLE_LOCAL_AXES or target_role not in ROLE_LOCAL_AXES:
+        raise ValueError("Assign roles before sharing guides")
+    if axis not in ROLE_LOCAL_AXES[source_role] or axis not in ROLE_LOCAL_AXES[target_role]:
+        raise ValueError(f"{axis} guide is not available in both views")
+    p1 = [float(guide["p1"][0]), float(guide["p1"][1])]
+    p2 = [float(guide["p2"][0]), float(guide["p2"][1])]
+    if source_role in ("top", "bottom") and target_role in ("top", "bottom"):
+        top1 = _plan_point_to_top(p1, source_role, plan_mode, width_mm, depth_mm, top_exists)
+        top2 = _plan_point_to_top(p2, source_role, plan_mode, width_mm, depth_mm, top_exists)
+        out1 = _plan_point_to_top(top1, target_role, plan_mode, width_mm, depth_mm, top_exists)
+        out2 = _plan_point_to_top(top2, target_role, plan_mode, width_mm, depth_mm, top_exists)
+        return {
+            "p1": [round(out1[0], 4), round(out1[1], 4)],
+            "p2": [round(out2[0], 4), round(out2[1], 4)],
+            "length_mm": guide.get("length_mm"),
+        }
+    si = ROLE_LOCAL_AXES[source_role][axis]
+    ti = ROLE_LOCAL_AXES[target_role][axis]
+    g1 = _guide_axis_to_global(
+        axis, source_role, p1[si], p1,
+        width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
+    )
+    g2 = _guide_axis_to_global(
+        axis, source_role, p2[si], p2,
+        width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
+    )
+    cx, cy = _view_center(target_view, target_role, width_mm, depth_mm, height_mm)
+    out1 = [cx, cy]
+    out2 = [cx, cy]
+    out1[ti] = _global_axis_to_guide(
+        axis, target_role, g1,
+        width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
+    )
+    out2[ti] = _global_axis_to_guide(
+        axis, target_role, g2,
+        width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
+    )
+    return {
+        "p1": [round(out1[0], 4), round(out1[1], 4)],
+        "p2": [round(out2[0], 4), round(out2[1], 4)],
+        "length_mm": guide.get("length_mm"),
+    }
+
+
+def _side_content_rect(view: Mapping[str, Any]) -> tuple[float, float, float, float]:
+    """Pixel rectangle occupied by the side crop inside the plane image."""
+    img_w, img_h = (float(v) for v in (view.get("image_px") or [1, 1]))
+    raw = view.get("plane_content_rect_px")
+    if isinstance(raw, (list, tuple)) and len(raw) == 4:
+        try:
+            rect = tuple(float(v) for v in raw)
+            if rect[2] - rect[0] > 1.0 and rect[3] - rect[1] > 1.0:
+                return rect  # type: ignore[return-value]
+        except (TypeError, ValueError):
+            pass
+    bbox = view.get("source_bbox_px") or []
+    try:
+        cw = float(bbox[2]) - float(bbox[0])
+        ch = float(bbox[3]) - float(bbox[1])
+        if cw > 1.0 and ch > 1.0 and img_w > 1.0 and img_h > 1.0:
+            fit = min(img_w / cw, img_h / ch)
+            draw_w = max(1, min(int(img_w), int(round(cw * fit))))
+            draw_h = max(1, min(int(img_h), int(round(ch * fit))))
+            offset_x = (int(img_w) - draw_w) // 2
+            offset_y = int(img_h) - draw_h
+            return float(offset_x), float(offset_y), float(offset_x + draw_w), float(offset_y + draw_h)
+    except (TypeError, ValueError, IndexError):
+        pass
+    return 0.0, 0.0, img_w, img_h
+
+
 def _oriented_photo_dims(view: Mapping[str, Any]) -> tuple[float, float]:
     size = view.get("image_size_px") or [1, 1]
     w, h = float(size[0] or 1.0), float(size[1] or 1.0)
@@ -207,8 +387,8 @@ def plane_to_preview_norm(
     if not pts:
         return []
     if use_clean:
-        origin = view.get("llm_origin_mm") or [0.0, 0.0]
-        size = view.get("llm_size_mm") or [local_w, local_h]
+        origin = view.get("llm_origin_mm") or view.get("padded_origin_mm") or [0.0, 0.0]
+        size = view.get("llm_size_mm") or view.get("padded_size_mm") or [local_w, local_h]
         ox, oy, sw, sh = float(origin[0]), float(origin[1]), float(size[0]), float(size[1])
         return [((x - ox) / max(1e-9, sw), (y - oy) / max(1e-9, sh)) for x, y in pts]
     role = str(view.get("role", ""))
@@ -225,7 +405,7 @@ def plane_to_preview_norm(
         return [(float(x) / w, float(y) / h) for x, y in px]
     raw = apply_affine(np.linalg.inv(view_guide_matrix(view)), pts)
     img_w, img_h = (float(v) for v in (view.get("image_px") or [1, 1]))
-    rect = view.get("plane_content_rect_px") or [0.0, 0.0, img_w, img_h]
+    rect = _side_content_rect(view)
     bbox = view.get("source_bbox_px") or [0.0, 0.0, float(_oriented_photo_dims(view)[0]), float(_oriented_photo_dims(view)[1])]
     w, h = _oriented_photo_dims(view)
     ox, oy, ox2, oy2 = (float(v) for v in rect)
@@ -253,8 +433,8 @@ def preview_norm_to_plane(
     if not norm:
         return []
     if use_clean:
-        origin = view.get("llm_origin_mm") or [0.0, 0.0]
-        size = view.get("llm_size_mm") or [local_w, local_h]
+        origin = view.get("llm_origin_mm") or view.get("padded_origin_mm") or [0.0, 0.0]
+        size = view.get("llm_size_mm") or view.get("padded_size_mm") or [local_w, local_h]
         ox, oy, sw, sh = float(origin[0]), float(origin[1]), float(size[0]), float(size[1])
         return [[ox + u * sw, oy + v * sh] for u, v in norm]
     role = str(view.get("role", ""))
@@ -270,7 +450,7 @@ def preview_norm_to_plane(
         px = [[u * w, v * h] for u, v in norm]
         return [[float(x), float(y)] for x, y in apply_homography(H, px)]
     img_w, img_h = (float(v) for v in (view.get("image_px") or [1, 1]))
-    rect = view.get("plane_content_rect_px") or [0.0, 0.0, img_w, img_h]
+    rect = _side_content_rect(view)
     bbox = view.get("source_bbox_px") or [0.0, 0.0, float(_oriented_photo_dims(view)[0]), float(_oriented_photo_dims(view)[1])]
     w, h = _oriented_photo_dims(view)
     ox, oy, ox2, oy2 = (float(v) for v in rect)

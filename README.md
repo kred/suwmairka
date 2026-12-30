@@ -13,7 +13,7 @@ The pipeline uses deterministic computer vision (OpenCV, NumPy, SciPy, Pillow) f
 - **Hole detection and refinement** with candidate evidence, review controls, and manual add/edit/delete.
 - **Part and connector boxes** with editable labels, kinds, sizes, heights, and cross-view linking across top, bottom, and side views.
 - **Multi-view projects** for top, bottom, front, back, left, and right photos, including side-view connector cutouts and vertical height calibration.
-- **Alignment guides** on the Analyze preview: draw X/Y/Z axis guides between landmarks to correct scale/offset across views, with optional exact millimetre lengths (blank uses the project board size/thickness).
+- **Alignment guides** on the Analyze preview: draw X/Y/Z axis guides between landmarks to correct scale/offset across views, with optional exact millimetre lengths (blank uses the project board size/thickness). New guides are shared into every view where that physical axis is visible, seeded from calculated geometry; zoom/pan the preview to place endpoints precisely.
 - **Editable shared geometry**: drag points and boxes on the padded rectified photo, enter exact millimetre values, join/split/disable/remove linked parts, and adjust board size, thickness, and enclosure height.
 - **3D and 2D validation previews** before export.
 - **CAD exports**: per-view SVG/DXF, `ports.json`, project JSON, plus 3D models matching the 3D preview: **STL** (single printable mesh), **3MF** (separate named/coloured PCB and component objects), **GLB** (named component nodes, PBR colours) and **OBJ**.
@@ -141,8 +141,9 @@ print(rec.board.width_mm, rec.board.height_mm)
 The Analyze step can refine each view against visible landmarks when automatic cross-view alignment is slightly off:
 
 - Select a view and choose **Draw** for an available axis (`X`/`Y` in plan views, `X`/`Z` in front/back, `Y`/`Z` in left/right), then click two landmarks on the preview.
-- Drag either endpoint to refine it. The optional length field applies an exact millimetre measurement; leave it blank to use the project board width/depth/thickness reference.
-- Guides scale and offset the view along that axis while preserving edits; the × button removes that guide and resets its calibration. Guide state is saved in `project.json`.
+- A new guide is copied to every other processed view where that physical axis is visible, seeded from the calculated outline/alignment geometry. Its endpoints stay per-view: drag them to the matching landmarks on each photo to align top, bottom, and side views to the same features. Changing the optional millimetre length updates all views sharing that guide.
+- Scroll the preview to zoom around the pointer, drag empty space (or right-drag / Space-drag) to pan, and use **Fit** or `+`/`-`/`0` to change zoom. **Cleaned** shows the rectified photo; **Original** shows the full oriented source photo. Both use the same guide coordinate mapping.
+- Guides scale and offset the view along that axis while preserving edits; the × button removes that guide and resets that view's calibration. Shared top/bottom outlines stay mirrored when either view is calibrated. Guide state is saved in `project.json`.
 
 ## Optional local AI hints
 

@@ -28,17 +28,19 @@ import re
 import shutil
 import uuid
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
 from .axis_guides import (
+    ROLE_LOCAL_AXES,
     apply_affine,
     axis_scale_translation,
     compute_guide_correction,
     is_identity,
+    project_guide,
     transform_guides,
     validate_guides,
     view_guide_matrix,
@@ -1379,6 +1381,7 @@ class PlaneProject:
                 "image_px": result["image_px"],
                 "features": feats,
                 "source_bbox_px": result["source_bbox_px"],
+                "plane_content_rect_px": result.get("plane_content_rect_px"),
                 "metrics": {"confidence": result["confidence"], "method": result["method"], "llm_bbox_used": result.get("llm_bbox_used", False)},
             }
         )
@@ -1736,8 +1739,25 @@ class PlaneProject:
                     board["corners_px"] = [[float(x), float(y)] for x, y in new_corners]
         self._store_outline_measurements(view, view.get("outline_mm") or [])
 
-    def set_view_guides(self, view_id: str, guides: Mapping[str, Mapping[str, Any]] | None) -> dict[str, Any]:
-        """Set axis guides on a view and apply the resulting scale/offset calibration."""
+    def _plan_views_with_images(self) -> list[dict[str, Any]]:
+        return [v for v in self.plan_views() if v.get("plane_image") and Path(v["plane_image"]).is_file()]
+
+    def _sync_outline_after_guide(self, view: dict[str, Any]) -> None:
+        """Keep the shared top/bottom outline aligned after a guide transforms a view."""
+        if view.get("role") not in PLAN_ROLES:
+            return
+        valid = self._plan_views_with_images()
+        if len(valid) <= 1:
+            return
+        top = next((v for v in valid if v.get("role") == "top"), None)
+        if view.get("role") == "bottom" and top is not None:
+            # The bottom view calibrates its photo against the canonical top
+            # outline; it must never move the shared outline away from top.
+            self._sync_shared_outline(top)
+        else:
+            self._sync_shared_outline(view)
+
+    def _apply_view_guides(self, view_id: str, guides: Mapping[str, Mapping[str, Any]] | None) -> dict[str, Any]:
         v = self.view(view_id)
         role = str(v.get("role", ""))
         if role not in ROLES:
@@ -1759,6 +1779,63 @@ class PlaneProject:
             v.pop("guide_transform", None)
         else:
             v["guide_transform"] = [[round(float(x), 8) for x in row] for row in T_new]
+        self._sync_outline_after_guide(v)
+        return v
+
+    def _copy_guide(self, guide: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "p1": [float(guide["p1"][0]), float(guide["p1"][1])],
+            "p2": [float(guide["p2"][0]), float(guide["p2"][1])],
+            "length_mm": guide.get("length_mm"),
+        }
+
+    def set_view_guides(self, view_id: str, guides: Mapping[str, Mapping[str, Any]] | None) -> dict[str, Any]:
+        """Set axis guides on a view and apply the resulting scale/offset calibration.
+
+        New guides are seeded into every other processed view where the same
+        physical axis is visible, using the already calculated view geometry
+        for an approximate initial placement.  Endpoints stay per-view so each
+        photo can be aligned to its own landmarks; a changed physical length is
+        kept in sync across those views.
+        """
+        v = self.view(view_id)
+        old_guides = {str(k): self._copy_guide(g) for k, g in (v.get("guides") or {}).items() if isinstance(g, Mapping)}
+        old_axes = set(old_guides)
+        v = self._apply_view_guides(view_id, guides)
+        new_guides = {str(k): self._copy_guide(g) for k, g in (v.get("guides") or {}).items() if isinstance(g, Mapping)}
+        plan_mode = self.plan_alignment()
+        top_exists = any(x.get("role") == "top" and x.get("plane_image") and Path(x["plane_image"]).is_file() for x in self.plan_views())
+        for axis, guide in new_guides.items():
+            added = axis not in old_axes
+            old_len = old_guides.get(axis, {}).get("length_mm") if axis in old_axes else None
+            new_len = guide.get("length_mm")
+            length_changed = axis in old_axes and old_len != new_len
+            if not added and not length_changed:
+                continue
+            for other in list(self.views):
+                if other.get("id") == v.get("id"):
+                    continue
+                role = str(other.get("role", ""))
+                if axis not in ROLE_LOCAL_AXES.get(role, {}) or not other.get("processed"):
+                    continue
+                oguides = {
+                    str(k): self._copy_guide(g)
+                    for k, g in (other.get("guides") or {}).items()
+                    if isinstance(g, Mapping)
+                }
+                existing = oguides.get(axis)
+                if existing is None:
+                    oguides[axis] = project_guide(
+                        v, str(v.get("role", "")), other, role, axis, guide,
+                        width_mm=self.width_mm, depth_mm=self.depth_mm, height_mm=self.height_mm,
+                        plan_mode=plan_mode, top_exists=top_exists,
+                    )
+                    self._apply_view_guides(other["id"], oguides)
+                elif length_changed or (added and existing.get("length_mm") != new_len and new_len is not None):
+                    updated = self._copy_guide(existing)
+                    updated["length_mm"] = new_len
+                    oguides[axis] = updated
+                    self._apply_view_guides(other["id"], oguides)
         self._build_llm_inputs()
         self.analyze_side_views()
         self.project_cutouts()

@@ -42,7 +42,7 @@ The resulting image-to-board homography maps photo pixels to millimetres and dri
 - `planes.py` proposes axis-aligned connector/component boxes from foreground segmentation and optionally merges local-VLM semantic hints onto them.
 - `plane_project.py` extends the model to multiple orthographic views: roles, per-view outlines, shared top/bottom outlines, side-view wall cut-outs, cross-view linked parts, and project exports.
 - `mesh3d.py` builds watertight 3D meshes from the project (PCB slab with mounting holes cut through, extruded component boxes) and writes binary/ASCII STL, 3MF (named coloured objects), and binary glTF (GLB, metres).
-- `axis_guides.py` stores per-view X/Y/Z axis guides, applies scale/offset calibration, and maps guide points between local plane coordinates and the Analyze preview.
+- `axis_guides.py` stores per-view X/Y/Z axis guides, projects newly added guides to matching views from calculated geometry, applies scale/offset calibration, and maps guide points between local plane coordinates and the Analyze preview (including zoom/pan and cleaned/original preview frames).
 
 ### Desktop application
 
@@ -50,7 +50,7 @@ The resulting image-to-board homography maps photo pixels to millimetres and dri
 
 - `project_window.py` implements the five-step workspace: Photos, Analyze, Outline, Parts & holes, Export.
 - `analysis_worker.py` runs processing and optional local hint generation on a background thread.
-- `canvases.py` provides the millimetre board canvas and preview widgets.
+- `canvases.py` provides the millimetre board canvas and zoomable preview widgets.
 - `view3d.py` renders the 3D slab/parts preview and 2D validation overlay.
 - `view_state.py`, `state.py`, `theme.py`, `widgets.py`, `paths.py`, and `smoke.py` provide UI state, styling, storage paths, and smoke-test support.
 
