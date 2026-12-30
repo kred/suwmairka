@@ -1130,3 +1130,148 @@ def test_corner_overhanging_connector_uses_contact_tiebreak() -> None:
 
     conn = {"x_mm": 50.775, "y_mm": -2.75, "w_mm": 6.65, "h_mm": 7.04}
     assert _wall_for_connector(conn, 55.0, 18.0) == "right"
+
+
+def test_side_vertical_drag_updates_straddling_z_range_in_3d_mesh(tmp_path: Path) -> None:
+    proj, top, bottom, front, right = _linked_view_project(tmp_path)
+    front_before = [dict(f) for f in front["features"]]
+    cut = next(f for f in front_before if "USB-C" in str(f.get("label")))
+    cut["y_mm"] = float(cut["y_mm"]) + 3.0  # push bottom edge below PCB top surface
+    proj.update_features(front["id"], front_before)
+    top_c = next(f for f in top["features"] if f["id"] == "C1")
+    bot_c = next(f for f in bottom["features"] if f["id"] == "B1")
+    # y=11.8..15.0 in the 12 mm side plane => z max=+0.2, z min=-3.0 (crosses PCB slab -1.6..0).
+    assert float(top_c["z_max_mm"]) == pytest.approx(0.2, abs=1e-3)
+    assert float(top_c["z_min_mm"]) == pytest.approx(-3.0, abs=1e-3)
+    assert float(bot_c["z_max_mm"]) == pytest.approx(0.2, abs=1e-3)
+    assert float(bot_c["z_min_mm"]) == pytest.approx(-3.0, abs=1e-3)
+    assert float(top_c["height_mm"]) == pytest.approx(3.2)  # total height unchanged
+    part = next(p for p in proj.joint_parts() if "USB-C" in str(p["label"]))
+    assert float(part["z_min_mm"]) == pytest.approx(-3.0) and float(part["z_max_mm"]) == pytest.approx(0.2)
+    from suwmairka.mesh3d import build_project_meshes
+    meshes = {m.name: m for m in build_project_meshes(proj)}
+    body = next(m for name, m in meshes.items() if "USB-C" in name)
+    z_lo, z_hi = body.bounds[0][2], body.bounds[1][2]
+    assert float(z_lo) == pytest.approx(-3.0, abs=1e-6)
+    assert float(z_hi) == pytest.approx(0.2, abs=1e-6)
+    # OBJ export uses the same straddling z range.
+    obj = Path(proj.export_all(tmp_path / "export_cross")["obj"]).read_text().splitlines()
+    cur = ""
+    zs: list[float] = []
+    for line in obj:
+        if line.startswith("g "):
+            cur = line[2:].strip()
+        elif line.startswith("v ") and cur.startswith("CONNECTOR_top_C1"):
+            zs.append(float(line.split()[3]))
+    assert min(zs) == pytest.approx(-3.0, abs=1e-3) and max(zs) == pytest.approx(0.2, abs=1e-3)
+    # Editing plan height afterwards re-anchors the part to the top side again.
+    feats = [dict(f) for f in top["features"]]
+    for f in feats:
+        if f["id"] == "C1":
+            f["height_mm"] = 4.5
+            f["height_source"] = "manual"
+    proj.update_features(top["id"], feats)
+    top_c = next(f for f in top["features"] if f["id"] == "C1")
+    assert float(top_c["z_min_mm"]) == pytest.approx(0.0)
+    assert float(top_c["z_max_mm"]) == pytest.approx(4.5)
+    body = next(m for m in build_project_meshes(proj) if "USB-C" in m.name)
+    assert float(body.bounds[0][2]) == pytest.approx(0.0) and float(body.bounds[1][2]) == pytest.approx(4.5)
+
+
+def test_side_height_resize_preserves_vertical_offset_and_z_span(tmp_path: Path) -> None:
+    proj, top, bottom, front, right = _linked_view_project(tmp_path)
+    feats = [dict(f) for f in front["features"]]
+    cut = next(f for f in feats if "USB-C" in str(f.get("label")))
+    # Resize to y=10.0..15.0 (crosses the PCB top line at y=12).
+    cut["y_mm"] = 10.0
+    cut["h_mm"] = 5.0
+    cut["height_mm"] = 5.0
+    proj.update_features(front["id"], feats)
+    cur = next(f for f in front["features"] if "USB-C" in str(f.get("label")))
+    assert float(cur["y_mm"]) == pytest.approx(10.0)
+    assert float(cur["y_mm"]) + float(cur["h_mm"]) == pytest.approx(15.0)
+    top_c = next(f for f in top["features"] if f["id"] == "C1")
+    assert float(top_c["z_max_mm"]) == pytest.approx(2.0)
+    assert float(top_c["z_min_mm"]) == pytest.approx(-3.0)
+    # Regenerating auto cutouts from the updated part z span keeps the offset.
+    for f in list(front["features"]):
+        f["geometry_locked"] = False
+        f["confirmed"] = False
+    proj.project_cutouts()
+    regen = next(f for f in front["features"] if "USB-C" in str(f.get("label")))
+    assert float(regen["y_mm"]) == pytest.approx(10.0)
+    assert float(regen["h_mm"]) == pytest.approx(5.0)
+
+
+def test_side_z_mapping_respects_vertical_guide_scale(tmp_path: Path) -> None:
+    proj, top, bottom, front, right = _linked_view_project(tmp_path)
+    # Vertical calibration scale 0.8, offset 6.4: q_top = 0.8*12 + 6.4 = 16.0.
+    front["guide_transform"] = [[1.0, 0.0, 0.0], [0.0, 0.8, 6.4], [0.0, 0.0, 1.0]]
+    feats = [dict(f) for f in front["features"]]
+    cut = next(f for f in feats if "USB-C" in str(f.get("label")))
+    cut["y_mm"] = 12.0
+    cut["h_mm"] = 4.0
+    cut["height_mm"] = 4.0
+    proj.update_features(front["id"], feats)
+    top_c = next(f for f in top["features"] if f["id"] == "C1")
+    # y=12..16 => q distance 4..0 below q_top => z=0..5 after dividing by sy=0.8.
+    assert float(top_c["z_min_mm"]) == pytest.approx(0.0, abs=1e-3)
+    assert float(top_c["z_max_mm"]) == pytest.approx(5.0, abs=1e-3)
+    assert float(top_c["height_mm"]) == pytest.approx(5.0, abs=1e-3)
+    # Inverse mapping regenerates the same local side y/h under the Z guide.
+    for f in list(front["features"]):
+        f["geometry_locked"] = False
+        f["confirmed"] = False
+    proj.project_cutouts()
+    regen = next(f for f in front["features"] if "USB-C" in str(f.get("label")))
+    assert float(regen["y_mm"]) == pytest.approx(12.0, abs=1e-2)
+    assert float(regen["h_mm"]) == pytest.approx(4.0, abs=1e-2)
+
+
+def test_bottom_view_height_edit_shares_reanchored_z_span_with_top(tmp_path: Path) -> None:
+    proj, top, bottom, front, right = _linked_view_project(tmp_path)
+    feats = [dict(f) for f in bottom["features"]]
+    for f in feats:
+        if f["id"] == "B1":
+            f["height_mm"] = 4.5
+            f["height_source"] = "manual"
+            f["confirmed"] = True
+    proj.update_features(bottom["id"], feats)
+    top_c = next(f for f in top["features"] if f["id"] == "C1")
+    bot_c = next(f for f in bottom["features"] if f["id"] == "B1")
+    # Bottom-view height edits anchor below the PCB bottom face (-1.6 - 4.5 .. -1.6)
+    # and both linked plan members share that exact Z span.
+    assert float(top_c["z_min_mm"]) == pytest.approx(-6.1)
+    assert float(top_c["z_max_mm"]) == pytest.approx(-1.6)
+    assert float(bot_c["z_min_mm"]) == pytest.approx(-6.1)
+    assert float(bot_c["z_max_mm"]) == pytest.approx(-1.6)
+    assert float(top_c["height_mm"]) == pytest.approx(4.5)
+    from suwmairka.mesh3d import build_project_meshes
+    body = next(m for m in build_project_meshes(proj) if "USB-C" in m.name)
+    assert float(body.bounds[0][2]) == pytest.approx(-6.1) and float(body.bounds[1][2]) == pytest.approx(-1.6)
+
+
+def test_locked_side_z_reconciles_missing_plan_z_bounds(tmp_path: Path) -> None:
+    proj, top, bottom, front, right = _linked_view_project(tmp_path)
+    cut = next(f for f in front["features"] if "USB-C" in str(f.get("label")))
+    # Simulate an older saved project: a locked side box crosses the PCB top
+    # line, but the plan part has no explicit world-Z bounds yet.
+    cut["y_mm"] = 10.0
+    cut["h_mm"] = 5.0
+    cut["height_mm"] = 5.0
+    cut["geometry_locked"] = True
+    cut["confirmed"] = True
+    for f in (*top["features"], *bottom["features"]):
+        f.pop("z_min_mm", None)
+        f.pop("z_max_mm", None)
+    assert proj.project_cutouts() is True
+    top_c = next(f for f in top["features"] if f["id"] == "C1")
+    bot_c = next(f for f in bottom["features"] if f["id"] == "B1")
+    assert float(top_c["z_min_mm"]) == pytest.approx(-3.0)
+    assert float(top_c["z_max_mm"]) == pytest.approx(2.0)
+    assert float(bot_c["z_min_mm"]) == pytest.approx(-3.0)
+    assert float(bot_c["z_max_mm"]) == pytest.approx(2.0)
+    from suwmairka.mesh3d import build_project_meshes
+    body = next(m for m in build_project_meshes(proj) if "USB-C" in m.name)
+    assert float(body.bounds[0][2]) == pytest.approx(-3.0)
+    assert float(body.bounds[1][2]) == pytest.approx(2.0)

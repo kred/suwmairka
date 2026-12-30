@@ -147,3 +147,32 @@ def test_project_export_all_writes_3d_formats(tmp_path: Path) -> None:
         assert path.is_file() and path.suffix == suffix and path.stat().st_size > 100
     index = json.loads((tmp_path / "export" / "index.json").read_text())
     assert {"stl", "threemf", "glb", "obj"} <= set(index)
+
+
+def test_part_mesh_and_obj_honor_explicit_straddling_z_range(tmp_path: Path) -> None:
+    proj = _simple_project(tmp_path)
+    usb = next(f for f in proj.top_view()["features"] if f["label"] == "USB-A")
+    usb["z_min_mm"] = -3.0
+    usb["z_max_mm"] = 5.0
+    usb["height_mm"] = 8.0
+    meshes = build_project_meshes(proj)
+    usb_mesh = next(m for m in meshes if m.name == "USB-A (top)")
+    assert float(usb_mesh.bounds[0][2]) == pytest.approx(-3.0)
+    assert float(usb_mesh.bounds[1][2]) == pytest.approx(5.0)
+    files = proj.export_all(tmp_path / "export_z")
+    obj = Path(files["obj"]).read_text().splitlines()
+    zs: list[float] = []
+    cur = ""
+    target = ""
+    for line in obj:
+        if line.startswith("g "):
+            cur = line[2:].strip()
+        elif line.startswith("# USB-A"):
+            target = cur
+        elif line.startswith("v ") and target and cur == target:
+            zs.append(float(line.split()[3]))
+    assert zs and min(zs) == pytest.approx(-3.0) and max(zs) == pytest.approx(5.0)
+    ports = json.loads(Path(files["ports"]).read_text())["ports"]
+    usb_port = next(p for p in ports if p["label"] == "USB-A")
+    assert usb_port["z_min_mm"] == pytest.approx(-3.0)
+    assert usb_port["z_max_mm"] == pytest.approx(5.0)

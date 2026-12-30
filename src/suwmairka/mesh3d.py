@@ -1,9 +1,12 @@
 """3D mesh generation and CAD/3D-printing exports for Suwmairka projects.
 
 The scene mirrors the 3D preview: a solid PCB slab with mounting holes, plus
-one extruded box per top/bottom component.  Coordinates are millimetres in a
-right-handed CAD frame (X right, Y up, Z up).  OBJ keeps the loose reference
-planes; STL, 3MF and GLB contain the printable/solid assembly.
+one extruded box per component.  Parts use explicit world-Z bounds when set
+(``z_min_mm``/``z_max_mm``, allowing connectors that straddle the PCB top and
+bottom) and otherwise fall back to top/bottom side + ``height_mm``.  Coordinates
+are millimetres in a right-handed CAD frame (X right, Y up, Z up).  OBJ keeps
+the loose reference planes; STL, 3MF and GLB contain the printable/solid
+assembly.
 """
 
 from __future__ import annotations
@@ -250,6 +253,24 @@ def _box_mesh(name: str, kind: str, color: str, x: float, y: float, w: float, h:
     return solid.to_mesh(name, kind, color)
 
 
+def part_z_range(part: dict[str, Any], top_z: float, bot_z: float) -> tuple[float, float]:
+    """Return world Z bounds for a part, honoring explicit straddling z fields."""
+    try:
+        z0 = float(part.get("z_min_mm"))
+        z1 = float(part.get("z_max_mm"))
+        if math.isfinite(z0) and math.isfinite(z1) and z1 - z0 > 1e-6:
+            return z0, z1
+    except (TypeError, ValueError):
+        pass
+    try:
+        height = max(0.0, float(part.get("height_mm", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        height = 0.0
+    if str(part.get("side", "top")) == "bottom":
+        return bot_z - height, bot_z
+    return top_z, top_z + height
+
+
 def build_project_meshes(project: Any) -> list[Mesh]:
     """Return the solid PCB + component meshes matching the 3D preview scene."""
     W = float(project.width_mm)
@@ -270,14 +291,10 @@ def build_project_meshes(project: Any) -> list[Mesh]:
         try:
             x, y = float(part.get("x_mm", 0.0)), float(part.get("y_mm", 0.0))
             w, h = float(part.get("w_mm", 0.0)), float(part.get("h_mm", 0.0))
-            height = max(0.0, float(part.get("height_mm", 0.0) or 0.0))
         except (TypeError, ValueError):
             continue
         side = "bottom" if str(part.get("side", "top")) == "bottom" else "top"
-        if side == "bottom":
-            z0, z1 = bot_z - height, bot_z
-        else:
-            z0, z1 = top_z, top_z + height
+        z0, z1 = part_z_range(part, top_z, bot_z)
         kind = str(part.get("kind", "component"))
         label = str(part.get("label") or part.get("id") or kind).strip() or kind
         base = f"{label} ({side})"

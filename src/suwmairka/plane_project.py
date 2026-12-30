@@ -1205,6 +1205,68 @@ class PlaneProject:
         cy = max(0.0, q_board_top_y - ch)
         return cy, ch
 
+    def _side_board_top_y_for_view(self, view: dict[str, Any]) -> float:
+        _sx, _tx, sy, ty = axis_scale_translation(view)
+        z_ref = max(0.0, min(float(self.height_mm), float(self.board_top_z_mm)))
+        return sy * (float(self.height_mm) - z_ref) + ty
+
+    def _side_z_range_for_view(self, view: dict[str, Any], y_mm: float, h_mm: float) -> tuple[float, float]:
+        """Convert a side local box y/h into absolute world Z bounds (Z up)."""
+        _sx, _tx, sy, _ty = axis_scale_translation(view)
+        sy = sy if abs(sy) > 1e-9 else 1.0
+        z_ref = max(0.0, min(float(self.height_mm), float(self.board_top_z_mm)))
+        q_top = self._side_board_top_y_for_view(view)
+        y = float(y_mm)
+        h = max(0.0, float(h_mm))
+        q0, q1 = min(y, y + h), max(y, y + h)
+        z_a = z_ref + (q_top - q0) / sy
+        z_b = z_ref + (q_top - q1) / sy
+        return min(z_a, z_b), max(z_a, z_b)
+
+    def _z_range_to_side_y(self, view: dict[str, Any], z_min_mm: float, z_max_mm: float) -> tuple[float, float]:
+        """Inverse of :meth:`_side_z_range_for_view`: world Z bounds -> local y/h."""
+        _sx, _tx, sy, _ty = axis_scale_translation(view)
+        sy = sy if abs(sy) > 1e-9 else 1.0
+        z_ref = max(0.0, min(float(self.height_mm), float(self.board_top_z_mm)))
+        q_top = self._side_board_top_y_for_view(view)
+        z0, z1 = min(float(z_min_mm), float(z_max_mm)), max(float(z_min_mm), float(z_max_mm))
+        q_a = q_top - sy * (z1 - z_ref)
+        q_b = q_top - sy * (z0 - z_ref)
+        y = min(q_a, q_b)
+        return y, max(0.2, abs(q_b - q_a))
+
+    @staticmethod
+    def _explicit_part_z(part: Mapping[str, Any]) -> tuple[float | None, float | None]:
+        try:
+            z0 = float(part.get("z_min_mm"))
+            z1 = float(part.get("z_max_mm"))
+            if math.isfinite(z0) and math.isfinite(z1) and z1 - z0 > 1e-6:
+                return z0, z1
+        except (TypeError, ValueError):
+            pass
+        return None, None
+
+    def _part_z_range(self, part: Mapping[str, Any]) -> tuple[float, float]:
+        """Canonical world Z bounds for a part (explicit or legacy side+height)."""
+        z0, z1 = self._explicit_part_z(part)
+        if z0 is not None and z1 is not None:
+            return z0, z1
+        top_z = float(self.board_top_z_mm)
+        bot_z = top_z - max(0.2, float(self.board_thickness_mm))
+        height = max(0.0, float(part.get("height_mm", 0.0) or 0.0))
+        if str(part.get("side", "top")) == "bottom":
+            return bot_z - height, bot_z
+        return top_z, top_z + height
+
+    def _side_box_for_part(self, view: dict[str, Any], part: Mapping[str, Any]) -> dict[str, float]:
+        z0, z1 = self._explicit_part_z(part)
+        return self._side_box_for_world(
+            view, part,
+            height_mm=float(part.get("height_mm", 6.0) or 6.0),
+            side=str(part.get("side", "top")),
+            z_min_mm=z0, z_max_mm=z1,
+        )
+
     def _side_box_for_world(
         self,
         view: dict[str, Any],
@@ -1212,6 +1274,8 @@ class PlaneProject:
         *,
         height_mm: float,
         side: str,
+        z_min_mm: float | None = None,
+        z_max_mm: float | None = None,
     ) -> dict[str, float]:
         """Map a canonical top-world box to a side view's calibrated local box."""
         role = str(view.get("role", ""))
@@ -1232,7 +1296,20 @@ class PlaneProject:
             ru0, ru1 = D - (y + h), D - y
         raw_side = {"x_mm": min(ru0, ru1), "y_mm": 0.0, "w_mm": abs(ru1 - ru0), "h_mm": 1.0}
         q = self._view_box_from_raw(view, raw_side)
-        cy, ch = self._side_vertical_rect_for_view(view, height_mm, side)
+        explicit_z = (
+            z_min_mm is not None and z_max_mm is not None
+            and math.isfinite(float(z_min_mm)) and math.isfinite(float(z_max_mm))
+            and float(z_max_mm) - float(z_min_mm) > 1e-6
+        )
+        if explicit_z:
+            cy, ch = self._z_range_to_side_y(view, float(z_min_mm), float(z_max_mm))
+            _lw, local_h = plane_dims(role, self.width_mm, self.depth_mm, self.height_mm)
+            lim = OVERHANG_LIMIT_MM
+            max_ch = local_h + 2.0 * lim
+            ch = max(0.2, min(ch, max_ch))
+            cy = max(-lim, min(local_h + lim - ch, cy))
+        else:
+            cy, ch = self._side_vertical_rect_for_view(view, height_mm, side)
         return {"x_mm": q["x_mm"], "y_mm": cy, "w_mm": q["w_mm"], "h_mm": ch}
 
     def _side_feature_to_world_axis(
@@ -1334,11 +1411,7 @@ class PlaneProject:
                 if wall != role:
                     continue
             if view is not None:
-                mapped = self._side_box_for_world(
-                    view, c,
-                    height_mm=float(c.get("height_mm", 6.0) or 6.0),
-                    side=str(c.get("side", "top")),
-                )
+                mapped = self._side_box_for_part(view, c)
                 raw = self._view_box_to_raw(view, mapped)
                 a, b = float(raw["x_mm"]), float(raw["x_mm"] + raw["w_mm"])
             else:
@@ -1691,11 +1764,7 @@ class PlaneProject:
             wall_conns = [c for c in connectors if self._wall_for_part(c) == role]
 
             def _interval_for(c: dict[str, Any]) -> tuple[float, float]:
-                mapped = self._side_box_for_world(
-                    v, c,
-                    height_mm=float(c.get("height_mm", 6.0) or 6.0),
-                    side=str(c.get("side", "top")),
-                )
+                mapped = self._side_box_for_part(v, c)
                 return float(mapped["x_mm"]), float(mapped["x_mm"] + mapped["w_mm"])
             # Choose direct vs mirrored wall coordinate direction by template match.
             direct_score, _ = self._score_side_role(prof["upper_profile"], role, connectors, view=v)
@@ -2529,6 +2598,7 @@ class PlaneProject:
             if isinstance(f, dict)
         }
         changed: list[tuple[dict[str, Any], dict[str, Any], bool, bool]] = []
+        side_z_updates: list[tuple[dict[str, Any], dict[str, Any], tuple[float, float]]] = []
         for new_f in out:
             old_f = old_by_id.get(str(new_f.get("id")))
             if old_f is None:
@@ -2562,6 +2632,26 @@ class PlaneProject:
                     for k in ("x_mm", "w_mm", "h_mm", "height_mm")
                 )
             )
+            if v["role"] in SIDE_ROLES:
+                old_z = self._side_z_range_for_view(
+                    v, float(old_f.get("y_mm", 0.0)), float(old_f.get("h_mm", 0.0)),
+                )
+                new_z = self._side_z_range_for_view(
+                    v, float(new_f.get("y_mm", 0.0)), float(new_f.get("h_mm", 0.0)),
+                )
+                if abs(new_z[0] - old_z[0]) > 1e-5 or abs(new_z[1] - old_z[1]) > 1e-5:
+                    side_z_updates.append((new_f, old_f, new_z))
+            elif v["role"] in PLAN_ROLES and height_changed:
+                # Direct plan-height edits re-anchor the part on its board side.
+                height = max(0.0, float(new_f.get("height_mm", 0.0) or 0.0))
+                top_z = max(0.0, min(float(self.height_mm), float(self.board_top_z_mm)))
+                thick = max(0.2, float(self.board_thickness_mm))
+                if v["role"] == "bottom":
+                    new_f["z_min_mm"] = round(top_z - thick - height, 4)
+                    new_f["z_max_mm"] = round(top_z - thick, 4)
+                else:
+                    new_f["z_min_mm"] = round(top_z, 4)
+                    new_f["z_max_mm"] = round(top_z + height, 4)
             if vertical_only:
                 new_f["confirmed"] = True
             if v["role"] in SIDE_ROLES and (vertical_only or moved or height_changed):
@@ -2615,6 +2705,12 @@ class PlaneProject:
                         "height": float(new_f.get("height_mm", 2.0) or 0.0),
                         "side": str((group or {}).get("side") or v["role"]),
                     }
+                    oz0, oz1 = self._explicit_part_z(old_f)
+                    if oz0 is not None and oz1 is not None:
+                        old_phys["z_min_mm"], old_phys["z_max_mm"] = oz0, oz1
+                    pz0, pz1 = self._explicit_part_z(new_f)
+                    if pz0 is not None and pz1 is not None:
+                        phys["z_min_mm"], phys["z_max_mm"] = pz0, pz1
                     size_changed = (
                         abs(float(new_f.get("w_mm", 0.0)) - float(old_f.get("w_mm", 0.0))) > 1e-6
                         or abs(float(new_f.get("h_mm", 0.0)) - float(old_f.get("h_mm", 0.0))) > 1e-6
@@ -2630,6 +2726,53 @@ class PlaneProject:
                     height_changed=height_changed, source_confirmed=bool(new_f.get("confirmed")),
                 ):
                     synced = True
+        if sync and side_z_updates:
+            parts_all = self.joint_parts(include_disabled=True, include_side_only=True, include_side_members=True)
+            for new_f, old_f, (z_min, z_max) in side_z_updates:
+                if new_f.get("disabled"):
+                    continue
+                own_key = f"{view_id}:{new_f.get('id')}"
+                group = self._group_for_feature(v, new_f, parts_all) or self._group_for_feature(v, old_f, parts_all)
+                if group is None:
+                    continue
+                group_keys = [str(k) for k in (group.get("member_keys") or [])]
+                if own_key not in group_keys:
+                    group_keys.append(own_key)
+                z_min_r, z_max_r = round(float(z_min), 4), round(float(z_max), 4)
+                total_h = round(z_max_r - z_min_r, 4)
+                source_confirmed = bool(new_f.get("confirmed"))
+                for key in group_keys:
+                    if ":" not in key:
+                        continue
+                    tvid, tfid = key.split(":", 1)
+                    try:
+                        tv = self.view(tvid)
+                    except KeyError:
+                        continue
+                    tf = next(
+                        (x for x in (tv.get("features") or []) if isinstance(x, dict) and str(x.get("id")) == tfid),
+                        None,
+                    )
+                    if tf is None or tf.get("disabled"):
+                        continue
+                    if tv.get("role") in PLAN_ROLES:
+                        tf["z_min_mm"] = z_min_r
+                        tf["z_max_mm"] = z_max_r
+                        tf["height_mm"] = total_h
+                        tf["height_source"] = "manual"
+                        if source_confirmed:
+                            tf["confirmed"] = True
+                        synced = True
+                    elif tv.get("role") in SIDE_ROLES and key != own_key:
+                        cy, ch = self._z_range_to_side_y(tv, z_min_r, z_max_r)
+                        tf["y_mm"] = round(cy, 4)
+                        tf["h_mm"] = round(ch, 4)
+                        tf["height_mm"] = round(ch, 4)
+                        if source_confirmed:
+                            tf["confirmed"] = True
+                        synced = True
+                if v["role"] in SIDE_ROLES and new_f.get("id") == old_f.get("id"):
+                    new_f["height_mm"] = round(float(new_f.get("h_mm", total_h)), 4)
         if synced:
             self.project_cutouts()
         self.save()
@@ -2673,11 +2816,16 @@ class PlaneProject:
         if role not in SIDE_ROLES:
             return None
         x0, y0, w, d = self._side_feature_to_world_axis(view, feature, group)
-        H = self.height_mm
-        height = max(0.2, min(float(H), float(feature.get("h_mm", group.get("height_mm", 2.0)) or 2.0)))
+        z_min, z_max = self._side_z_range_for_view(
+            view,
+            float(feature.get("y_mm", 0.0)),
+            float(feature.get("h_mm", group.get("height_mm", 2.0)) or 2.0),
+        )
+        height = max(0.2, z_max - z_min)
         return {
             "x0": x0, "y0": y0, "w": max(0.2, w), "d": max(0.2, d),
             "height": height,
+            "z_min_mm": z_min, "z_max_mm": z_max,
             "side": str(feature.get("side") or group.get("side") or "top"),
         }
 
@@ -2691,8 +2839,23 @@ class PlaneProject:
         geom = self._top_world_box_to_plan(target_view, world_box)
         for key in ("x_mm", "y_mm", "w_mm", "h_mm"):
             target[key] = round(float(geom[key]), 4)
-        if update_height:
-            target["height_mm"] = round(float(phys["height"]), 4)
+        z0, z1 = self._explicit_part_z(phys)
+        if z0 is not None and z1 is not None:
+            target["z_min_mm"] = round(float(z0), 4)
+            target["z_max_mm"] = round(float(z1), 4)
+            target["height_mm"] = round(float(z1 - z0), 4)
+            target["height_source"] = "manual"
+        elif update_height:
+            height = max(0.0, float(phys.get("height", 2.0) or 0.0))
+            top_z = float(self.board_top_z_mm)
+            thick = max(0.2, float(self.board_thickness_mm))
+            if str(phys.get("side") or target_view.get("role") or "top") == "bottom":
+                target["z_min_mm"] = round(top_z - thick - height, 4)
+                target["z_max_mm"] = round(top_z - thick, 4)
+            else:
+                target["z_min_mm"] = round(top_z, 4)
+                target["z_max_mm"] = round(top_z + height, 4)
+            target["height_mm"] = round(height, 4)
             target["height_source"] = "manual"
 
     def _apply_physical_box_to_side(
@@ -2705,9 +2868,11 @@ class PlaneProject:
             "w_mm": float(phys["w"]), "h_mm": float(phys["d"]),
         }
         side = str(target.get("side") or phys.get("side") or "top")
+        z0, z1 = self._explicit_part_z(phys)
         mapped = self._side_box_for_world(
             target_view, world_box,
             height_mm=float(phys.get("height", 2.0) or 2.0), side=side,
+            z_min_mm=z0, z_max_mm=z1,
         )
         cx, cw = mapped["x_mm"], mapped["w_mm"]
         cy, ch = mapped["y_mm"], mapped["h_mm"]
@@ -2767,6 +2932,9 @@ class PlaneProject:
                     "height": float(phys.get("height", 2.0) or 0.0),
                     "side": str(phys.get("side") or "top"),
                 }
+                pz0, pz1 = self._explicit_part_z(phys)
+                if pz0 is not None and pz1 is not None:
+                    shifted["z_min_mm"], shifted["z_max_mm"] = pz0, pz1
                 self._apply_physical_box_to_plan(tv, tf, shifted, update_height=height_changed)
             else:
                 self._apply_physical_box_to_plan(tv, tf, phys, update_height=height_changed)
@@ -3443,10 +3611,11 @@ class PlaneProject:
         if wall_role not in SIDE_ROLES:
             raise ValueError("wall must be front/back/left/right")
         local_w, local_h = plane_dims(wall_role, W, D, H)
+        z0, z1 = self._explicit_part_z({**sf, "side": srole})
         mapped = self._side_box_for_world(
             target, top_box,
             height_mm=float(sf.get("height_mm", top_box.get("height_mm", 6.0)) or 6.0),
-            side=srole,
+            side=srole, z_min_mm=z0, z_max_mm=z1,
         )
         cx, cw = float(mapped["x_mm"]), float(mapped["w_mm"])
         cy, ch = float(mapped["y_mm"]), float(mapped["h_mm"])
@@ -4994,6 +5163,55 @@ class PlaneProject:
             return None
         return _wall_for_connector(part, self.width_mm, self.depth_mm)
 
+    def _reconcile_locked_side_z(self) -> bool:
+        """Heal older projects where a locked side box was moved but plan z bounds are missing."""
+        changed = False
+        locked: list[tuple[dict[str, Any], dict[str, Any], tuple[float, float]]] = []
+        for v in self.views:
+            if str(v.get("role", "")) not in SIDE_ROLES:
+                continue
+            for f in v.get("features") or []:
+                if not isinstance(f, dict) or f.get("disabled") or not f.get("geometry_locked"):
+                    continue
+                z0, z1 = self._side_z_range_for_view(
+                    v, float(f.get("y_mm", 0.0)), float(f.get("h_mm", 0.0)),
+                )
+                locked.append((v, f, (z0, z1)))
+        if not locked:
+            return False
+        parts = self.joint_parts(include_disabled=True, include_side_only=True, include_side_members=True)
+        for v, f, (z0, z1) in locked:
+            group = self._group_for_feature(v, f, parts)
+            if group is None:
+                continue
+            z0_r, z1_r = round(float(z0), 4), round(float(z1), 4)
+            total_h = round(z1_r - z0_r, 4)
+            for key in group.get("member_keys") or []:
+                if ":" not in str(key):
+                    continue
+                tvid, tfid = str(key).split(":", 1)
+                try:
+                    tv = self.view(tvid)
+                except KeyError:
+                    continue
+                if str(tv.get("role", "")) not in PLAN_ROLES:
+                    continue
+                tf = next(
+                    (x for x in (tv.get("features") or []) if isinstance(x, dict) and str(x.get("id")) == tfid),
+                    None,
+                )
+                if tf is None or tf.get("disabled"):
+                    continue
+                if self._explicit_part_z(tf)[0] is not None:
+                    continue
+                tf["z_min_mm"] = z0_r
+                tf["z_max_mm"] = z1_r
+                tf["height_mm"] = total_h
+                tf["height_source"] = "manual"
+                tf["confirmed"] = True
+                changed = True
+        return changed
+
     def project_cutouts(self, *, refresh_only: bool = False) -> bool:
         """Refresh side-wall cutouts from the current plan assembly.
 
@@ -5008,10 +5226,11 @@ class PlaneProject:
         """
         # Use all physical connectors (top side plus bottom-only connectors
         # from the joint top/bottom assembly) so both sides generate wall cutouts.
+        reconciled = self._reconcile_locked_side_z()
         conns = [c for c in self.joint_parts() if self._is_connector_feature(c) or any(str(k) in self.part_walls for k in (c.get("member_keys") or []))]
         z_ref = max(0.0, min(self.height_mm, self.board_top_z_mm))
         split_pairs = {frozenset(pair) for pair in self.manual_splits if len(pair) >= 2}
-        changed_any = False
+        changed_any = reconciled
         for v in self.views:
             role = v["role"]
             if role in PLAN_ROLES:
@@ -5064,11 +5283,7 @@ class PlaneProject:
                         continue
 
                     def _candidate_rank(c: dict[str, Any]) -> tuple[int, float]:
-                        mapped = self._side_box_for_world(
-                            v, c,
-                            height_mm=float(c.get("height_mm", 6.0) or 6.0),
-                            side=str(c.get("side", "top")),
-                        )
+                        mapped = self._side_box_for_part(v, c)
                         ax0, ay0 = float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0))
                         ax1, ay1 = ax0 + float(f.get("w_mm", 0.0)), ay0 + float(f.get("h_mm", 0.0))
                         bx0, by0 = float(mapped["x_mm"]), float(mapped["y_mm"])
@@ -5115,11 +5330,7 @@ class PlaneProject:
                 ):
                     continue
                 conn_side = str(c.get("side", "top"))
-                mapped = self._side_box_for_world(
-                    v, c,
-                    height_mm=float(c.get("height_mm", 6.0) or 6.0),
-                    side=conn_side,
-                )
+                mapped = self._side_box_for_part(v, c)
                 cx, cw = float(mapped["x_mm"]), float(mapped["w_mm"])
                 cy, ch = float(mapped["y_mm"]), float(mapped["h_mm"])
                 bottom_z = 0.0 if conn_side == "bottom" else z_ref
@@ -5465,6 +5676,7 @@ def build_ports_export(project: PlaneProject) -> dict[str, Any]:
         height = float(c.get("height_mm", 6.0) or 6.0)
         wall = project._wall_for_part(c)
         side = str(c.get("side", "top"))
+        z_min, z_max = project._part_z_range(c)
         port = {
             "id": str(c.get("id", "")),
             "label": str(c.get("label", "Connector")),
@@ -5474,15 +5686,18 @@ def build_ports_export(project: PlaneProject) -> dict[str, Any]:
             "top_rect_mm": [round(x, 3), round(y, 3), round(w, 3), round(d, 3)],
             "width_mm": round(w, 3),
             "depth_mm": round(d, 3),
-            "height_mm": round(height, 3),
+            "height_mm": round(max(0.0, z_max - z_min), 3),
+            "z_min_mm": round(z_min, 3),
+            "z_max_mm": round(z_max, 3),
             "wall": wall,
             "source": str(c.get("source", "cv")),
             "confirmed": bool(c.get("confirmed", False)),
             "seen_from_both_sides": bool(c.get("seen_from_both_sides", False)),
             "note": (
                 "Horizontal position on the wall comes from the calibrated top-plane frame (bottom-view parts are mirrored into it); "
-                + ("vertical placement is board_top_z_mm (editable) plus height_mm." if side == "top"
-                   else "bottom-mounted connectors are anchored at the wall base.")
+                + ("vertical placement is board_top_z_mm (editable) plus height_mm; z_min_mm/z_max_mm give the full world-Z span and may cross the PCB."
+                   if side == "top"
+                   else "bottom-mounted connectors are anchored at the wall base; z_min_mm/z_max_mm give the full world-Z span.")
             ),
         }
         # Matching cutouts on every side-plane photo (a part may have placements
@@ -5636,13 +5851,10 @@ def export_project_obj(project: PlaneProject, path: str | Path) -> Path:
         kind = str(part.get("kind", "component"))
         prefix = "CONNECTOR" if kind == "connector" else "PART"
         pid = str(part.get("local_id") or part.get("id") or "P").replace(" ", "_")
-        if side == "bottom":
-            z0, z1 = bot_z - height, bot_z
-        else:
-            z0, z1 = top_z, top_z + height
+        z0, z1 = project._part_z_range(part)
         add_box(
             f"{prefix}_{side}_{pid}", x, y, w, h, z0, z1,
-            f"{part.get('label', '')} kind={kind} H={height:g} mm side={side}",
+            f"{part.get('label', '')} kind={kind} H={max(0.0, z1 - z0):g} mm side={side}",
         )
 
     # 3. Mounting holes as reference rings on both slab surfaces.

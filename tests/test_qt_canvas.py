@@ -286,3 +286,51 @@ def test_preview_widget_zoom_pan_and_guide_click_at_zoom(qapp, tmp_path: Path) -
         assert widget.view.zoom == 1.0 and widget.view.pan_x == 0.0 and widget.view.pan_y == 0.0
     finally:
         widget.close()
+
+
+def test_plane3d_preview_draws_straddling_part_above_and_below_pcb(qapp) -> None:
+    from suwmairka.qtapp.view3d import Plane3DWidget
+
+    base_scene = {
+        "width_mm": 55.0, "depth_mm": 18.0, "height_mm": 12.0,
+        "board_thickness_mm": 1.6, "board_top_z_mm": 0.0,
+        "outline_mm": [[0.0, 0.0], [55.0, 0.0], [55.0, 18.0], [0.0, 18.0]],
+        "holes": [],
+    }
+    part = {
+        "x_mm": 10.0, "y_mm": -6.0, "w_mm": 14.0, "h_mm": 6.0, "height_mm": 8.0,
+        "kind": "connector", "label": "USB-A", "color": "#f97316", "side": "top",
+    }
+    widget = Plane3DWidget()
+    widget.resize(480, 360)
+    widget.yaw_deg, widget.elev_deg = 0.0, 0.0
+
+    def render(scene_part):
+        widget.set_project_scene({**base_scene, "parts": [scene_part]})
+        img = QImage(480, 360, QImage.Format.Format_RGB32)
+        img.fill(QColor("#07101c"))
+        widget.render(img)
+        return img
+
+    def orange_near(img, point) -> bool:
+        px, py = int(round(point.x())), int(round(point.y()))
+        for dx in range(-4, 5):
+            for dy in range(-4, 5):
+                c = img.pixelColor(px + dx, py + dy)
+                if c.red() > 70 and c.red() > c.green() + 30 and c.green() > c.blue():
+                    return True
+        return False
+
+    crossing = {**part, "z_min_mm": -4.0, "z_max_mm": 4.0}
+    img_cross = render(crossing)
+    scale, origin = widget._project_fit()
+    bottom_pt, _ = widget._project(17.0, -6.0, -3.0, origin, scale)
+    top_pt, _ = widget._project(17.0, -6.0, 3.0, origin, scale)
+    assert orange_near(img_cross, bottom_pt), "crossing part should render below the PCB"
+    assert orange_near(img_cross, top_pt), "crossing part should render above the PCB"
+
+    top_only = {**part, "side": "top", "height_mm": 4.0}
+    img_top = render(top_only)
+    scale2, origin2 = widget._project_fit()
+    bottom_pt2, _ = widget._project(17.0, -6.0, -3.0, origin2, scale2)
+    assert not orange_near(img_top, bottom_pt2)

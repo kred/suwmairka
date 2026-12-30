@@ -1,8 +1,9 @@
 """Qt QPainter previews for enclosure review.
 
 * ``Plane3DWidget``: 3D assembly preview drawing the PCB slab at its measured
-  thickness, top and bottom part boxes (heights, colors, labels), mounting
-  holes and connector overhangs.
+  thickness, component boxes above/below it (including parts whose explicit
+  world-Z bounds straddle the PCB), colors, labels, mounting holes and
+  connector overhangs.
 * ``ValidationView2D``: overlay preview drawing the rectified/cleaned photo
   under the outline polygon, part/connector boxes, labels and holes.
 """
@@ -16,6 +17,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
+from ..mesh3d import part_z_range
 from .theme import LINE, MUTED, TEXT
 
 
@@ -94,15 +96,12 @@ class Plane3DWidget(QWidget):
             try:
                 x, y = float(p.get("x_mm", 0.0)), float(p.get("y_mm", 0.0))
                 w, h = float(p.get("w_mm", 0.0)), float(p.get("h_mm", 0.0))
-                height = max(0.0, float(p.get("height_mm", 0.0) or 0.0))
             except (TypeError, ValueError):
                 continue
             xs.extend([x, x + w])
             ys.extend([y, y + h])
-            if p.get("side") == "bottom":
-                zs.extend([top_z - thick - height, top_z - thick])
-            else:
-                zs.extend([top_z, top_z + height])
+            z0, z1 = part_z_range(p, top_z, top_z - thick)
+            zs.extend([z0, z1])
         cx, cy = W / 2.0, D / 2.0
         pts = []
         for x in (min(xs), max(xs)):
@@ -264,8 +263,8 @@ class Plane3DWidget(QWidget):
         p.restore()
 
         # 7. Header / footer / legend.
-        top_parts = sum(1 for pt in parts if pt.get("side") == "top" and float(pt.get("height_mm", 0.0) or 0.0) > 0)
-        bot_parts = sum(1 for pt in parts if pt.get("side") == "bottom" and float(pt.get("height_mm", 0.0) or 0.0) > 0)
+        top_parts = sum(1 for pt in parts if part_z_range(pt, top_z, bot_z)[1] > top_z + 0.02)
+        bot_parts = sum(1 for pt in parts if part_z_range(pt, top_z, bot_z)[0] < bot_z - 0.02)
         connectors = sum(1 for pt in parts if str(pt.get("kind", "")) == "connector")
         p.setPen(QColor("#bae6fd"))
         font = QFont(p.font())
@@ -300,29 +299,43 @@ class Plane3DWidget(QWidget):
         # Collect faces per part, sort boxes far-to-near then their faces.
         boxes: list[tuple[float, dict[str, Any], list[tuple[float, QPolygonF, QColor, QColor, float, str]]]] = []
         for pt in parts:
-            if pt.get("side") != side:
-                continue
             try:
                 x, y = float(pt.get("x_mm", 0.0)), float(pt.get("y_mm", 0.0))
                 w, h = float(pt.get("w_mm", 0.0)), float(pt.get("h_mm", 0.0))
-                height = max(0.0, float(pt.get("height_mm", 0.0) or 0.0))
             except (TypeError, ValueError):
                 continue
             if w <= 0.05 or h <= 0.05:
                 continue
             if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(w) and math.isfinite(h)):
                 continue
+            part_z0, part_z1 = part_z_range(pt, top_z, bot_z)
+            if part_z1 - part_z0 <= 0.02:
+                # Flat/keepout feature: draw only on its declared side.
+                if str(pt.get("side", "top")) != side:
+                    continue
+                z0 = z1 = top_z if side == "top" else bot_z
+                height = 0.0
+            elif side == "top":
+                # Portion above the PCB top surface (straddling parts show both).
+                z0, z1 = max(part_z0, top_z), part_z1
+                height = z1 - z0
+                if height <= 0.02:
+                    continue
+            else:
+                # Portion below the PCB bottom surface.
+                z0, z1 = part_z0, min(part_z1, bot_z)
+                height = z1 - z0
+                if height <= 0.02:
+                    continue
             base = QColor(str(pt.get("color") or ("#f97316" if pt.get("kind") == "connector" else "#a78bfa")))
             if not base.isValid():
                 base = QColor("#a78bfa")
             corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
             if side == "top":
-                z0, z1 = top_z, top_z + height
                 base_pts = [prox(cx, cy, z0) for cx, cy in corners]
                 cap_pts = [prox(cx, cy, z1) for cx, cy in corners]
                 cap_z = z1
             else:
-                z1, z0 = bot_z, bot_z - height
                 # bottom-side box: the face nearest the board is z1, outer cap is z0
                 base_pts = [prox(cx, cy, z1) for cx, cy in corners]
                 cap_pts = [prox(cx, cy, z0) for cx, cy in corners]
@@ -371,9 +384,9 @@ class Plane3DWidget(QWidget):
             if labels:
                 label = next((f[5] for f in faces if f[5]), "")
                 if label:
-                    # Anchor the label at the projected cap center.
-                    cap_poly = max(faces, key=lambda item: item[0])[1] if pt.get("height_mm") else faces[0][1]
-                    c = cap_poly.boundingRect().center()
+                    # Anchor the label at the projected cap/keepout face center.
+                    cap_face = next((f for f in faces if f[5]), faces[0])
+                    c = cap_face[1].boundingRect().center()
                     if not (0 <= c.x() <= self.width() and 0 <= c.y() <= self.height()):
                         continue
                     font = QFont(p.font())
@@ -383,7 +396,7 @@ class Plane3DWidget(QWidget):
                     fm = QFontMetricsF(font)
                     text = label
                     if kind == "connector":
-                        hval = float(pt.get("height_mm", 0.0) or 0.0)
+                        hval = max(0.0, part_z1 - part_z0)
                         text = f"{label} H{hval:g}"
                     tw = fm.horizontalAdvance(text) + 10.0
                     th = fm.height() + 4.0
