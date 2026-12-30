@@ -66,7 +66,7 @@ pip install -e ".[desktop,dev]"
 2. **Analyze** — run the non-blocking analysis. Review cleaned and original images, override roles, and optionally run or import local AI hints.
 3. **Outline** — verify or edit the shared board outline, adjust board width/depth/thickness, and check calculated edge lengths.
 4. **Parts & holes** — review detected components, select duplicate rows and click **Join** to make them one part, or use **Split**, **Disable**, and **Remove** to clean up detections. Use **+ Add part** to add a component, then tick its views in **Shown on views** (for example Bottom and Right; a side view adds the cutout on that enclosure wall) and drag it into alignment. Switch to **Holes** to review the hole list, add detected candidate rings, and edit mirrored positions on Top or Bottom.
-5. **Export** — inspect the 3D/2D preview and write SVG, DXF, OBJ, and JSON files.
+5. **Export** — inspect the 3D/2D preview (the **Enclosure box** wireframe uses the configured enclosure height and shifts down to enclose the PCB slab and underside parts when they extend below the nominal floor) and write SVG, DXF, OBJ, and JSON files.
 
 ### Command line
 

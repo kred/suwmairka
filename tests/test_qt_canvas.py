@@ -336,3 +336,19 @@ def test_plane3d_preview_draws_straddling_part_above_and_below_pcb(qapp) -> None
     scale2, origin2 = widget._project_fit()
     bottom_pt2, _ = widget._project(17.0, -6.0, -3.0, origin2, scale2)
     assert not orange_near(img_top, bottom_pt2)
+
+
+def test_enclosure_box_z_bounds_use_floor_and_include_underside() -> None:
+    from suwmairka.qtapp.view3d import enclosure_z_bounds
+
+    # Board top at +2 mm inside a 12 mm enclosure: box is 0..12, not 2..14.
+    assert enclosure_z_bounds([], top_z=2.0, bot_z=0.4, height_mm=12.0) == pytest.approx((0.0, 12.0))
+    # With board_top_z=0 the PCB slab hangs below z=0; the box shifts down to
+    # include the slab instead of sitting only above the PCB.
+    assert enclosure_z_bounds([], top_z=0.0, bot_z=-1.6, height_mm=12.0) == pytest.approx((-1.6, 10.4))
+    # A connector extending below the PCB pulls the box floor down as well.
+    parts = [{"side": "top", "height_mm": 7.4, "z_min_mm": -3.4, "z_max_mm": 4.0}]
+    floor, top = enclosure_z_bounds(parts, top_z=0.0, bot_z=-1.6, height_mm=12.0)
+    assert floor == pytest.approx(-3.4)
+    assert top == pytest.approx(8.6)
+    assert floor < -1.6 and top > 4.0

@@ -21,6 +21,21 @@ from ..mesh3d import part_z_range
 from .theme import LINE, MUTED, TEXT
 
 
+def enclosure_z_bounds(
+    parts: list[dict[str, Any]], top_z: float, bot_z: float, height_mm: float,
+) -> tuple[float, float]:
+    """Vertical enclosure box span: configured height, shifted down if the
+    board slab or bottom-mounted parts extend below the nominal floor z=0."""
+    zs = [float(top_z), float(bot_z)]
+    for part in parts or []:
+        if isinstance(part, dict):
+            z0, z1 = part_z_range(part, float(top_z), float(bot_z))
+            zs.extend([z0, z1])
+    floor = min(0.0, min(zs))
+    height = max(0.1, float(height_mm or 0.0))
+    return floor, floor + height
+
+
 class Plane3DWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -89,9 +104,13 @@ class Plane3DWidget(QWidget):
         D = float(data.get("depth_mm", self.height_mm) or self.height_mm)
         top_z = float(data.get("board_top_z_mm", 0.0) or 0.0)
         thick = max(0.2, float(data.get("board_thickness_mm", self.thickness_mm) or self.thickness_mm))
+        H_fit = float(data.get("height_mm", 12.0) or 12.0)
         xs = [0.0, W]
         ys = [0.0, D]
         zs = [top_z - thick, top_z]
+        if self.show_enclosure:
+            ez0, ez1 = enclosure_z_bounds(data.get("parts") or [], top_z, top_z - thick, H_fit)
+            zs.extend([ez0, ez1])
         for p in data.get("parts") or []:
             try:
                 x, y = float(p.get("x_mm", 0.0)), float(p.get("y_mm", 0.0))
@@ -236,7 +255,7 @@ class Plane3DWidget(QWidget):
             pen.setDashPattern([5.0, 4.0])
             p.setPen(pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
-            zs = (top_z, top_z + H)
+            zs = enclosure_z_bounds(parts, top_z, bot_z, H)
             for z in zs:
                 pts = [proj(0, 0, z), proj(W, 0, z), proj(W, D, z), proj(0, D, z)]
                 for i in range(4):

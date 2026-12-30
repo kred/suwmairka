@@ -51,7 +51,7 @@ The resulting image-to-board homography maps photo pixels to millimetres and dri
 - `project_window.py` implements the five-step workspace: Photos, Analyze, Outline, Parts & holes, Export, plus snapshot-based undo/redo for part, hole, outline, and guide edits.
 - `analysis_worker.py` runs processing and optional local hint generation on a background thread.
 - `canvases.py` provides the millimetre board canvas, zoomable preview widget, and edit-transaction signals used for undo grouping.
-- `view3d.py` renders the 3D slab/parts preview and 2D validation overlay.
+- `view3d.py` renders the 3D slab/parts preview and 2D validation overlay. Its optional enclosure wireframe uses the configured enclosure height anchored at floor Z=0, shifted down when the PCB slab or bottom parts extend below that floor so the box encloses the assembly.
 - `view_state.py`, `state.py`, `theme.py`, `widgets.py`, `paths.py`, and `smoke.py` provide UI state, styling, storage paths, and smoke-test support.
 
 The desktop path uses no HTTP server, browser engine, or network connection.
