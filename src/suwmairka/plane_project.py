@@ -1849,6 +1849,10 @@ class PlaneProject:
             mirrored = bool(mirrored_score > direct_score + 1e-6)
             # Persist as a stable view property consumed by all projection functions.
             v["wall_u_flipped"] = mirrored
+            v.setdefault("metrics", {})["wall_u_flipped_reason"] = (
+                f"mirrored_score={mirrored_score:.3f} direct_score={direct_score:.3f} "
+                f"-> {'mirrored' if mirrored else 'direct'}"
+            )
 
             def u_to_px(u_mm: float) -> float:
                 raw_u = (float(u_mm) - g_tx) / max(1e-9, g_sx)
@@ -4564,20 +4568,48 @@ class PlaneProject:
                 bonus[mode] += 0.30 * (matched / max(1, len(top_holes)))
             if top_feats and bot_feats:
                 mapped_b = transform_plan_boxes(bot_feats, mode, local_w, local_h)
+                # Pair each original bottom feature with its transformed copy so we can
+                # compare labels for the cross-view match.
+                mapped_b_with_orig = list(zip(mapped_b, bot_feats))
                 overlaps: list[float] = []
-                for b in mapped_b:
-                    bx0, by0, bx1, by1 = _box(b)
-                    b_area = max(1e-6, (bx1 - bx0) * (by1 - by0))
+                for b_mapped, b_orig in mapped_b_with_orig:
+                    bx0, by0, bx1, by1 = _box(b_mapped)
+                    b_label = str(b_orig.get("label", "")).lower().replace("-", " ").replace("_", " ")
                     best_iou = 0.0
                     for a in top_feats:
                         ax0, ay0, ax1, ay1 = _box(a)
-                        ix0, iy0 = max(ax0, bx0), max(ay0, by0)
-                        ix1, iy1 = min(ax1, bx1), min(ay1, by1)
-                        inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
-                        if inter <= 0:
-                            continue
-                        a_area = max(1e-6, (ax1 - ax0) * (ay1 - ay0))
-                        iou = inter / max(1e-9, a_area + b_area - inter)
+                        # For transforms that only affect the x-axis (same, flipx), use
+                        # 1D x-axis IoU so edge-mounted connectors with tiny y-overlap
+                        # (e.g. USB plugs that protrude beyond the board edge, giving
+                        # very different y_mm in top vs bottom) still count toward the
+                        # alignment bonus.  flipy/rot180 alter both axes → keep 2D IoU.
+                        # Also require label compatibility to prevent false cross-matches
+                        # (e.g. a wide USB-A after flipx overlapping a narrow USB-C).
+                        if mode in ("same", "flipx"):
+                            a_label = str(a.get("label", "")).lower().replace("-", " ").replace("_", " ")
+                            labels_ok = (
+                                not b_label or not a_label
+                                or b_label == a_label
+                                or b_label in a_label
+                                or a_label in b_label
+                            )
+                            if not labels_ok:
+                                continue
+                            ax_w = max(1e-6, ax1 - ax0)
+                            bx_w = max(1e-6, bx1 - bx0)
+                            ix_lo = max(ax0, bx0)
+                            ix_hi = min(ax1, bx1)
+                            ix = max(0.0, ix_hi - ix_lo)
+                            iou = ix / max(1e-9, ax_w + bx_w - ix)
+                        else:
+                            ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+                            ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+                            inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+                            if inter <= 0:
+                                continue
+                            a_area = max(1e-6, (ax1 - ax0) * (ay1 - ay0))
+                            b_area = max(1e-6, (bx1 - bx0) * (by1 - by0))
+                            iou = inter / max(1e-9, a_area + b_area - inter)
                         best_iou = max(best_iou, iou)
                     if best_iou >= 0.15:
                         overlaps.append(best_iou)
@@ -4591,11 +4623,15 @@ class PlaneProject:
     ) -> str:
         mt = _solder_mask(top_rgb)
         mb = _solder_mask(bot_rgb)
+        bonus = self._alignment_bonus(top, bottom, local_w, local_h)
         if np.mean(mb > 0) < 0.05 or np.mean(mt > 0) < 0.05:
-            return "flipx"
+            # Solder mask too faint for template matching; use connector/hole evidence.
+            # "flipx" is the physical default for a board flipped left-right, but
+            # unambiguous connector x-overlap should override.
+            best_mode = max(bonus, key=bonus.__getitem__)
+            return best_mode if bonus[best_mode] > 0.0 else "flipx"
         info = top.get("image_px") or [top_rgb.shape[1], top_rgb.shape[0]]
         ppm = float(info[0]) / max(1e-6, local_w) if info else 20.0
-        bonus = self._alignment_bonus(top, bottom, local_w, local_h)
         _pm, mode, _score = _align_partner_mask(mt, mb, ppm, alignment_bonus=bonus)
         return mode
 
