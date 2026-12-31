@@ -1299,14 +1299,19 @@ class PlaneProject:
         }
         x, y = raw_top["x_mm"], raw_top["y_mm"]
         w, h = raw_top["w_mm"], raw_top["h_mm"]
+        # wall_u_flipped=True means the processed plane image has its horizontal
+        # axis reversed relative to the nominal formula (detected via template
+        # matching in analyze_side_views).  Apply the complementary formula so
+        # top-view physical coordinates map to the correct pixel column.
+        flipped = bool(view.get("wall_u_flipped", False))
         if role == "front":
-            ru0, ru1 = W - (x + w), W - x
+            ru0, ru1 = (x, x + w) if flipped else (W - (x + w), W - x)
         elif role == "back":
-            ru0, ru1 = x, x + w
+            ru0, ru1 = (W - (x + w), W - x) if flipped else (x, x + w)
         elif role == "right":
-            ru0, ru1 = y, y + h
+            ru0, ru1 = (D - (y + h), D - y) if flipped else (y, y + h)
         else:  # left
-            ru0, ru1 = D - (y + h), D - y
+            ru0, ru1 = (y, y + h) if flipped else (D - (y + h), D - y)
         raw_side = {"x_mm": min(ru0, ru1), "y_mm": 0.0, "w_mm": abs(ru1 - ru0), "h_mm": 1.0}
         q = self._view_box_from_raw(view, raw_side)
         explicit_z = (
@@ -1334,20 +1339,27 @@ class PlaneProject:
         u0, uw = raw_side["x_mm"], raw_side["w_mm"]
         x0, y0 = float(group.get("x_mm", 0.0)), float(group.get("y_mm", 0.0))
         w, d = float(group.get("w_mm", 0.0)), float(group.get("h_mm", 0.0))
+        flipped = bool(view.get("wall_u_flipped", False))
         if role == "front":
-            raw_x0, raw_w = W - (u0 + uw), uw
+            # Normal: u0 on wall → W-(u0+uw) on top. Flipped: u0 on wall → u0 on top.
+            raw_x0, raw_w = (u0, uw) if flipped else (W - (u0 + uw), uw)
             raw_top = {"x_mm": raw_x0, "y_mm": y0, "w_mm": raw_w, "h_mm": d}
             q = self._view_box_from_raw(self.top_view(), raw_top) if self.top_view() is not None else raw_top
             return q["x_mm"], y0, q["w_mm"], d
         if role == "back":
-            raw_top = {"x_mm": u0, "y_mm": y0, "w_mm": uw, "h_mm": d}
+            # Normal: u0 on wall → u0 on top. Flipped: u0 on wall → W-(u0+uw) on top.
+            raw_x0, raw_w = (W - (u0 + uw), uw) if flipped else (u0, uw)
+            raw_top = {"x_mm": raw_x0, "y_mm": y0, "w_mm": raw_w, "h_mm": d}
             q = self._view_box_from_raw(self.top_view(), raw_top) if self.top_view() is not None else raw_top
             return q["x_mm"], y0, q["w_mm"], d
         if role == "right":
-            raw_top = {"x_mm": x0, "y_mm": u0, "w_mm": w, "h_mm": uw}
+            # Normal: u0 on wall → y=u0 on top. Flipped: u0 on wall → y=D-(u0+uw) on top.
+            raw_y0 = D - (u0 + uw) if flipped else u0
+            raw_top = {"x_mm": x0, "y_mm": raw_y0, "w_mm": w, "h_mm": uw}
             q = self._view_box_from_raw(self.top_view(), raw_top) if self.top_view() is not None else raw_top
             return x0, q["y_mm"], w, q["h_mm"]
-        raw_y0 = D - (u0 + uw)
+        # left: Normal: u0 on wall → y=D-(u0+uw) on top. Flipped: u0 on wall → y=u0 on top.
+        raw_y0 = u0 if flipped else D - (u0 + uw)
         raw_top = {"x_mm": x0, "y_mm": raw_y0, "w_mm": w, "h_mm": uw}
         q = self._view_box_from_raw(self.top_view(), raw_top) if self.top_view() is not None else raw_top
         return x0, q["y_mm"], w, q["h_mm"]
@@ -1821,15 +1833,22 @@ class PlaneProject:
             g_sx = abs(g_sx) if abs(g_sx) > 1e-6 else 1.0
             g_sy = abs(g_sy) if abs(g_sy) > 1e-6 else 1.0
             wall_conns = [c for c in connectors if self._wall_for_part(c) == role]
+            # Always score with the NOMINAL formula (no wall_u_flipped correction) so the
+            # template match consistently detects the actual image orientation regardless of
+            # which value wall_u_flipped currently has.  This prevents score/flag oscillation.
+            view_nominal: dict[str, Any] = {**v}
+            view_nominal.pop("wall_u_flipped", None)
 
             def _interval_for(c: dict[str, Any]) -> tuple[float, float]:
-                mapped = self._side_box_for_part(v, c)
+                mapped = self._side_box_for_part(view_nominal, c)
                 return float(mapped["x_mm"]), float(mapped["x_mm"] + mapped["w_mm"])
             # Choose direct vs mirrored wall coordinate direction by template match.
-            direct_score, _ = self._score_side_role(prof["upper_profile"], role, connectors, view=v)
+            direct_score, _ = self._score_side_role(prof["upper_profile"], role, connectors, view=view_nominal)
             flipped_profile = prof["upper_profile"][::-1]
-            mirrored_score, _ = self._score_side_role(flipped_profile, role, connectors, view=v)
+            mirrored_score, _ = self._score_side_role(flipped_profile, role, connectors, view=view_nominal)
             mirrored = bool(mirrored_score > direct_score + 1e-6)
+            # Persist as a stable view property consumed by all projection functions.
+            v["wall_u_flipped"] = mirrored
 
             def u_to_px(u_mm: float) -> float:
                 raw_u = (float(u_mm) - g_tx) / max(1e-9, g_sx)
@@ -2564,6 +2583,8 @@ class PlaneProject:
             v["orientation_source"] = "manual"
             v["guides"] = {}
             v.pop("guide_transform", None)
+            # Orientation changed: wall_u_flipped will be re-detected by analyze_side_views.
+            v.pop("wall_u_flipped", None)
         if offset_mm is not None:
             v["offset_mm"] = [round(float(offset_mm[0]), 3), round(float(offset_mm[1]), 3)]
         if scale_fix is not None:
@@ -3033,14 +3054,19 @@ class PlaneProject:
                         else:
                             raw_dx, raw_dy = dx, dy
                         role = str(tv.get("role", ""))
+                        # When the side view's plane image has its u-axis reversed
+                        # (wall_u_flipped=True), the direction of horizontal drag
+                        # propagation must also be reversed so the cutout follows
+                        # the part correctly in the actual displayed image.
+                        wall_u_flipped = bool(tv.get("wall_u_flipped", False))
                         if role == "front":
-                            side_raw_delta = -raw_dx
+                            side_raw_delta = raw_dx if wall_u_flipped else -raw_dx
                         elif role == "back":
-                            side_raw_delta = raw_dx
+                            side_raw_delta = -raw_dx if wall_u_flipped else raw_dx
                         elif role == "right":
-                            side_raw_delta = raw_dy
+                            side_raw_delta = -raw_dy if wall_u_flipped else raw_dy
                         else:  # left
-                            side_raw_delta = -raw_dy
+                            side_raw_delta = raw_dy if wall_u_flipped else -raw_dy
                         side_sx, _stx, _ssy, _sty = axis_scale_translation(tv)
                         shift = side_sx * side_raw_delta
                         if abs(shift) > 1e-9:

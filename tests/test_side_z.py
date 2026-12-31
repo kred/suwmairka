@@ -338,6 +338,85 @@ def test_migrate_side_geometry_clears_legacy_z_squeeze_and_stale_cutouts(tmp_pat
     assert rv.get("padded_plane_image") and Path(rv["padded_plane_image"]).is_file()
 
 
+def test_wall_u_flipped_places_cutout_at_mirrored_position(tmp_path: Path) -> None:
+    """wall_u_flipped=True means the right-view plane image has its u-axis reversed.
+
+    A connector at top-view y=20 (depth=65 board) should nominally appear at u=20
+    on the right wall.  With wall_u_flipped=True it must appear at the complementary
+    position u = D - y - w = 65 - 20 - 10 = 35, so it lines up with the physically
+    correct side of the displayed image.  This also covers the reverse mapping used
+    when a side-view feature is dragged back into top-world coordinates.
+    """
+    proj, _ = _manual_top_project(tmp_path)
+    top = proj.view("V1")
+    right_img = tmp_path / "right.png"
+    Image.new("RGB", (650, 400), (230, 230, 225)).save(right_img)
+    proj.add_photo(right_img, role="right")
+    right = proj.view("V2")
+    right["role_source"] = "manual"
+    D = proj.depth_mm  # 65.0
+    right.update({
+        "processed": True,
+        "outline_mm": [[0.0, 0.0], [D, 0.0], [D, proj.height_mm], [0.0, proj.height_mm]],
+        "plane_image": str(right_img),
+        "image_px": [650, 400],
+        "method": "paper_foreground",
+        "status": "ok",
+        "features": [],
+    })
+    # Connector near right wall (x=90..100) with known depth span y=20..30.
+    top["features"] = proj._retag_features(top, [
+        {"kind": "connector", "label": "RightConn",
+         "x_mm": 90.0, "y_mm": 20.0, "w_mm": 10.0, "h_mm": 10.0,
+         "height_mm": 6.0, "source": "cv", "confirmed": True},
+    ])
+    # Nominal (not flipped): cutout at u = y = 20.
+    right.pop("wall_u_flipped", None)
+    proj.project_cutouts()
+    nominal = next((f for f in right["features"] if "RightConn" in str(f.get("label"))), None)
+    assert nominal is not None
+    assert float(nominal["x_mm"]) == pytest.approx(20.0, abs=1.0)
+
+    # With wall_u_flipped=True: cutout at u = D - y - h = 65 - 20 - 10 = 35.
+    right["wall_u_flipped"] = True
+    proj.project_cutouts()
+    flipped = next((f for f in right["features"] if "RightConn" in str(f.get("label"))), None)
+    assert flipped is not None
+    assert float(flipped["x_mm"]) == pytest.approx(D - 20.0 - 10.0, abs=1.0)  # 35.0
+
+    # Reverse mapping: flipped side feature → top-world y should round-trip.
+    group = {"x_mm": 90.0, "y_mm": 0.0, "w_mm": 10.0, "h_mm": 65.0}
+    rx0, ry0, rw, rd = proj._side_feature_to_world_axis(right, flipped, group)
+    # Physical y should recover the nominal y=20 (front edge of footprint).
+    assert ry0 == pytest.approx(20.0, abs=1.0)
+
+
+def test_wall_u_flipped_persists_in_json_and_resets_on_orientation_change(tmp_path: Path) -> None:
+    """wall_u_flipped survives a save/reload cycle and is cleared on set_transform."""
+    proj, _ = _manual_top_project(tmp_path)
+    right_img = tmp_path / "right.png"
+    Image.new("RGB", (650, 400), (230, 230, 225)).save(right_img)
+    proj.add_photo(right_img, role="right")
+    proj.view("V2")["wall_u_flipped"] = True
+    proj.save()
+    data = json.loads((proj.dir / "project.json").read_text())
+    reloaded = PlaneProject.from_dict(data, proj.dir)
+    assert reloaded.view("V2").get("wall_u_flipped") is True
+    # set_transform clears the flag so analyze_side_views can re-detect.
+    reloaded.view("V2").update({
+        "processed": True,
+        "outline_mm": [[0.0, 0.0], [65.0, 0.0], [65.0, 20.0], [0.0, 20.0]],
+        "plane_image": str(right_img),
+        "image_px": [650, 400],
+        "method": "paper_foreground",
+        "status": "ok",
+        "features": [],
+        "role_source": "manual",
+    })
+    reloaded.set_transform("V2", flip_h=True)
+    assert "wall_u_flipped" not in reloaded.view("V2") or reloaded.view("V2").get("wall_u_flipped") in (None, False)
+
+
 def test_legacy_vertical_rect_respects_vertical_guide_scale(tmp_path: Path) -> None:
     proj = PlaneProject(tmp_path / "p", width_mm=55, depth_mm=18, height_mm=12)
     front = {"id": "V1", "role": "front", "guide_transform": [[1.0, 0.0, 0.0], [0.0, 0.8, 6.4], [0.0, 0.0, 1.0]]}
