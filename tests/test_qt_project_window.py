@@ -599,6 +599,7 @@ def test_llm_hints_manifest_skips_side_views_unless_opted_in_and_outline_tabs_mu
         win.analyze_photos(run_llm=False)
         qapp.processEvents()
         captured: list[list[str]] = []
+        manifests: list[dict] = []
         win._local_llm_available = lambda: True  # type: ignore[method-assign]
         win._llm_script = tmp_path / "dummy.py"
         win._llm_py = tmp_path / "dummy-python"
@@ -608,6 +609,7 @@ def test_llm_hints_manifest_skips_side_views_unless_opted_in_and_outline_tabs_mu
             manifest_path = Path(cmd[cmd.index("--manifest") + 1])
             out_path = Path(cmd[cmd.index("--out") + 1])
             manifest = json.loads(manifest_path.read_text())
+            manifests.append(manifest)
             captured.append(sorted(manifest["views"].keys()))
             out_path.write_text(json.dumps({"views": {}}))
             class R:
@@ -622,9 +624,15 @@ def test_llm_hints_manifest_skips_side_views_unless_opted_in_and_outline_tabs_mu
         plan_names = sorted(v["name"] for v in win.project.views if v["role"] in ("top", "bottom"))
         assert captured[0] == plan_names
         assert all("front" not in n for n in captured[0])
+        roles_by_name = {v["name"]: v["role"] for v in win.project.views}
+        assert {name: e["project_role"] for name, e in manifests[0]["views"].items()} == {
+            name: roles_by_name[name] for name in plan_names
+        }
+        assert set(manifests[0]["views"][plan_names[0]].keys()) >= {"path", "project_role"}
         win.run_local_llm(apply=False, refresh=False, include_side=True)
         assert len(captured) == 2
         assert len(captured[1]) == len(win.project.views)
+        assert {e["project_role"] for e in manifests[1]["views"].values()} >= {"top", "bottom", "front"}
 
         # apply=True must run both the view-hints script and the parts script.
         def fake_run_apply(cmd, **_kw):
@@ -676,6 +684,7 @@ def test_analysis_worker_llm_path_runs_and_degrades_gracefully(qapp, tmp_path: P
         win._llm_root = tmp_path
 
         calls: list[list[str]] = []
+        view_manifests: list[dict] = []
 
         class FakePopen:
             def __init__(self, cmd, **_kw):
@@ -684,6 +693,9 @@ def test_analysis_worker_llm_path_runs_and_degrades_gracefully(qapp, tmp_path: P
                 if "parts" in out.name:
                     out.write_text(json.dumps({"schema": "suwmairka.part_hints.v1", "views": {}}))
                 else:
+                    if out.name == "llm_view_hints.json":
+                        manifest_path = Path(cmd[cmd.index("--manifest") + 1])
+                        view_manifests.append(json.loads(manifest_path.read_text()))
                     out.write_text(json.dumps({"views": {}}))
                 self.stdout = io.StringIO("")
                 self.returncode = 0
@@ -706,6 +718,12 @@ def test_analysis_worker_llm_path_runs_and_degrades_gracefully(qapp, tmp_path: P
         assert len(calls) == 2  # view hints + parts
         assert "complete" in win.status_label.text().lower()
         assert "failed" not in win.status_label.text().lower()
+        assert view_manifests and view_manifests[0]["views"]
+        roles_by_name = {v["name"]: v["role"] for v in win.project.views}
+        assert all(
+            entry.get("project_role") == roles_by_name[name]
+            for name, entry in view_manifests[0]["views"].items()
+        )
 
         # When the view-hints script fails, analysis still completes with a
         # persistent warning instead of a hard failure.

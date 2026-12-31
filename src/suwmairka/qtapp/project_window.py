@@ -1886,6 +1886,7 @@ class ProjectWindow(QMainWindow):
                     entry["frame_mm"] = [float(origin[0]), float(origin[1]), float(size[0]), float(size[1])]
                 except (TypeError, ValueError):
                     pass
+            entry["project_role"] = str(v.get("role") or "")
             manifest["views"][v["name"]] = entry
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         out_json = self.project.dir / "llm_view_hints.json"

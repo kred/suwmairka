@@ -80,5 +80,25 @@ def test_classify_prompt_requests_height_and_separates_structure() -> None:
     assert "height_mm" in mod.STRUCTURE_PROMPT
     assert "outline_points" not in mod.CLASSIFY_PROMPT
     assert "outline_points" in mod.STRUCTURE_PROMPT
+    assert "thin edge" in mod.CLASSIFY_PROMPT.lower()
     assert "two images" not in mod.SIDE_VERIFY_PROMPT.lower()
     assert "Image 1" in mod.SIDE_VERIFY_PROMPT and "Image 2" in mod.SIDE_VERIFY_PROMPT
+
+
+def test_structure_call_runs_for_project_known_plan_views() -> None:
+    """project_role=top must trigger structure call even when VLM says front."""
+    mod = _load_views_script()
+    cases = [
+        ("top", "front", True),
+        ("bottom", "front", True),
+        ("", "front", False),
+        ("", "top", True),
+        ("front", "front", False),
+        ("front", "top", False),
+    ]
+    for project_role, vlm_role, expected in cases:
+        assert mod.should_run_structure("standard", "structure", project_role, vlm_role) == expected, (
+            f"project_role={project_role!r} vlm_role={vlm_role!r}"
+        )
+    assert mod.should_run_structure("standard", "classify", "", "front") is True
+    assert mod.should_run_structure("full", "full", "", "front") is True

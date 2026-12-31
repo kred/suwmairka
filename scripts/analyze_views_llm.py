@@ -52,9 +52,17 @@ PROMPT = (
 # far more reliable when it only has to emit a small JSON object per call.
 CLASSIFY_PROMPT = (
     "This is a PREPROCESSED orthographic plane image of a small PCB power-bank assembly for enclosure design. "
-    "Classify which orthographic plane it is: top = flat green PCB component side; bottom = flat solder/battery side; "
-    "front = connector edge viewed mostly face-on (USB-A and USB-C openings side by side); back = opposite edge; "
-    "left/right = edge-on side views perpendicular to the connector edge showing height/depth. "
+    "Classify which orthographic plane it is: "
+    "top = PCB board viewed from directly above — green component side, traces, chips; "
+    "USB/connector BODIES may be visible pointing upward but the board surface dominates; "
+    "bottom = PCB board viewed from directly below — solder joints, battery pack, bare PCB; "
+    "front = edge-on view of the connector wall — the board is seen at its THIN EDGE and you "
+    "can see DIRECTLY INTO the USB socket openings (not down on the connector body); "
+    "back = opposite thin edge, no or few connectors; "
+    "left/right = thin-edge side views perpendicular to the connector wall, showing board height/depth. "
+    "Key rule: if the PCB board area fills most of the image with components/solder visible from "
+    "above or below, it is top or bottom — even if USB connectors are prominent. "
+    "Use front/back/left/right ONLY when you see the board's thin height edge, not its flat face. "
     "Return ONLY one JSON object, no markdown/prose, with keys: "
     'role (top|bottom|front|back|left|right), rotation_deg (0/90/180/270 to make it upright landscape), '
     'frame ("plane"), outline_candidate (top|bottom|both; which side should be trusted most for the PCB outline), '
@@ -141,6 +149,18 @@ def merge_hints(primary: dict, secondary: dict) -> dict:
     if not out.get("ignored_elements") and sec.get("ignored_elements"):
         out["ignored_elements"] = sec["ignored_elements"]
     return out
+
+
+def should_run_structure(profile: str, key: str, project_role: str, hint_role: str) -> bool:
+    """Whether the split-profile structure call should run for this view.
+
+    Trust the project-known role (CV already classified the view); fall back to
+    the VLM-classified role when the manifest has no project role (e.g. --photos).
+    """
+    if profile == "standard" and key == "structure":
+        effective_role = project_role or hint_role or ""
+        return effective_role in ("top", "bottom")
+    return True
 
 
 def parse_side_verify(text: str) -> str:
@@ -399,7 +419,7 @@ def main() -> int:
 
     views: dict = {}
     raw_log: dict = {}
-    items: list[tuple[str, str, list[float] | None, list[float] | None]] = []
+    items: list[tuple[str, str, list[float] | None, list[float] | None, str]] = []
     if args.manifest:
         manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
         raw_views = manifest.get("views") if isinstance(manifest, dict) else {}
@@ -408,11 +428,12 @@ def main() -> int:
                 path = entry.get("path") if isinstance(entry, dict) else str(entry)
                 content = entry.get("content_norm") if isinstance(entry, dict) else None
                 frame = entry.get("frame_mm") if isinstance(entry, dict) else None
+                project_role = str(entry.get("project_role") or "") if isinstance(entry, dict) else ""
                 if path:
-                    items.append((str(name), str(path), content, frame))
+                    items.append((str(name), str(path), content, frame, project_role))
     for photo in args.photos:
-        items.append((Path(photo).name, str(photo), None, None))
-    for name, path, content, frame in items:
+        items.append((Path(photo).name, str(photo), None, None, ""))
+    for name, path, content, frame, project_role in items:
         p = Path(path)
         t1 = time.time()
         texts: dict[str, str] = {}
@@ -420,7 +441,7 @@ def main() -> int:
             scaled = _save_scaled(p, Path(name).stem)
             hint: dict = {}
             for key, _prompt_text, max_tokens in prompts:
-                if profile == "standard" and key == "structure" and hint.get("role") not in ("top", "bottom"):
+                if not should_run_structure(profile, key, project_role, str(hint.get("role") or "")):
                     continue
                 gen = generate(model, processor, formatted_prompts[key], image=[str(scaled)],
                                max_tokens=max_tokens, temperature=0.0, verbose=False)
@@ -452,8 +473,10 @@ def main() -> int:
             "generation_s": round(time.time() - t1, 2),
         }
         views[name] = hint
+        vlm_role = hint.get("role", "unknown")
+        role_note = f" (project: {project_role})" if project_role and project_role != vlm_role else ""
         print(
-            f"{name}: role={hint.get('role', 'unknown')} "
+            f"{name}: role={vlm_role}{role_note} "
             f"outline_pts={len(hint.get('outline_points') or [])} "
             f"connectors={len(hint.get('connectors') or [])} "
             f"ignored={len(hint.get('ignored_elements') or [])} ({time.time()-t1:.1f}s)",

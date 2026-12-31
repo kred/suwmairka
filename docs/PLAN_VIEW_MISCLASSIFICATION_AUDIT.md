@@ -5,7 +5,7 @@
 completion, the per-view summary showed `connectors=0, outline_pts=0` for both top and
 bottom plan views on the user's real PCB photos, even though those views were correctly
 imported and selected for analysis.  
-**Status:** Root cause confirmed by evidence; fixes designed and ready to implement.
+**Status:** Root cause confirmed; fixes 1–3 implemented (commit follows this audit), 233 tests pass, real manifest run returns non-empty outline points and connectors for both plan views.
 
 ---
 
