@@ -339,13 +339,13 @@ def test_migrate_side_geometry_clears_legacy_z_squeeze_and_stale_cutouts(tmp_pat
 
 
 def test_wall_u_flipped_places_cutout_at_mirrored_position(tmp_path: Path) -> None:
-    """wall_u_flipped=True means the right-view plane image has its u-axis reversed.
+    """wall_u_flipped complements the physical exterior right-wall view.
 
-    A connector at top-view y=20 (depth=65 board) should nominally appear at u=20
-    on the right wall.  With wall_u_flipped=True it must appear at the complementary
-    position u = D - y - w = 65 - 20 - 10 = 35, so it lines up with the physically
-    correct side of the displayed image.  This also covers the reverse mapping used
-    when a side-view feature is dragged back into top-world coordinates.
+    A connector at top-view y=20..30 (depth=65 board) appears on the right wall
+    at the physical exterior position u = D - y - h = 65 - 20 - 10 = 35..45.
+    With wall_u_flipped=True the displayed u-axis is reversed, giving u = y =
+    20..30.  This also covers the reverse mapping used when a side-view feature
+    is dragged back into top-world coordinates.
     """
     proj, _ = _manual_top_project(tmp_path)
     top = proj.view("V1")
@@ -370,19 +370,19 @@ def test_wall_u_flipped_places_cutout_at_mirrored_position(tmp_path: Path) -> No
          "x_mm": 90.0, "y_mm": 20.0, "w_mm": 10.0, "h_mm": 10.0,
          "height_mm": 6.0, "source": "cv", "confirmed": True},
     ])
-    # Nominal (not flipped): cutout at u = y = 20.
+    # Nominal (not flipped): physical exterior right view u = D - y - h = 35.
     right.pop("wall_u_flipped", None)
     proj.project_cutouts()
     nominal = next((f for f in right["features"] if "RightConn" in str(f.get("label"))), None)
     assert nominal is not None
-    assert float(nominal["x_mm"]) == pytest.approx(20.0, abs=1.0)
+    assert float(nominal["x_mm"]) == pytest.approx(D - 20.0 - 10.0, abs=1.0)
 
-    # With wall_u_flipped=True: cutout at u = D - y - h = 65 - 20 - 10 = 35.
+    # With wall_u_flipped=True the displayed axis is reversed: u = y = 20.
     right["wall_u_flipped"] = True
     proj.project_cutouts()
     flipped = next((f for f in right["features"] if "RightConn" in str(f.get("label"))), None)
     assert flipped is not None
-    assert float(flipped["x_mm"]) == pytest.approx(D - 20.0 - 10.0, abs=1.0)  # 35.0
+    assert float(flipped["x_mm"]) == pytest.approx(20.0, abs=1.0)
 
     # Reverse mapping: flipped side feature → top-world y should round-trip.
     group = {"x_mm": 90.0, "y_mm": 0.0, "w_mm": 10.0, "h_mm": 65.0}

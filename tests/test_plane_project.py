@@ -110,7 +110,8 @@ def test_connector_boxes_project_to_wall_cutouts_and_exports(tmp_path: Path) -> 
     f_usbc = next(f for f in front["features"] if f["label"].startswith("USB-C"))
     assert math.isclose(f_usbc["y_mm"], 12.0 - 3.2, abs_tol=1e-3)
     r_jst = next(f for f in right["features"] if f["label"].startswith("JST"))
-    assert math.isclose(r_jst["x_mm"], 8.0) and math.isclose(r_jst["w_mm"], 6.0)
+    # Right wall exterior view: u = D - (y + h) = 18 - (8 + 6) = 4.
+    assert math.isclose(r_jst["x_mm"], 4.0) and math.isclose(r_jst["w_mm"], 6.0)
     assert not any(f["label"].startswith("USB-A") for f in right["features"])
 
     files = proj.export_all(tmp_path / "export")

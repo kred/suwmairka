@@ -228,6 +228,7 @@ def _view_center(view: Mapping[str, Any], role: str, width_mm: float, depth_mm: 
 def _guide_axis_to_global(
     axis: str, role: str, value: float, point: Sequence[float], *,
     width_mm: float, depth_mm: float, plan_mode: str, top_exists: bool,
+    wall_u_flipped: bool = False,
 ) -> float:
     if axis == "X":
         if role == "top":
@@ -235,18 +236,18 @@ def _guide_axis_to_global(
         if role == "bottom":
             return _plan_point_to_top(point, role, plan_mode, width_mm, depth_mm, top_exists)[0] if top_exists else value
         if role == "front":
-            return width_mm - value
+            return value if wall_u_flipped else width_mm - value
         if role == "back":
-            return value
+            return width_mm - value if wall_u_flipped else value
     elif axis == "Y":
         if role == "top":
             return value
         if role == "bottom":
             return _plan_point_to_top(point, role, plan_mode, width_mm, depth_mm, top_exists)[1] if top_exists else value
         if role == "right":
-            return value
+            return value if wall_u_flipped else depth_mm - value
         if role == "left":
-            return depth_mm - value
+            return depth_mm - value if wall_u_flipped else value
     elif axis == "Z":
         return value
     raise ValueError(f"Guide axis {axis} is not visible in role {role}")
@@ -255,6 +256,7 @@ def _guide_axis_to_global(
 def _global_axis_to_guide(
     axis: str, role: str, value: float, *,
     width_mm: float, depth_mm: float, plan_mode: str, top_exists: bool,
+    wall_u_flipped: bool = False,
 ) -> float:
     if axis == "X":
         if role == "top":
@@ -262,18 +264,18 @@ def _global_axis_to_guide(
         if role == "bottom":
             return width_mm - value if (top_exists and plan_mode in ("flipx", "rot180")) else value
         if role == "front":
-            return width_mm - value
+            return value if wall_u_flipped else width_mm - value
         if role == "back":
-            return value
+            return width_mm - value if wall_u_flipped else value
     elif axis == "Y":
         if role == "top":
             return value
         if role == "bottom":
             return depth_mm - value if (top_exists and plan_mode in ("flipy", "rot180")) else value
         if role == "right":
-            return value
+            return value if wall_u_flipped else depth_mm - value
         if role == "left":
-            return depth_mm - value
+            return depth_mm - value if wall_u_flipped else value
     elif axis == "Z":
         return value
     raise ValueError(f"Guide axis {axis} is not visible in role {role}")
@@ -348,13 +350,17 @@ def project_guide(
     ti = ROLE_LOCAL_AXES[target_role][axis]
     r1 = _diag_inverse(T_src, p1)
     r2 = _diag_inverse(T_src, p2)
+    src_flipped = bool(source_view.get("wall_u_flipped", False))
+    tgt_flipped = bool(target_view.get("wall_u_flipped", False))
     g1 = _guide_axis_to_global(
         axis, source_role, r1[si], r1,
         width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
+        wall_u_flipped=src_flipped,
     )
     g2 = _guide_axis_to_global(
         axis, source_role, r2[si], r2,
         width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
+        wall_u_flipped=src_flipped,
     )
     cx, cy = _view_center(target_view, target_role, width_mm, depth_mm, height_mm)
     out1 = [cx, cy]
@@ -364,6 +370,7 @@ def project_guide(
         _global_axis_to_guide(
             axis, target_role, g1,
             width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
+            wall_u_flipped=tgt_flipped,
         ),
     )
     out2[ti] = _diag_forward_axis(
@@ -371,6 +378,7 @@ def project_guide(
         _global_axis_to_guide(
             axis, target_role, g2,
             width_mm=width_mm, depth_mm=depth_mm, plan_mode=plan_mode, top_exists=top_exists,
+            wall_u_flipped=tgt_flipped,
         ),
     )
     return {

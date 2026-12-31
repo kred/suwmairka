@@ -361,6 +361,7 @@ class AnalysisWorker(QThread):
                 v["role"] = role
                 v["role_source"] = "llm_verified"
                 v["processed"] = False
+                v.pop("wall_u_flipped", None)
                 project.process_view(v["id"], force=True)
                 changed = True
         if changed:

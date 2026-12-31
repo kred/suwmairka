@@ -4,6 +4,14 @@
 **Branch/Commit:** main  
 **Symptom reported:** When a side-view photo requires rotation and/or horizontal flip to orient it correctly (e.g. right view: 270° + Flip H), dragging a part in the top-view tabs causes it to appear at the **x-axis–mirrored** position in that side view.
 
+> **Correction (2026-12-31):** The right/left rows in §2's nominal table below were
+> geometrically swapped relative to the physical exterior view. Standing outside
+> the right wall (`x=W`, looking `-x`), screen right is `-Y`, so nominal
+> `u = D - y`; for the left wall (`x=0`, looking `+x`), screen right is `+Y`, so
+> nominal `u = y`. Front/back nominal formulas were correct. The current map,
+> root cause of the remaining front-view mirroring, and migration are documented
+> in `docs/VIEW_TRANSFORM_MAP.md`.
+
 ---
 
 ## 1. Root Cause

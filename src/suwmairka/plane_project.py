@@ -70,6 +70,7 @@ from .shape import (
 
 SCHEMA = "suwmairka.plane_project.v1"
 SIDE_GEOMETRY_VERSION = 2
+SIDE_MAPPING_VERSION = 1
 PLANE_PAD_MM = 20.0
 OUTLINE_EDIT_MARGIN_MM = PLANE_PAD_MM
 ROLES = ("top", "bottom", "front", "back", "left", "right")
@@ -717,6 +718,90 @@ def _view_outline_quality(plane_img: str | Path, outline: Sequence[Sequence[floa
     }
 
 
+def side_orientation_delta(
+    old_rot: int, old_flip: bool, new_rot: int, new_flip: bool,
+) -> tuple[bool, bool] | None:
+    """Return (mirror_x, mirror_y) between two displayed side orientations.
+
+    The side transform is flip_h first, then np.rot90(rotation_deg // 90) CCW.
+    None means the images differ by an axis swap rather than mirrors.
+    """
+    def _matrix(rot: int, flip: bool) -> np.ndarray:
+        k = (int(rot) % 360) // 90
+        f = np.diag([-1.0 if flip else 1.0, 1.0])
+        r = np.eye(2)
+        for _ in range(k):
+            r = np.array([[0.0, 1.0], [-1.0, 0.0]]) @ r
+        return r @ f
+
+    delta = _matrix(new_rot, new_flip) @ np.linalg.inv(_matrix(old_rot, old_flip))
+    if abs(float(delta[0, 1])) > 1e-6 or abs(float(delta[1, 0])) > 1e-6:
+        return None
+    return bool(delta[0, 0] < 0), bool(delta[1, 1] < 0)
+
+
+def wall_u_interval(
+    role: str,
+    W: float,
+    D: float,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    *,
+    flipped: bool = False,
+) -> tuple[float, float, float]:
+    """Raw wall-u interval for a top-view world box.
+
+    The nominal convention is the physical exterior view of each wall:
+      front (observer y<0 looking +y): screen right = -X -> u = W - x
+      back  (observer y>D looking -y): screen right = +X -> u = x
+      right (observer x>W looking -x): screen right = -Y -> u = D - y
+      left  (observer x<0 looking +x): screen right = +Y -> u = y
+    ``flipped=True`` complements the interval (the displayed side image has
+    its horizontal axis reversed relative to the nominal wall view).
+    Returns (u0, u1, wall_length) with u0 <= u1.
+    """
+    if role == "front":
+        u0, u1, lw = W - (x + w), W - x, W
+    elif role == "back":
+        u0, u1, lw = x, x + w, W
+    elif role == "right":
+        u0, u1, lw = D - (y + h), D - y, D
+    else:  # left
+        u0, u1, lw = y, y + h, D
+    if flipped:
+        u0, u1 = lw - u1, lw - u0
+    return min(u0, u1), max(u0, u1), lw
+
+
+def wall_u_to_world_axis(
+    role: str,
+    W: float,
+    D: float,
+    u0: float,
+    uw: float,
+    *,
+    flipped: bool = False,
+) -> tuple[float, float]:
+    """Inverse of :func:`wall_u_interval` along the wall's horizontal axis.
+
+    Returns ``(coordinate, length)`` where coordinate is top-world X for
+    front/back and top-world Y for left/right.
+    """
+    lw = W if role in ("front", "back") else D
+    u1 = u0 + uw
+    if flipped:
+        u0, u1 = lw - u1, lw - u0
+    if role == "front":
+        return W - u1, uw
+    if role == "back":
+        return u0, uw
+    if role == "right":
+        return D - u1, uw
+    return u0, uw  # left
+
+
 class PlaneProject:
     """Editable multi-view plane project stored in memory + project.json."""
 
@@ -929,6 +1014,8 @@ class PlaneProject:
         changed = new_role != v.get("role")
         v["role"] = new_role
         v["role_source"] = source
+        if changed:
+            v.pop("wall_u_flipped", None)
         if changed and v.get("processed"):
             v.update({
                 "processed": False,
@@ -1108,18 +1195,15 @@ class PlaneProject:
         return np.ascontiguousarray(out)
 
     @staticmethod
-    def _wall_interval_for_box(f: dict[str, Any], wall: str, W: float, D: float) -> tuple[float, float, float]:
-        x, y = float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0))
-        w, h = float(f.get("w_mm", 0.0)), float(f.get("h_mm", 0.0))
-        if wall == "front":
-            # Looking from the front edge (top-view top, -y looking +y), screen
-            # right is physical -x, so front local u is horizontally mirrored.
-            return W - (x + w), W - x, W
-        if wall == "back":
-            return x, x + w, W
-        if wall == "right":
-            return y, y + h, D
-        return D - (y + h), D - y, D  # left
+    def _wall_interval_for_box(
+        f: dict[str, Any], wall: str, W: float, D: float, *, flipped: bool = False,
+    ) -> tuple[float, float, float]:
+        return wall_u_interval(
+            wall, W, D,
+            float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0)),
+            float(f.get("w_mm", 0.0)), float(f.get("h_mm", 0.0)),
+            flipped=flipped,
+        )
 
     def _side_vertical_rect(self, height_mm: float, side: str, local_h: float) -> tuple[float, float]:
         """Return (y_mm, h_mm) on a side plane for a component height/side."""
@@ -1271,6 +1355,21 @@ class PlaneProject:
             return bot_z - height, bot_z
         return top_z, top_z + height
 
+    def _side_wall_map_signature(self, view: dict[str, Any]) -> str:
+        """Compact signature of the transforms used to project onto a side view."""
+        role = str(view.get("role", ""))
+        side_sx, side_tx, _ssy, _sty = axis_scale_translation(view)
+        top = self.top_view()
+        if top is not None:
+            top_sx, top_tx, _tsy, _tty = axis_scale_translation(top)
+        else:
+            top_sx, top_tx = 1.0, 0.0
+        return (
+            f"{role}|{int(bool(view.get('wall_u_flipped', False)))}"
+            f"|{side_sx:.6f}|{side_tx:.4f}|{top_sx:.6f}|{top_tx:.4f}"
+            f"|{self.plan_alignment()}"
+        )
+
     def _side_box_for_part(self, view: dict[str, Any], part: Mapping[str, Any]) -> dict[str, float]:
         z0, z1 = self._explicit_part_z(part)
         return self._side_box_for_world(
@@ -1300,19 +1399,12 @@ class PlaneProject:
         x, y = raw_top["x_mm"], raw_top["y_mm"]
         w, h = raw_top["w_mm"], raw_top["h_mm"]
         # wall_u_flipped=True means the processed plane image has its horizontal
-        # axis reversed relative to the nominal formula (detected via template
-        # matching in analyze_side_views).  Apply the complementary formula so
-        # top-view physical coordinates map to the correct pixel column.
+        # axis reversed relative to the nominal exterior wall view (detected
+        # via template matching in analyze_side_views).  Apply the same
+        # physical mapping helper used by reverse projection and guides.
         flipped = bool(view.get("wall_u_flipped", False))
-        if role == "front":
-            ru0, ru1 = (x, x + w) if flipped else (W - (x + w), W - x)
-        elif role == "back":
-            ru0, ru1 = (W - (x + w), W - x) if flipped else (x, x + w)
-        elif role == "right":
-            ru0, ru1 = (D - (y + h), D - y) if flipped else (y, y + h)
-        else:  # left
-            ru0, ru1 = (y, y + h) if flipped else (D - (y + h), D - y)
-        raw_side = {"x_mm": min(ru0, ru1), "y_mm": 0.0, "w_mm": abs(ru1 - ru0), "h_mm": 1.0}
+        ru0, ru1, _lw = wall_u_interval(role, W, D, x, y, w, h, flipped=flipped)
+        raw_side = {"x_mm": ru0, "y_mm": 0.0, "w_mm": max(1e-6, ru1 - ru0), "h_mm": 1.0}
         q = self._view_box_from_raw(view, raw_side)
         explicit_z = (
             z_min_mm is not None and z_max_mm is not None
@@ -1340,27 +1432,12 @@ class PlaneProject:
         x0, y0 = float(group.get("x_mm", 0.0)), float(group.get("y_mm", 0.0))
         w, d = float(group.get("w_mm", 0.0)), float(group.get("h_mm", 0.0))
         flipped = bool(view.get("wall_u_flipped", False))
-        if role == "front":
-            # Normal: u0 on wall → W-(u0+uw) on top. Flipped: u0 on wall → u0 on top.
-            raw_x0, raw_w = (u0, uw) if flipped else (W - (u0 + uw), uw)
-            raw_top = {"x_mm": raw_x0, "y_mm": y0, "w_mm": raw_w, "h_mm": d}
+        axis0, axis_len = wall_u_to_world_axis(role, W, D, u0, uw, flipped=flipped)
+        if role in ("front", "back"):
+            raw_top = {"x_mm": axis0, "y_mm": y0, "w_mm": axis_len, "h_mm": d}
             q = self._view_box_from_raw(self.top_view(), raw_top) if self.top_view() is not None else raw_top
             return q["x_mm"], y0, q["w_mm"], d
-        if role == "back":
-            # Normal: u0 on wall → u0 on top. Flipped: u0 on wall → W-(u0+uw) on top.
-            raw_x0, raw_w = (W - (u0 + uw), uw) if flipped else (u0, uw)
-            raw_top = {"x_mm": raw_x0, "y_mm": y0, "w_mm": raw_w, "h_mm": d}
-            q = self._view_box_from_raw(self.top_view(), raw_top) if self.top_view() is not None else raw_top
-            return q["x_mm"], y0, q["w_mm"], d
-        if role == "right":
-            # Normal: u0 on wall → y=u0 on top. Flipped: u0 on wall → y=D-(u0+uw) on top.
-            raw_y0 = D - (u0 + uw) if flipped else u0
-            raw_top = {"x_mm": x0, "y_mm": raw_y0, "w_mm": w, "h_mm": uw}
-            q = self._view_box_from_raw(self.top_view(), raw_top) if self.top_view() is not None else raw_top
-            return x0, q["y_mm"], w, q["h_mm"]
-        # left: Normal: u0 on wall → y=D-(u0+uw) on top. Flipped: u0 on wall → y=u0 on top.
-        raw_y0 = u0 if flipped else D - (u0 + uw)
-        raw_top = {"x_mm": x0, "y_mm": raw_y0, "w_mm": w, "h_mm": uw}
+        raw_top = {"x_mm": x0, "y_mm": axis0, "w_mm": w, "h_mm": axis_len}
         q = self._view_box_from_raw(self.top_view(), raw_top) if self.top_view() is not None else raw_top
         return x0, q["y_mm"], w, q["h_mm"]
 
@@ -1495,6 +1572,9 @@ class PlaneProject:
                 continue
             if str(v.get("role_source") or "") == "manual":
                 continue
+            old_role = str(v.get("role") or "")
+            old_rot = int(v.get("rotation_deg") or 0) % 360
+            old_flip = bool(v.get("flip_h"))
             img = load_image_rgb(v["photo"])
             manual_orient = str(v.get("orientation_source") or "") == "manual"
             if manual_orient:
@@ -1546,6 +1626,7 @@ class PlaneProject:
                         primary_width += max(0.0, b_c - a_c)
                 role_prior = 0.35 * min(1.0, primary_width / max(1e-6, lw_role))
                 role_view = {**v, "role": role}
+                role_view.pop("wall_u_flipped", None)
                 for cand in candidates:
                     score, ivs = self._score_side_role(
                         cand["profile"]["upper_profile"], role, connectors,
@@ -1577,6 +1658,12 @@ class PlaneProject:
             if not manual_orient:
                 v["rotation_deg"] = int(chosen["rot"])
                 v["flip_h"] = bool(chosen["flip"])
+            if (
+                role != old_role
+                or int(v.get("rotation_deg") or 0) % 360 != old_rot
+                or bool(v.get("flip_h")) != old_flip
+            ):
+                v.pop("wall_u_flipped", None)
             report[v["id"]] = {
                 "role": role, "score": round(float(score), 3), "raw_score": round(float(chosen.get("raw_score", score)), 3),
                 "rotation_deg": int(v.get("rotation_deg") or 0) % 360, "flip_h": bool(v.get("flip_h")),
@@ -1767,6 +1854,7 @@ class PlaneProject:
                 "source_bbox_px": result["source_bbox_px"],
                 "plane_content_rect_px": result.get("plane_content_rect_px"),
                 "side_geometry_version": SIDE_GEOMETRY_VERSION,
+                "side_mapping_version": SIDE_MAPPING_VERSION,
                 "metrics": {
                     **(v.get("metrics") or {}),
                     "confidence": result["confidence"], "method": result["method"],
@@ -1812,6 +1900,16 @@ class PlaneProject:
                     f.pop("height_measured_in_views", None)
         parts = self.joint_parts()
         connectors = [c for c in parts if self._is_connector_feature(c)]
+        # Non-connector parts explicitly placed on a wall also carry usable
+        # silhouette-position evidence for detecting mirrored side photos.
+        wall_evidence = list(connectors)
+        conn_ids = {id(c) for c in connectors}
+        for c in parts:
+            if id(c) in conn_ids:
+                continue
+            keys = [str(k) for k in (c.get("member_keys") or [])]
+            if any(self.part_walls.get(k) in SIDE_ROLES for k in keys):
+                wall_evidence.append(c)
         per_feature: dict[str, list[dict[str, Any]]] = {}
         fused: list[dict[str, Any]] = []
         thickness_values: list[dict[str, Any]] = []
@@ -1823,6 +1921,8 @@ class PlaneProject:
             img = self._side_transform_image(img, int(v.get("rotation_deg") or 0), bool(v.get("flip_h")))
             prof = self._side_profile_metrics(img)
             if prof is None:
+                if not isinstance(v.get("wall_u_flipped"), bool):
+                    v["wall_u_flipped"] = False
                 v["side_analysis"] = {"role": role, "status": "no_foreground"}
                 continue
             x0, y0, x1, y1 = prof["bbox"]
@@ -1843,15 +1943,32 @@ class PlaneProject:
                 mapped = self._side_box_for_part(view_nominal, c)
                 return float(mapped["x_mm"]), float(mapped["x_mm"] + mapped["w_mm"])
             # Choose direct vs mirrored wall coordinate direction by template match.
-            direct_score, _ = self._score_side_role(prof["upper_profile"], role, connectors, view=view_nominal)
+            direct_score, _ = self._score_side_role(prof["upper_profile"], role, wall_evidence, view=view_nominal)
             flipped_profile = prof["upper_profile"][::-1]
-            mirrored_score, _ = self._score_side_role(flipped_profile, role, connectors, view=view_nominal)
-            mirrored = bool(mirrored_score > direct_score + 1e-6)
+            mirrored_score, _ = self._score_side_role(flipped_profile, role, wall_evidence, view=view_nominal)
+            has_evidence = direct_score > -0.5 or mirrored_score > -0.5
+            prev_flag = v.get("wall_u_flipped")
+            prev_bool = bool(prev_flag) if isinstance(prev_flag, bool) else None
+            margin = abs(float(mirrored_score) - float(direct_score))
+            if not has_evidence:
+                # No positional evidence: never silently clear an existing
+                # orientation; default to the nominal exterior view.
+                mirrored = prev_bool if prev_bool is not None else False
+                decision = "preserved" if prev_bool is not None else "nominal-fallback"
+            elif margin < 0.05:
+                # Near-tie (e.g. symmetric connector clusters): changing the
+                # flag on tiny plan edits mirrors every cutout, so keep the
+                # last accepted orientation (or nominal on first analysis).
+                mirrored = prev_bool if prev_bool is not None else False
+                decision = "hysteresis-kept" if prev_bool is not None else "nominal-tie"
+            else:
+                mirrored = bool(mirrored_score > direct_score)
+                decision = "mirrored" if mirrored else "direct"
             # Persist as a stable view property consumed by all projection functions.
             v["wall_u_flipped"] = mirrored
             v.setdefault("metrics", {})["wall_u_flipped_reason"] = (
                 f"mirrored_score={mirrored_score:.3f} direct_score={direct_score:.3f} "
-                f"-> {'mirrored' if mirrored else 'direct'}"
+                f"margin={margin:.3f} -> {decision}"
             )
 
             def u_to_px(u_mm: float) -> float:
@@ -2226,6 +2343,100 @@ class PlaneProject:
                 changed = True
         return changed
 
+    def _migrate_side_mapping(self) -> tuple[bool, bool]:
+        """One-time repair of the legacy right/left nominal wall convention."""
+        changed = False
+        need_analysis = False
+        for v in self.views:
+            if str(v.get("role", "")) not in SIDE_ROLES or not v.get("processed"):
+                continue
+            mapping_ver = int(v.get("side_mapping_version") or 0)
+            if mapping_ver < SIDE_MAPPING_VERSION:
+                # Older code had right/left nominal u swapped.  Their stored
+                # wall_u_flipped flag is toggled so the effective raw mapping
+                # and all existing cutouts/guides stay on the same pixel side.
+                if str(v.get("role")) in ("right", "left"):
+                    v["wall_u_flipped"] = not bool(v.get("wall_u_flipped", False))
+                if not isinstance(v.get("wall_u_flipped"), bool):
+                    need_analysis = True
+                v["side_mapping_version"] = SIDE_MAPPING_VERSION
+                changed = True
+            elif not isinstance(v.get("wall_u_flipped"), bool):
+                need_analysis = True
+        return changed, need_analysis
+
+    def _heal_mirrored_side_cutouts(self) -> bool:
+        """Repair locked linked side cutouts left mirrored by an old wall map."""
+        W, D, H = self.width_mm, self.depth_mm, self.height_mm
+        parts = self.joint_parts(include_disabled=True, include_side_only=True, include_side_members=True)
+        candidates = [
+            c for c in parts
+            if self._is_connector_feature(c)
+            or any(str(k) in self.part_walls for k in (c.get("member_keys") or []))
+        ]
+        changed = False
+        for v in self.views:
+            role = str(v.get("role", ""))
+            if role not in SIDE_ROLES or not v.get("processed"):
+                continue
+            lw, _lh = plane_dims(role, W, D, H)
+            for f in v.get("features") or []:
+                if not isinstance(f, dict) or f.get("disabled"):
+                    continue
+                if not (f.get("geometry_locked") or f.get("confirmed")):
+                    continue
+                if str(f.get("source")) not in ("projected", "assigned"):
+                    continue
+                links = {
+                    str(f.get("projected_from") or ""),
+                    str(f.get("assigned_from") or ""),
+                    *(str(k) for k in (f.get("source_part_keys") or [])),
+                }
+                links.discard("")
+                if not links:
+                    continue
+                scored: list[tuple[int, dict[str, Any]]] = []
+                for c in candidates:
+                    keys = {str(k) for k in (c.get("member_keys") or [])}
+                    score = 0
+                    pf = str(f.get("projected_from") or "")
+                    if pf and (pf == str(c.get("id") or "") or pf in keys):
+                        score = max(score, 3)
+                    if str(f.get("assigned_from") or "") in keys:
+                        score = max(score, 2)
+                    if keys & links:
+                        score = max(score, 2)
+                    if score > 0 and self._wall_for_part(c) == role:
+                        scored.append((score, c))
+                if not scored:
+                    continue
+                _score, part = max(scored, key=lambda item: item[0])
+                try:
+                    mapped = self._side_box_for_part(v, part)
+                    raw = self._view_box_to_raw(v, mapped)
+                    mirror_raw = {
+                        "x_mm": lw - (raw["x_mm"] + raw["w_mm"]),
+                        "y_mm": raw["y_mm"],
+                        "w_mm": raw["w_mm"],
+                        "h_mm": raw["h_mm"],
+                    }
+                    mirror_q = self._view_box_from_raw(v, mirror_raw)
+                except (TypeError, ValueError, KeyError):
+                    continue
+                fx, fw = float(f.get("x_mm", 0.0)), float(f.get("w_mm", 0.0))
+                mx, mw = float(mapped.get("x_mm", 0.0)), float(mapped.get("w_mm", 0.0))
+                if (
+                    abs(fx - mx) > 1.0
+                    and abs(fx - float(mirror_q.get("x_mm", 0.0))) <= 2.5
+                    and abs(fw - float(mirror_q.get("w_mm", 0.0))) <= 2.5
+                    and abs(fw - mw) <= 2.5
+                ):
+                    f["x_mm"] = round(mx, 4)
+                    f["w_mm"] = round(mw, 4)
+                    f["wall"] = role
+                    changed = True
+        return changed
+
     def migrate_side_geometry(self) -> bool:
         """Reprocess legacy side views with slab-anchored, non-squeezed geometry.
 
@@ -2234,8 +2445,10 @@ class PlaneProject:
         new processing keys off the measured PCB slab; stale side guides are
         re-seeded from plan-view guides only (never the old Z squeeze).  Manual
         and still-linked confirmed cutouts are kept; orphaned auto cutouts are
-        regenerated from the plan parts.
+        regenerated from the plan parts.  Also migrates the legacy right/left
+        nominal wall convention and heals locked linked cutouts left mirrored.
         """
+        mapping_changed, need_analysis = self._migrate_side_mapping()
         stale: list[dict[str, Any]] = []
         for v in self.views:
             if str(v.get("role", "")) not in SIDE_ROLES or not v.get("processed"):
@@ -2246,6 +2459,25 @@ class PlaneProject:
             if has_pipeline_geometry and v.get("photo") and Path(str(v["photo"])).is_file():
                 stale.append(v)
         if not stale:
+            if need_analysis:
+                self.analyze_side_views()
+            if mapping_changed or need_analysis:
+                self.project_cutouts(refresh_only=True)
+                healed = self._heal_mirrored_side_cutouts()
+                if healed or mapping_changed or need_analysis:
+                    self.compute_guidance()
+                    try:
+                        self._build_llm_inputs()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.save()
+                    return True
+            healed = self._heal_mirrored_side_cutouts()
+            if healed:
+                self.project_cutouts(refresh_only=True)
+                self.compute_guidance()
+                self.save()
+                return True
             return False
         plan_guides = [
             v for v in self.views
@@ -2304,6 +2536,25 @@ class PlaneProject:
                 v.update(snap)
                 continue
         if not reprocessed:
+            if mapping_changed or need_analysis:
+                if need_analysis:
+                    self.analyze_side_views()
+                self.project_cutouts(refresh_only=True)
+                healed = self._heal_mirrored_side_cutouts()
+                if healed or mapping_changed or need_analysis:
+                    self.compute_guidance()
+                    try:
+                        self._build_llm_inputs()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.save()
+                    return True
+            healed = self._heal_mirrored_side_cutouts()
+            if healed:
+                self.project_cutouts(refresh_only=True)
+                self.compute_guidance()
+                self.save()
+                return True
             return False
         top_exists = any(
             x.get("role") == "top" and x.get("plane_image") and Path(x["plane_image"]).is_file()
@@ -2331,6 +2582,7 @@ class PlaneProject:
                 self._apply_view_guides(str(v["id"]), seeds)
         self.analyze_side_views()
         self.project_cutouts()
+        self._heal_mirrored_side_cutouts()
         self.compute_guidance()
         try:
             self._build_llm_inputs()
@@ -2550,11 +2802,50 @@ class PlaneProject:
     def clear_view_guides(self, view_id: str) -> dict[str, Any]:
         return self.set_view_guides(view_id, {})
 
+    def _remap_side_features_for_orientation(
+        self, v: dict[str, Any], *, old_role: str, old_rot: int, old_flip: bool,
+    ) -> None:
+        """Keep preserved side features aligned when role/orientation changes."""
+        role = str(v.get("role", ""))
+        if role not in SIDE_ROLES:
+            return
+        old_rot = int(old_rot) % 360
+        old_flip = bool(old_flip)
+        new_rot = int(v.get("rotation_deg") or 0) % 360
+        new_flip = bool(v.get("flip_h"))
+        delta = side_orientation_delta(old_rot, old_flip, new_rot, new_flip) if old_role == role else None
+        lw, lh = plane_dims(role, self.width_mm, self.depth_mm, self.height_mm)
+        for f in v.get("features") or []:
+            if not isinstance(f, dict):
+                continue
+            x, y = float(f.get("x_mm", 0.0)), float(f.get("y_mm", 0.0))
+            w, h = float(f.get("w_mm", 1.0)), float(f.get("h_mm", 1.0))
+            if delta is not None:
+                if delta[0]:
+                    f["x_mm"] = round(lw - (x + w), 4)
+                    x = float(f["x_mm"])
+                if delta[1]:
+                    f["y_mm"] = round(lh - (y + h), 4)
+                    y = float(f["y_mm"])
+            linked = bool(
+                str(f.get("source")) in ("projected", "assigned")
+                or f.get("projected_from") or f.get("assigned_from")
+                or f.get("source_part_keys")
+            )
+            if linked or old_role != role:
+                # A real image orientation/role change invalidates old auto
+                # projection locks; project_cutouts() will regenerate linked
+                # cutouts from the plan with the new wall map.
+                f.pop("geometry_locked", None)
+
     def apply_view_role_transform(self, view_id: str, role: str, rotation_deg: int, flip_h: bool) -> None:
         """Atomically set manual role + orientation and reprocess once."""
         if role not in ROLES:
             raise ValueError(f"role must be one of {ROLES}")
         v = self.view(view_id)
+        old_role = str(v.get("role") or "")
+        old_rot = int(v.get("rotation_deg") or 0) % 360
+        old_flip = bool(v.get("flip_h"))
         v["role"] = role
         v["role_source"] = "manual"
         v["rotation_deg"] = int(rotation_deg) % 360
@@ -2562,9 +2853,13 @@ class PlaneProject:
         v["orientation_source"] = "manual"
         v["guides"] = {}
         v.pop("guide_transform", None)
+        v.pop("wall_u_flipped", None)
         if role not in PLAN_ROLES:
             v["features"] = [f for f in (v.get("features") or []) if f.get("source") != "projected"]
         self.process_view(view_id, force=True)
+        self._remap_side_features_for_orientation(
+            v, old_role=old_role, old_rot=old_rot, old_flip=old_flip,
+        )
         self._fuse_plan_outlines()
         if role in PLAN_ROLES:
             self.classify_side_roles()
@@ -2579,11 +2874,15 @@ class PlaneProject:
 
     def set_transform(self, view_id: str, *, rotation_deg: int | None = None, flip_h: bool | None = None, offset_mm: list[float] | None = None, scale_fix: float | None = None) -> None:
         v = self.view(view_id)
+        old_role = str(v.get("role") or "")
+        old_rot = int(v.get("rotation_deg") or 0) % 360
+        old_flip = bool(v.get("flip_h"))
+        orientation_changed = rotation_deg is not None or flip_h is not None
         if rotation_deg is not None:
             v["rotation_deg"] = int(rotation_deg) % 360
         if flip_h is not None:
             v["flip_h"] = bool(flip_h)
-        if rotation_deg is not None or flip_h is not None:
+        if orientation_changed:
             v["orientation_source"] = "manual"
             v["guides"] = {}
             v.pop("guide_transform", None)
@@ -2593,10 +2892,11 @@ class PlaneProject:
             v["offset_mm"] = [round(float(offset_mm[0]), 3), round(float(offset_mm[1]), 3)]
         if scale_fix is not None:
             v["scale_fix"] = max(0.2, min(5.0, float(scale_fix)))
-        if v["role"] in SIDE_ROLES:
-            self.process_view(view_id, force=True)
-        else:
-            self.process_view(view_id, force=True)
+        self.process_view(view_id, force=True)
+        if orientation_changed:
+            self._remap_side_features_for_orientation(
+                v, old_role=old_role, old_rot=old_rot, old_flip=old_flip,
+            )
         self._fuse_plan_outlines()
         self.analyze_side_views()
         self.project_cutouts()
@@ -3063,14 +3363,16 @@ class PlaneProject:
                         # propagation must also be reversed so the cutout follows
                         # the part correctly in the actual displayed image.
                         wall_u_flipped = bool(tv.get("wall_u_flipped", False))
+                        # Derivatives of wall_u_interval() relative to top x/y:
+                        # front mirrors x, back follows x, right mirrors y, left follows y.
                         if role == "front":
                             side_raw_delta = raw_dx if wall_u_flipped else -raw_dx
                         elif role == "back":
                             side_raw_delta = -raw_dx if wall_u_flipped else raw_dx
                         elif role == "right":
-                            side_raw_delta = -raw_dy if wall_u_flipped else raw_dy
-                        else:  # left
                             side_raw_delta = raw_dy if wall_u_flipped else -raw_dy
+                        else:  # left
+                            side_raw_delta = -raw_dy if wall_u_flipped else raw_dy
                         side_sx, _stx, _ssy, _sty = axis_scale_translation(tv)
                         shift = side_sx * side_raw_delta
                         if abs(shift) > 1e-9:
@@ -3274,7 +3576,6 @@ class PlaneProject:
                 sf["assigned_from"] = canonical_key
                 sf["projected_from"] = canonical_key
                 sf["confirmed"] = True
-                sf["geometry_locked"] = True
                 if not sf.get("wall"):
                     sf["wall"] = str(sv.get("role", ""))
         # Joining several detections in the same view should look like one box
@@ -3584,8 +3885,8 @@ class PlaneProject:
             if plan_entries:
                 source_key, sv, sf = plan_entries[0]
                 srole = str(sv["role"])
-                transform = "same" if target_role == srole else mode
-                mapped = transform_plan_boxes([sf], transform, W, D)[0]
+                top_world = self._plan_box_to_top_world(sv, sf)
+                mapped = self._top_world_box_to_plan(target, top_world)
                 payload = {
                     k: v for k, v in sf.items()
                     if k not in (
@@ -3607,29 +3908,34 @@ class PlaneProject:
                 source_key, sv, sf = side_entries[0]
                 srole = str(sv.get("role", ""))
                 source_side_role = srole
-                u0 = float(sf.get("x_mm", 0.0))
-                along = max(0.2, float(sf.get("w_mm", 1.0)))
+                raw_side = self._view_box_to_raw(sv, sf)
+                u0 = float(raw_side.get("x_mm", 0.0))
+                along = max(0.2, float(raw_side.get("w_mm", 1.0)))
                 height = max(0.2, float(sf.get("height_mm", sf.get("h_mm", 2.0)) or 2.0))
+                flipped = bool(sv.get("wall_u_flipped", False))
+                axis0, axis_len = wall_u_to_world_axis(srole, W, D, u0, along, flipped=flipped)
                 if srole in ("front", "back"):
-                    x0 = W - (u0 + along) if srole == "front" else u0
-                    w = along
-                    d = max(0.2, min(D, along))
+                    x0, w = axis0, axis_len
+                    d = max(0.2, min(D, w))
                     y0 = (D - d) / 2.0
                 else:
-                    y0 = u0 if srole == "right" else D - (u0 + along)
-                    d = along
-                    w = max(0.2, min(W, along))
+                    y0, d = axis0, axis_len
+                    w = max(0.2, min(W, d))
                     x0 = (W - w) / 2.0
-                x0 = max(0.0, min(W - 0.2, x0))
-                y0 = max(0.0, min(D - 0.2, y0))
-                w = max(0.2, min(w, W - x0))
-                d = max(0.2, min(d, D - y0))
-                if target_role == "bottom":
-                    mapped = transform_plan_boxes(
-                        [{"x_mm": x0, "y_mm": y0, "w_mm": w, "h_mm": d}], mode, W, D,
-                    )[0]
-                    x0, y0 = float(mapped["x_mm"]), float(mapped["y_mm"])
-                    w, d = float(mapped["w_mm"]), float(mapped["h_mm"])
+                top_world_raw = {"x_mm": x0, "y_mm": y0, "w_mm": w, "h_mm": d}
+                top_view = self.top_view()
+                top_world = (
+                    self._view_box_from_raw(top_view, top_world_raw)
+                    if top_view is not None else top_world_raw
+                )
+                mapped = self._top_world_box_to_plan(target, top_world)
+                x0, y0 = float(mapped["x_mm"]), float(mapped["y_mm"])
+                w, d = float(mapped["w_mm"]), float(mapped["h_mm"])
+                target_lw, target_lh = plane_dims(target_role, W, D, H)
+                x0 = max(0.0, min(max(0.0, target_lw - 0.2), x0))
+                y0 = max(0.0, min(max(0.0, target_lh - 0.2), y0))
+                w = max(0.2, min(w, max(0.2, target_lw - x0)))
+                d = max(0.2, min(d, max(0.2, target_lh - y0)))
                 payload = {
                     "kind": str(sf.get("kind") or "connector"),
                     "label": str(sf.get("label") or "Connector"),
@@ -3712,8 +4018,12 @@ class PlaneProject:
         bottom_z = 0.0 if srole == "bottom" else z_ref
         cx = max(0.0, min(local_w - 0.2, cx))
         cw = max(0.2, min(cw, local_w - cx))
-        # Assigned placements carry an explicit user wall/placement choice.
-        geometry_locked = bool(target_role in SIDE_ROLES and existing is not None)
+        # Explicitly placed manual geometry stays frozen; auto-assigned
+        # placements remain linked to the plan unless the user edits them.
+        geometry_locked = bool(
+            target_role in SIDE_ROLES and existing is not None
+            and str(existing.get("source")) == "manual"
+        )
         plan_keys = sorted(k for k, _sv, _sf in plan_entries)
         payload = {
             "kind": str(sf.get("kind") or "connector"),
@@ -3728,6 +4038,7 @@ class PlaneProject:
             "assigned_from": source_key, "wall": wall_role, "side": srole,
             "projected_from": source_key,
             "source_part_keys": plan_keys,
+            "wall_map_sig": self._side_wall_map_signature(target),
         }
         if existing is not None:
             payload["id"] = existing.get("id")
@@ -3753,7 +4064,6 @@ class PlaneProject:
                     continue
                 if self._feature_links_to_group(f, all_keys, group_ids, local_ids):
                     f["confirmed"] = True
-                    f["geometry_locked"] = True
                     if not f.get("wall"):
                         f["wall"] = role_v
         for key in plan_keys:
@@ -5855,14 +6165,18 @@ class PlaneProject:
     def project_cutouts(self, *, refresh_only: bool = False) -> bool:
         """Refresh side-wall cutouts from the current plan assembly.
 
-        Linked auto-projected cutouts are regenerated from current geometry even
-        when they were previously confirmed: ``confirmed`` records user review,
-        not a frozen rectangle.  Only cutouts explicitly marked
-        ``geometry_locked`` (edited directly on the side view) or detached
-        standalone cutouts keep their stored coordinates.  Reused feature IDs
-        keep manual joins/splits and assignments stable across refreshes.
-        With ``refresh_only=True`` existing projections are healed in place but
-        no brand-new cutouts are added (used when opening a saved project).
+        Unconfirmed linked projections are regenerated from current plan
+        geometry.  Confirmed linked cutouts are preserved across plan edits,
+        except when their stored wall-map signature no longer matches the current
+        view map (wall_u_flipped / guide transforms / plan_alignment): then the
+        stale rectangle is regenerated while keeping its feature ID and
+        confirmation.  Cutouts marked ``geometry_locked`` (edited directly on the
+        side view) or detached standalone cutouts keep their stored coordinates
+        (legacy mirrored locks are healed by ``migrate_side_geometry``).  Reused
+        feature IDs keep manual joins/splits and assignments stable across
+        refreshes.  With ``refresh_only=True`` existing projections are healed in
+        place but no brand-new cutouts are added (used when opening a saved
+        project).
         """
         # Use all physical connectors (top side plus bottom-only connectors
         # from the joint top/bottom assembly) so both sides generate wall cutouts.
@@ -5876,6 +6190,7 @@ class PlaneProject:
             if role in PLAN_ROLES:
                 continue
             local_w, local_h = plane_dims(role, self.width_mm, self.depth_mm, self.height_mm)
+            wall_sig = self._side_wall_map_signature(v)
             old_features = [f for f in (v.get("features") or []) if isinstance(f, dict)]
 
             def _link_score(f: dict[str, Any], c: dict[str, Any]) -> int:
@@ -5912,11 +6227,15 @@ class PlaneProject:
                     if not confirmed:
                         stale_projected.append(f)
                         continue
-                    # Confirmed cutouts usually reflect a deliberate user
-                    # placement.  Refresh them only when their stored member
-                    # links are stale while their current primary link still
-                    # exists (e.g. a projection created from an old split/merge
-                    # whose bottom/side members no longer belong to the part).
+                    # Confirmed cutouts with clean links are kept so deliberate
+                    # user adjustments survive plan edits; refresh only when
+                    # their stored member links are stale while their current
+                    # primary link still exists.  Locked cutouts are healed by
+                    # migrate_side_geometry() and orientation changes.
+                    stored_sig = str(f.get("wall_map_sig") or "")
+                    if stored_sig and stored_sig != wall_sig:
+                        stale_projected.append(f)
+                        continue
                     matches = [c for c in conns if _link_score(f, c) > 0]
                     if not matches:
                         kept.append(f)  # orphaned confirmed placement stays standalone
@@ -6016,6 +6335,7 @@ class PlaneProject:
                         "source_part_keys": [str(k) for k in (c.get("member_keys") or [])],
                         "wall": role,
                         "side": conn_side,
+                        "wall_map_sig": wall_sig,
                     }
                 )
             new_features = kept + projected
@@ -6362,6 +6682,7 @@ def build_ports_export(project: PlaneProject) -> dict[str, Any]:
                     wall_rects.append({
                         "view_id": v["id"], "view_name": v.get("name", ""),
                         "role": role_v, "wall": role_v, "rect_mm": rect,
+                        "wall_u_flipped": bool(v.get("wall_u_flipped", False)),
                     })
                     break
         if not wall_rects and wall in SIDE_ROLES:
@@ -6377,6 +6698,7 @@ def build_ports_export(project: PlaneProject) -> dict[str, Any]:
                         wall_rects.append({
                             "view_id": v["id"], "view_name": v.get("name", ""),
                             "role": str(v["role"]), "wall": str(v["role"]), "rect_mm": rect,
+                            "wall_u_flipped": bool(v.get("wall_u_flipped", False)),
                         })
                         break
         if wall_rects:
@@ -6386,6 +6708,7 @@ def build_ports_export(project: PlaneProject) -> dict[str, Any]:
                 port["wall"] = wall
             port["walls"] = sorted({str(item["role"]) for item in wall_rects})
             port["wall_rect_mm"] = wall_rects[0]["rect_mm"]
+            port["wall_u_flipped"] = bool(wall_rects[0].get("wall_u_flipped", False))
             multiple_role_views = any(
                 len([v for v in project.views if v.get("role") == r]) > 1
                 for r in {str(item["role"]) for item in wall_rects}
@@ -6517,7 +6840,7 @@ def export_project_obj(project: PlaneProject, path: str | Path) -> Path:
     # 4. Reference plane sheets from the orthographic views (cad import aid).
     plan_mode = project.plan_alignment() if project.top_view() is not None else "same"
 
-    def face_map(role: str):
+    def face_map(role: str, flipped: bool = False):
         lw, lh = plane_dims(role, W, D, H)
 
         def mapping(u: float, v: float) -> tuple[float, float, float]:
@@ -6528,13 +6851,12 @@ def export_project_obj(project: PlaneProject, path: str | Path) -> Path:
                 mapped = transform_plan_points([[u, v]], plan_mode, W, D)[0]
                 return mapped[0], mapped[1], bot_z
             if role == "front":
-                # Front local u is mirrored relative to top-view physical x.
-                return (1.0 - fu) * W, 0.0, H * (1.0 - fv)
+                return (fu if flipped else 1.0 - fu) * W, 0.0, H * (1.0 - fv)
             if role == "back":
-                return fu * W, D, H * (1.0 - fv)
+                return (1.0 - fu if flipped else fu) * W, D, H * (1.0 - fv)
             if role == "left":
-                return 0.0, (1.0 - fu) * D, H * (1.0 - fv)
-            return W, fu * D, H * (1.0 - fv)
+                return 0.0, (1.0 - fu if flipped else fu) * D, H * (1.0 - fv)
+            return W, (fu if flipped else 1.0 - fu) * D, H * (1.0 - fv)
 
         return mapping
 
@@ -6545,7 +6867,7 @@ def export_project_obj(project: PlaneProject, path: str | Path) -> Path:
         outline = v.get("outline_mm") or rectangle_outline(*plane_dims(role, W, D, H))
         role_n = sum(1 for x in project.views if x.get("role") == role)
         group = f"PLANE_{role}" if role_n == 1 else f"PLANE_{role}_{v.get('id', '')}"
-        add_polygon_surface(group, outline, face_map(role))
+        add_polygon_surface(group, outline, face_map(role, bool(v.get("wall_u_flipped", False))))
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")

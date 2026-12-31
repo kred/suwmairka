@@ -467,13 +467,14 @@ def test_manual_join_split_assign_to_bottom_and_side_views(tmp_path: Path) -> No
     side_res = proj.assign_part_to_view(usbc_after["member_keys"], right["id"], wall="right")
     side_feat = side_res["feature"]
     assert side_feat["wall"] == "right" and side_feat["source"] == "assigned"
-    assert side_feat["x_mm"] == pytest.approx(0.0) and side_feat["w_mm"] == pytest.approx(5.0)
+    # Right wall exterior view: u = D - (y + h) = 18 - (0 + 5) = 13.
+    assert side_feat["x_mm"] == pytest.approx(13.0) and side_feat["w_mm"] == pytest.approx(5.0)
     assert side_feat["height_mm"] == pytest.approx(3.2)
     proj.project_cutouts()
     ports = json.loads(Path(proj.export_all(tmp_path / "export")["ports"]).read_text())["ports"]
     port = next(p for p in ports if p["label"] == "USB-C")
     assert port["wall"] == "right"
-    assert port["wall_rect_mm"][0] == pytest.approx(0.0)
+    assert port["wall_rect_mm"][0] == pytest.approx(13.0)
     # Manual wall override survives serialization.
     data2 = json.loads((proj.dir / "project.json").read_text())
     assert any(str(k).startswith("V1:") for k in (data2.get("part_walls") or {}))
@@ -580,7 +581,8 @@ def test_drag_edits_sync_linked_top_bottom_and_side_views(tmp_path: Path) -> Non
     proj.assign_part_to_view(side_conn["member_keys"], right["id"], wall="right")
     assert len(right["features"]) == side_before
     right_assigned = next(f for f in right["features"] if "SideConn" in str(f.get("label")))
-    assert right_assigned["x_mm"] == pytest.approx(5.0)
+    # Right wall exterior view: u = D - (y + h) = 18 - (5 + 6) = 7.
+    assert right_assigned["x_mm"] == pytest.approx(7.0)
     feats = [dict(f) for f in top["features"]]
     for f in feats:
         if f["id"] == "C2":
@@ -588,7 +590,7 @@ def test_drag_edits_sync_linked_top_bottom_and_side_views(tmp_path: Path) -> Non
             f["confirmed"] = True
     proj.update_features(top["id"], feats)
     right_assigned = next(f for f in right["features"] if "SideConn" in str(f.get("label")))
-    assert right_assigned["x_mm"] == pytest.approx(7.0)
+    assert right_assigned["x_mm"] == pytest.approx(5.0)
     assert right_assigned["w_mm"] == pytest.approx(6.0)
     assert right_assigned["h_mm"] == pytest.approx(2.0)
 
@@ -744,11 +746,12 @@ def test_obj_plane_sheets_mirror_back_and_left_like_wall_projection(tmp_path: Pa
             groups.setdefault(cur, []).append((x, y, z))
     back_v = groups["PLANE_back"]
     left_v = groups["PLANE_left"]
-    # Back local x 0..10 is unmirrored physical x 0..10; left local x 0..10 maps to y 8..18.
+    # Back local x 0..10 is unmirrored physical x 0..10; left exterior view
+    # maps local u directly to physical y 0..10.
     assert min(p[0] for p in back_v) == pytest.approx(0.0)
     assert max(p[0] for p in back_v) == pytest.approx(10.0)
-    assert min(p[1] for p in left_v) == pytest.approx(8.0)
-    assert max(p[1] for p in left_v) == pytest.approx(18.0)
+    assert min(p[1] for p in left_v) == pytest.approx(0.0)
+    assert max(p[1] for p in left_v) == pytest.approx(10.0)
 
 
 def test_holes_follow_plan_alignment_mode_and_top_cutout_clamps_at_enclosure_top(tmp_path: Path) -> None:

@@ -264,8 +264,9 @@ def test_new_guide_is_shared_to_matching_views_from_geometry(tmp_path: Path) -> 
     assert "Y" in bottom["guides"] and "Y" in right["guides"]
     assert "Y" not in (front.get("guides") or {})
     assert bottom["guides"]["Y"]["p1"][0] == pytest.approx(55.0 - top["guides"]["Y"]["p1"][0])
-    assert right["guides"]["Y"]["p1"][0] == pytest.approx(top["guides"]["Y"]["p1"][1])
-    assert right["guides"]["Y"]["p2"][0] == pytest.approx(top["guides"]["Y"]["p2"][1])
+    # Right wall exterior view has screen right = -Y, so physical Y maps to D - y.
+    assert right["guides"]["Y"]["p1"][0] == pytest.approx(18.0 - top["guides"]["Y"]["p1"][1])
+    assert right["guides"]["Y"]["p2"][0] == pytest.approx(18.0 - top["guides"]["Y"]["p2"][1])
     # Changing the physical length keeps shared views in sync.
     guides = {k: dict(g) for k, g in top["guides"].items()}
     guides["X"]["length_mm"] = 60.0
