@@ -220,6 +220,7 @@ class ProjectWindow(QMainWindow):
         self._llm_py = Path()
         self._llm_root = Path.cwd()
         self._llm_skip_note = ""
+        self._local_parts_warning = ""
         self._spinner_timer = QTimer(self)
         self._spinner_timer.setInterval(110)
         self._spinner_timer.timeout.connect(self._tick_spinner)
@@ -283,6 +284,7 @@ class ProjectWindow(QMainWindow):
         self.back_btn = make_button("← Back", variant="ghost", size="small")
         nav.addWidget(self.back_btn)
         self.status_label = make_label("", role="status", wrap=True)
+        self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         nav.addWidget(self.status_label, 1)
         self.next_btn = make_button("Analyze photos →", variant="primary", size="big")
         self.next_btn.setMinimumWidth(190)
@@ -1005,10 +1007,12 @@ class ProjectWindow(QMainWindow):
             event.acceptProposedAction()
 
     # ------------------------------------------------------------ helpers --
-    def _set_status(self, text: str) -> None:
+    def _set_status(self, text: str, *, sticky: bool = False) -> None:
         self.status_label.setText(text)
         self._status_is_guidance = False
-        if text:
+        if sticky:
+            self._status_timer.stop()
+        elif text:
             self._status_timer.start()
         else:
             self._status_timer.stop()
@@ -1788,14 +1792,20 @@ class ProjectWindow(QMainWindow):
         self._refresh_all()
         n_conn = len(self.project.all_connectors())
         suffix = self._llm_skip_note if getattr(self, "_llm_skip_note", "") else ""
+        warnings = [str(w).strip() for w in (result.get("llm_warnings") or []) if str(w).strip()]
+        warning_note = f" Warning: {warnings[0]}" if warnings else ""
         if isinstance(self.last_llm_applied, dict):
             applied = self.last_llm_applied
             self._set_status(
                 f"Analysis complete. AI hints applied: {applied.get('features', 0)} labels, "
-                f"{applied.get('ignored', 0)} items hidden. {len(self.project.views)} views, {n_conn} connectors."
+                f"{applied.get('ignored', 0)} items hidden. {len(self.project.views)} views, {n_conn} connectors.{warning_note}",
+                sticky=bool(warnings),
             )
         else:
-            self._set_status(f"Analysis complete: {len(self.project.views)} views, {n_conn} connectors{suffix}.")
+            self._set_status(
+                f"Analysis complete: {len(self.project.views)} views, {n_conn} connectors{suffix}.{warning_note}",
+                sticky=bool(warnings),
+            )
         self._update_next_availability()
 
     def _on_worker_failed(self, message: str) -> None:
@@ -1807,7 +1817,7 @@ class ProjectWindow(QMainWindow):
         self._reload_project_from_disk()
         self._clear_history()
         self._refresh_all()
-        self._set_status(f"Analysis failed: {message}")
+        self._set_status(f"Analysis failed: {message}", sticky=True)
 
     def _on_worker_cancelled(self) -> None:
         worker = self._worker
@@ -1818,7 +1828,7 @@ class ProjectWindow(QMainWindow):
         self._reload_project_from_disk()
         self._clear_history()
         self._refresh_all()
-        self._set_status("Analysis cancelled — previous results kept.")
+        self._set_status("Analysis cancelled — previous results kept.", sticky=True)
 
     def _on_run_llm_clicked(self) -> None:
         if self._busy:
@@ -1856,12 +1866,12 @@ class ProjectWindow(QMainWindow):
         """Synchronous LLM-hints runner (kept for tests/API callers)."""
         if not self._local_llm_available():
             msg = "AI hints aren't available on this computer. Import hints from a file instead."
-            self._set_status(msg)
+            self._set_status(msg, sticky=True)
             return msg
         selected = select_llm_views(self.project, include_side)
         if not selected:
             msg = "No processed top/bottom photos for AI hints."
-            self._set_status(msg)
+            self._set_status(msg, sticky=True)
             return msg
         manifest_path = self.project.dir / "llm_manifest.json"
         manifest = {"views": {}}
@@ -1890,11 +1900,11 @@ class ProjectWindow(QMainWindow):
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             msg = f"AI hints failed: {exc}"
-            self._set_status(msg)
+            self._set_status(msg, sticky=True)
             return msg
         if proc.returncode != 0 or not out_json.is_file():
             msg = f"AI hints failed: {(proc.stderr or proc.stdout)[-240:]}"
-            self._set_status(msg)
+            self._set_status(msg, sticky=True)
             return msg
         if apply:
             try:
@@ -1902,7 +1912,7 @@ class ProjectWindow(QMainWindow):
                 applied = self.project.apply_llm_hints(data)
             except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
                 msg = f"AI hints could not be applied: {exc}"
-                self._set_status(msg)
+                self._set_status(msg, sticky=True)
                 return msg
             parts = self._run_local_parts(selected, env)
             if parts:
@@ -1915,14 +1925,18 @@ class ProjectWindow(QMainWindow):
             self._clear_history()
             if refresh:
                 self._refresh_all()
+                warning = self._local_parts_warning
                 self._set_status(
                     f"AI hints applied: {applied.get('features', 0)} labels, "
                     f"{applied.get('ignored', 0)} items hidden."
+                    + (f" Warning: {warning}" if warning else ""),
+                    sticky=bool(warning),
                 )
             return applied
         return str(out_json)
 
     def _run_local_parts(self, selected: list[dict[str, Any]], env: dict[str, str]) -> dict[str, Any] | None:
+        self._local_parts_warning = ""
         if not bool(self.llm_parts_check.isChecked()):
             return None
         script = Path(self._llm_script).with_name("detect_planes_llm.py")
@@ -1950,14 +1964,24 @@ class ProjectWindow(QMainWindow):
                 [str(self._llm_py), str(script), "--manifest", str(manifest_path), "--out", str(out_json)],
                 cwd=str(self._llm_root), env=env, capture_output=True, text=True, timeout=300,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            msg = f"Part labelling skipped: {exc}"
+            self._local_parts_warning = msg
+            self._set_status(msg, sticky=True)
             return None
         if proc.returncode != 0 or not out_json.is_file():
+            tail = ((proc.stderr or "") + (proc.stdout or ""))[-240:].strip()
+            msg = f"Part labelling skipped: {tail or f'exit {proc.returncode}'}"
+            self._local_parts_warning = msg
+            self._set_status(msg, sticky=True)
             return None
         try:
             data = json.loads(out_json.read_text(encoding="utf-8"))
             return self.project.apply_part_hints(data)
-        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            msg = f"Part labelling skipped: {exc}"
+            self._local_parts_warning = msg
+            self._set_status(msg, sticky=True)
             return None
 
     def choose_hints_file(self) -> None:

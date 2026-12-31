@@ -90,20 +90,21 @@ class AnalysisWorker(QThread):
     # -- worker body ---------------------------------------------------------
     def run(self) -> None:  # noqa: D401
         try:
-            project, applied, llm_selected = self._run_steps()
+            project, applied, llm_selected, llm_warnings = self._run_steps()
             self._check_cancel()
             self.finished_ok.emit({
                 "project": project.to_dict(),
                 "llm_applied": applied,
                 "llm_selected": llm_selected,
                 "llm_skipped": max(0, len(project.views) - len(llm_selected)),
+                "llm_warnings": llm_warnings,
             })
         except _Cancelled:
             self.cancelled.emit()
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(f"{type(exc).__name__}: {exc}")
 
-    def _run_steps(self) -> tuple[PlaneProject, dict[str, Any] | None, list[str]]:
+    def _run_steps(self) -> tuple[PlaneProject, dict[str, Any] | None, list[str], list[str]]:
         project_path = self.work_dir / "project.json"
         data = json.loads(project_path.read_text(encoding="utf-8"))
         project = PlaneProject.from_dict(data, self.work_dir)
@@ -150,20 +151,31 @@ class AnalysisWorker(QThread):
             project.save()
             self._check_cancel()
         llm_selected: list[str] = []
+        llm_warnings: list[str] = []
         if self.run_llm and self.llm_script and self.llm_py:
             try:
                 self._verify_side_roles(project)
             except _Cancelled:
                 raise
             except Exception as exc:  # noqa: BLE001
-                self.progress.emit(f"Side-role check skipped: {exc}")
+                msg = f"Side-role check skipped: {exc}"
+                self.progress.emit(msg)
+                llm_warnings.append(msg)
             self._check_cancel()
             selected_views = select_llm_views(project, self.include_side)
             if selected_views:
                 llm_selected = [str(v.get("name", v.get("id", ""))) for v in selected_views]
                 scope = f"{len(selected_views)} top/bottom photo{'s' if len(selected_views) != 1 else ''}"
                 self.progress.emit(f"Running AI hints on {scope}…")
-                applied = self._run_llm(project, selected_views)
+                try:
+                    applied = self._run_llm(project, selected_views)
+                except _Cancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    msg = f"AI view hints skipped: {exc}"
+                    self.progress.emit(msg)
+                    llm_warnings.append(msg)
+                    applied = None
                 self._check_cancel()
                 parts = None
                 if self.label_parts:
@@ -172,7 +184,9 @@ class AnalysisWorker(QThread):
                     except _Cancelled:
                         raise
                     except Exception as exc:  # noqa: BLE001
-                        self.progress.emit(f"Part labelling skipped: {exc}")
+                        msg = f"Part labelling skipped: {exc}"
+                        self.progress.emit(msg)
+                        llm_warnings.append(msg)
                         parts = None
                 if parts:
                     applied = dict(applied or {})
@@ -186,7 +200,7 @@ class AnalysisWorker(QThread):
             json.loads(project_path.read_text(encoding="utf-8")), self.work_dir
         )
         saved.save()
-        return saved, applied, llm_selected
+        return saved, applied, llm_selected, llm_warnings
 
     def _parts_script(self) -> Path | None:
         if not self.llm_script:

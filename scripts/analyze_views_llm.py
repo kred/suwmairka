@@ -111,12 +111,27 @@ def _clamp_height(value: object) -> float | None:
 
 def merge_hints(primary: dict, secondary: dict) -> dict:
     """Merge classify-call and structure-call hint dicts (primary wins conflicts)."""
-    out = dict(primary or {})
+    out: dict = {
+        "role": "unknown",
+        "rotation_deg": 0,
+        "frame": "plane",
+        "outline_candidate": "",
+        "outline_bbox_norm": None,
+        "outline_points": [],
+        "connectors": [],
+        "ignored_elements": [],
+        "notes": "",
+    }
+    out.update(primary or {})
     sec = secondary or {}
     for key in ("role", "outline_candidate", "notes"):
         if not out.get(key) or out.get(key) == "unknown":
             if sec.get(key) and sec.get(key) != "unknown":
                 out[key] = sec[key]
+    if out.get("rotation_deg") in (None, 0) and sec.get("rotation_deg"):
+        out["rotation_deg"] = sec["rotation_deg"]
+    if not out.get("frame") and sec.get("frame"):
+        out["frame"] = sec["frame"]
     if not out.get("outline_bbox_norm") and sec.get("outline_bbox_norm"):
         out["outline_bbox_norm"] = sec["outline_bbox_norm"]
     if not out.get("outline_points") and sec.get("outline_points"):
@@ -437,7 +452,13 @@ def main() -> int:
             "generation_s": round(time.time() - t1, 2),
         }
         views[name] = hint
-        print(f"{name}: role={hint['role']} outline_pts={len(hint['outline_points'])} connectors={len(hint['connectors'])} ignored={len(hint['ignored_elements'])} ({time.time()-t1:.1f}s)", flush=True)
+        print(
+            f"{name}: role={hint.get('role', 'unknown')} "
+            f"outline_pts={len(hint.get('outline_points') or [])} "
+            f"connectors={len(hint.get('connectors') or [])} "
+            f"ignored={len(hint.get('ignored_elements') or [])} ({time.time()-t1:.1f}s)",
+            flush=True,
+        )
     payload = {
         "schema": "suwmairka.view_hints.v1",
         "model": args.model,

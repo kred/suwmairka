@@ -625,6 +625,107 @@ def test_llm_hints_manifest_skips_side_views_unless_opted_in_and_outline_tabs_mu
         win.run_local_llm(apply=False, refresh=False, include_side=True)
         assert len(captured) == 2
         assert len(captured[1]) == len(win.project.views)
+
+        # apply=True must run both the view-hints script and the parts script.
+        def fake_run_apply(cmd, **_kw):
+            out_path = Path(cmd[cmd.index("--out") + 1])
+            manifest_path = Path(cmd[cmd.index("--manifest") + 1])
+            if "parts" in manifest_path.name:
+                out_path.write_text(json.dumps({"schema": "suwmairka.part_hints.v1", "views": {}}))
+            else:
+                out_path.write_text(json.dumps({"views": {}}))
+            captured.append(sorted(json.loads(manifest_path.read_text())["views"].keys()))
+            class R:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+            return R()
+
+        (tmp_path / "detect_planes_llm.py").write_text("")
+        monkeypatch.setattr(pw.subprocess, "run", fake_run_apply)
+        applied = win.run_local_llm(apply=True, refresh=False)
+        assert isinstance(applied, dict)
+        assert len(captured) == 4  # view hints + parts for the apply=True run
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_analysis_worker_llm_path_runs_and_degrades_gracefully(qapp, tmp_path: Path, monkeypatch) -> None:
+    import io
+
+    import suwmairka.qtapp.analysis_worker as aw
+
+    monkeypatch.setenv("SUWMAIRKA_DISABLE_AUTO_LLM", "1")
+    make_case(CASES["standard_100x65"], tmp_path / "synth", write_annotated=False)
+    top = tmp_path / "top.jpg"
+    Image.open(tmp_path / "synth" / "photo.jpg").convert("RGB").save(top, quality=92)
+    win = ProjectWindow(tmp_path / "work", auto_llm=False)
+    win.show()
+    qapp.processEvents()
+    try:
+        win.import_photos([str(top)])
+        win.analyze_photos(run_llm=False)
+        qapp.processEvents()
+        win._local_llm_available = lambda: True  # type: ignore[method-assign]
+        script = tmp_path / "dummy_views.py"
+        script.write_text("")
+        (tmp_path / "detect_planes_llm.py").write_text("")
+        win._llm_script = script
+        win._llm_py = tmp_path / "dummy-python"
+        win._llm_root = tmp_path
+
+        calls: list[list[str]] = []
+
+        class FakePopen:
+            def __init__(self, cmd, **_kw):
+                calls.append(list(cmd))
+                out = Path(cmd[cmd.index("--out") + 1])
+                if "parts" in out.name:
+                    out.write_text(json.dumps({"schema": "suwmairka.part_hints.v1", "views": {}}))
+                else:
+                    out.write_text(json.dumps({"views": {}}))
+                self.stdout = io.StringIO("")
+                self.returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        monkeypatch.setattr(aw.subprocess, "Popen", FakePopen)
+        assert win.start_analysis(run_llm=True, llm_only=True)
+        _wait_until_busy_done(qapp, win)
+        assert len(calls) == 2  # view hints + parts
+        assert "complete" in win.status_label.text().lower()
+        assert "failed" not in win.status_label.text().lower()
+
+        # When the view-hints script fails, analysis still completes with a
+        # persistent warning instead of a hard failure.
+        class FailingPopen(FakePopen):
+            def __init__(self, cmd, **_kw):
+                super().__init__(cmd, **_kw)
+                out = Path(cmd[cmd.index("--out") + 1])
+                if out.name == "llm_view_hints.json":
+                    self.returncode = 1
+                    out.unlink(missing_ok=True)
+                    self.stdout = io.StringIO("Local AI hints failed: boom\n")
+
+        monkeypatch.setattr(aw.subprocess, "Popen", FailingPopen)
+        assert win.start_analysis(run_llm=True, llm_only=True)
+        _wait_until_busy_done(qapp, win)
+        status = win.status_label.text()
+        assert "complete" in status.lower()
+        assert "warning" in status.lower()
+        assert "ai view hints skipped" in status.lower()
+        assert not status.lower().startswith("analysis failed")
     finally:
         win.close()
         win.deleteLater()

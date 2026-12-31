@@ -46,6 +46,24 @@ def test_merge_hints_keeps_classify_role_and_adds_structure_fields() -> None:
     assert merged["connectors"][0]["height_mm"] == 11.0
 
 
+def test_merge_hints_keeps_full_schema_when_secondary_lists_are_empty() -> None:
+    mod = _load_views_script()
+    classify = mod.parse_view_hint(
+        '{"role":"top","rotation_deg":90,"outline_candidate":"top","ignored_elements":[],"notes":"top"}'
+    )
+    structure = mod.parse_view_hint(
+        '{"outline_bbox":[100,100,900,900],"outline_points":[[0,0],[1000,0],[1000,1000]],"connectors":[]}'
+    )
+    merged = mod.merge_hints(mod.merge_hints({}, classify), structure)
+    for key in ("role", "rotation_deg", "frame", "outline_candidate",
+                "outline_bbox_norm", "outline_points", "connectors",
+                "ignored_elements", "notes"):
+        assert key in merged, f"merge_hints dropped key {key!r}"
+    assert merged["rotation_deg"] == 90
+    assert merged["ignored_elements"] == []
+    assert merged["outline_points"] == [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]
+
+
 def test_side_verify_parser_and_prompt_profile_selection() -> None:
     mod = _load_views_script()
     assert mod.parse_side_verify('{"role":"front"}') == "front"
