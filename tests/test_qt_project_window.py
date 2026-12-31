@@ -79,7 +79,7 @@ def test_project_flow_outline_fusion_edit_parts_holes_and_export(qapp, tmp_path:
         assert win.project.board_thickness_mm == 1.6
         assert win.analyze_checklist.text()
         assert "fused top+bottom" in win.analyze_checklist.text().lower()
-        assert win.guidance_label.text()
+        assert win._guidance_text_cache
 
         # Step 3: outline editing keeps top/bottom shared (mirrored).
         win.go_step(2)
@@ -167,7 +167,7 @@ def test_project_flow_outline_fusion_edit_parts_holes_and_export(qapp, tmp_path:
         # Step 5: review/export 2D and 3D CAD files; top connectors/projection in ports.json.
         win.go_step(4)
         qapp.processEvents()
-        assert win.export_checks.text() and "Top connectors" in win.export_checks.text()
+        assert win.export_checks.text() and "Connectors" in win.export_checks.text()
         assert "PCB" not in win.export_checks.text()
         assert win.export_summary.text().count("PCB") == 1
         files = win.export_to(tmp_path / "export")
@@ -289,7 +289,8 @@ def test_analyze_is_non_blocking_with_progress_remove_and_ai_explanation(qapp, t
         assert win.analysis_panel.isVisible()
         assert win.analysis_progress_label.text()
         assert win._spinner_timer.isActive()
-        assert "top/bottom" in win.ai_hint_note.text().lower() or "available" in win.ai_hint_note.text().lower()
+        tip = win.run_llm_btn.toolTip().lower()
+        assert "top/bottom" in tip or "available" in tip
         assert not win.next_btn.isEnabled()
         _wait_until_busy_done(qapp, win)
         assert win.step == 1
@@ -301,28 +302,23 @@ def test_analyze_is_non_blocking_with_progress_remove_and_ai_explanation(qapp, t
         assert len(top_v["outline_mm"]) >= 4
         assert win.next_btn.isEnabled()
         # Original preview shows the same EXIF/rotation-oriented photo that processing uses.
-        win.original_btn.click()
+        win.show_original_check.setChecked(True)
         qapp.processEvents()
-        assert win.original_btn.isChecked() and not win.cleaned_btn.isChecked()
-        assert win.original_btn.property("role") == win.cleaned_btn.property("role") == "modeToggle"
+        assert win.show_original_check.isChecked()
         assert Path(win.analyze_preview.source_path or "").resolve() == Path(win.project.oriented_photo_path(top_v["id"])).resolve()
-        win.cleaned_btn.click()
+        win.show_original_check.setChecked(False)
         qapp.processEvents()
-        assert win.cleaned_btn.isChecked() and not win.original_btn.isChecked()
-        # Clicking the already active mode keeps it selected.
-        win.cleaned_btn.click()
-        qapp.processEvents()
-        assert win.cleaned_btn.isChecked() and not win.original_btn.isChecked()
+        assert not win.show_original_check.isChecked()
         assert win._undo_hint and win._redo_hint
 
-        # Remove a photo from the Analyze list.
+        # Remove a photo from the Analyze list (keyboard shortcut action).
         target_id = next(v["id"] for v in win.project.views if v["role"] == "front")
         for row in range(win.analyze_list.count()):
             item = win.analyze_list.item(row)
             if item is not None and item.data(Qt.ItemDataRole.UserRole) == target_id:
                 win.analyze_list.setCurrentRow(row)
                 break
-        win.analyze_remove_btn.click()
+        win.remove_selected_analyze_photo()
         qapp.processEvents()
         assert len(win.project.views) == 2
         assert all(v["id"] != target_id for v in win.project.views)
@@ -490,13 +486,12 @@ def test_progress_status_and_guidance_each_have_one_location(qapp, tmp_path: Pat
         assert win.status_label.text() == ""
         _wait_until_busy_done(qapp, win)
         assert win.status_label.text()
-        assert win.guidance_label.isVisible()
-        # Review & export: guidance lives in the panel checklist, bottom strip hidden.
+        assert win._guidance_text_cache
+        # Review & export: guidance lives in the panel checklist, bottom bar cleared.
         win.go_step(4)
         qapp.processEvents()
-        assert win.guidance_label.isHidden()
         checks = win.export_checks.text()
-        assert "Top connectors" in checks
+        assert "Connectors" in checks
         # The same guidance messages are not shown twice at the bottom.
         assert win.status_label.text() == ""
         win.export_to(tmp_path / "export")
@@ -598,7 +593,8 @@ def test_llm_hints_manifest_skips_side_views_unless_opted_in_and_outline_tabs_mu
         assert sum(1 for k in keys if k.startswith("front")) == 3
         assert len(win._role_views()) == 5
         assert win.llm_include_side_check.isChecked() is False
-        assert "top/bottom" in win.ai_hint_note.text().lower() or "available" in win.ai_hint_note.text().lower()
+        tip = win.run_llm_btn.toolTip().lower()
+        assert "top/bottom" in tip or "available" in tip
 
         win.analyze_photos(run_llm=False)
         qapp.processEvents()
@@ -687,9 +683,8 @@ def test_outline_bottom_photo_tab_loads_and_edits_shared_mirrored_outline(qapp, 
         qapp.processEvents()
         assert any(abs(float(x) + 3.0) < 0.02 and abs(float(y) + 2.0) < 0.02 for x, y in bottom_v["outline_mm"])
         assert any(abs(float(x) - 103.0) < 0.02 and abs(float(y) + 2.0) < 0.02 for x, y in win.project.top_view()["outline_mm"])
-        # Calculated edge dimensions are shown in the panel and point inspector.
+        # Outline extents and selected-point edge dimensions are shown in the panel.
         assert "Outline extents:" in win.outline_measure_label.text()
-        assert "All edges (mm):" in win.outline_edges_label.text()
         assert "V1→V2" in win.outline_selected_edges.text() and "mm" in win.outline_selected_edges.text()
     finally:
         win.close()
@@ -1279,7 +1274,7 @@ def test_parts_list_ux_states_hints_and_double_click_switch(qapp, tmp_path: Path
         assert "double-click" in win.parts_list.item(1).toolTip().lower()
         assert win.parts_list_summary.text() == "3 parts · 1 selected"
         assert win.parts_view_btns["front"].isChecked() and win.parts_view_btns["front"].isEnabled()
-        assert "Side-only" in win.parts_views_hint.text()
+        assert "view" in win.parts_views_hint.text().lower()
         assert "FRONT" in win.part_empty_title.text()
         assert "Double-click" in win.part_empty_hint.text()
         assert win._edit_adapter.selected_plane_id is None
@@ -1486,7 +1481,7 @@ def test_holes_list_candidates_and_plan_hole_normalization(qapp, tmp_path: Path)
         assert len({str(h["id"]) for h in top_holes}) == 2
         assert win.holes_list.count() == 2
         assert win.holes_list_summary.text() == "2 holes"
-        assert "candidate" in win.holes_list_hint.text().lower()
+        assert "dashed ring" in win.holes_list_hint.text().lower()
         assert not win.edit_uncut_check.isVisible() and win.edit_delete_btn.isVisible()
 
         # Selecting a row in the holes list selects the hole on the canvas/inspector.

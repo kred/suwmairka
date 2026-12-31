@@ -122,14 +122,9 @@ class _PartRowDelegate(QStyledItemDelegate):
         right = rect.right() - 7.0
         base_font = QFont(option.font)
 
-        # Right-side status chip: Hidden is important; "not in this view" is a quiet hint.
-        chip_text = ""
+        # Right-side status chip: only disabled parts carry a chip.
+        chip_text = "HIDDEN" if disabled else ""
         chip_fg, chip_bg, chip_border = "#94a3b8", "#141f2f", "#334358"
-        if disabled:
-            chip_text = "HIDDEN"
-        elif not data.get("in_current_view", True):
-            chip_text = "not in this view"
-            chip_fg, chip_bg, chip_border = "#6c7f99", "#0a1422", "#1e2b3d"
         chip_w = 0.0
         if chip_text:
             chip_font = QFont(base_font)
@@ -156,7 +151,13 @@ class _PartRowDelegate(QStyledItemDelegate):
             Qt.TextElideMode.ElideRight, int(label_w),
         )
         painter.setFont(label_font)
-        painter.setPen(QColor("#74869c" if disabled else "#eef5ff"))
+        if disabled:
+            label_color = "#74869c"
+        elif not data.get("in_current_view", True):
+            label_color = "#4f6070"
+        else:
+            label_color = "#eef5ff"
+        painter.setPen(QColor(label_color))
         painter.drawText(
             QRectF(left, rect.top() + 4.0, label_w, 18.0),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label_text,
@@ -166,7 +167,7 @@ class _PartRowDelegate(QStyledItemDelegate):
         views_font.setPixelSize(10)
         views_fm = QFontMetrics(views_font)
         views_text = views_fm.elidedText(
-            "Shown on " + str(data.get("views_text") or "?"),
+            str(data.get("views_text") or "?"),
             Qt.TextElideMode.ElideRight, int(max(20.0, right - left)),
         )
         painter.setFont(views_font)
@@ -222,6 +223,12 @@ class ProjectWindow(QMainWindow):
         self._spinner_timer = QTimer(self)
         self._spinner_timer.setInterval(110)
         self._spinner_timer.timeout.connect(self._tick_spinner)
+        self._status_is_guidance = False
+        self._guidance_text_cache = ""
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.setInterval(5000)
+        self._status_timer.timeout.connect(self._expire_status)
         self._reload_project_from_disk()
         self._build_ui()
         self._connect()
@@ -237,11 +244,9 @@ class ProjectWindow(QMainWindow):
         rl.setContentsMargins(16, 10, 16, 10)
         rl.setSpacing(8)
 
-        # Header: brand + 5 step pills
+        # Header: 5 step pills + undo/redo
         head = QHBoxLayout()
         head.setSpacing(8)
-        head.addWidget(make_label("Suwmairka", role="sectionTitle"))
-        head.addSpacing(12)
         self.step_buttons: list[QPushButton] = []
         for i, label in enumerate(STEP_LABELS):
             btn = make_button(label, variant="ghost", size="small")
@@ -272,9 +277,7 @@ class ProjectWindow(QMainWindow):
         self.stack.addWidget(self._build_parts_page())
         self.stack.addWidget(self._build_export_page())
 
-        # Guidance strip + nav
-        self.guidance_label = make_label("", role="tiny", wrap=True)
-        rl.addWidget(self.guidance_label)
+        # Status / guidance bar + nav
         nav = QHBoxLayout()
         nav.setSpacing(8)
         self.back_btn = make_button("← Back", variant="ghost", size="small")
@@ -321,7 +324,6 @@ class ProjectWindow(QMainWindow):
         row.addWidget(self.remove_photo_btn)
         row.addStretch(1)
         ll.addLayout(row)
-        ll.addWidget(make_label("Photos stay on this computer.", role="tiny", wrap=True))
         body.addWidget(left)
         right = QFrame()
         right.setProperty("card", True)
@@ -372,8 +374,6 @@ class ProjectWindow(QMainWindow):
         ll.addWidget(make_label("Photos", role="cardTitle"))
         self.analyze_list = QListWidget()
         ll.addWidget(self.analyze_list, 1)
-        self.analyze_remove_btn = make_button("Remove", variant="ghost", size="small")
-        ll.addWidget(self.analyze_remove_btn)
         ll.addWidget(make_label("View", role="tiny"))
         self.role_combo = QComboBox()
         for r in ROLES:
@@ -387,8 +387,6 @@ class ProjectWindow(QMainWindow):
         self.flip_check = QCheckBox("Flip H")
         row.addWidget(self.flip_check)
         ll.addLayout(row)
-        self.apply_role_btn = make_button("Apply", variant="outline", size="small")
-        ll.addWidget(self.apply_role_btn)
         ll.addWidget(make_separator())
         ll.addWidget(make_label("AI hints (optional)", role="cardTitle"))
         self.run_llm_btn = make_button("Run AI hints", variant="ghost", size="small")
@@ -400,8 +398,6 @@ class ProjectWindow(QMainWindow):
         self.llm_include_side_check = QCheckBox("Also analyze side views")
         self.llm_include_side_check.setToolTip("Off by default; side views add time and usually add little.")
         ll.addWidget(self.llm_include_side_check)
-        self.ai_hint_note = make_label("", role="tiny", wrap=True)
-        ll.addWidget(self.ai_hint_note)
         lay.addWidget(left)
         center = QFrame()
         center.setProperty("card", True)
@@ -434,14 +430,9 @@ class ProjectWindow(QMainWindow):
         prow = QHBoxLayout()
         self.analyze_title = make_label("", role="sectionTitle")
         prow.addWidget(self.analyze_title, 1)
-        self.cleaned_btn = make_button("Cleaned", variant="ghost", size="small")
-        self.original_btn = make_button("Original", variant="ghost", size="small")
-        self.cleaned_btn.setToolTip("Rectified photo with margin — used for analysis and guides.")
-        self.original_btn.setToolTip("Full original photo with rotation/flip applied.")
-        for b in (self.cleaned_btn, self.original_btn):
-            b.setCheckable(True)
-            b.setProperty("role", "modeToggle")
-            prow.addWidget(b)
+        self.show_original_check = QCheckBox("Original photo")
+        self.show_original_check.setToolTip("Show the full original photo instead of the rectified preview.")
+        prow.addWidget(self.show_original_check)
         self.analyze_zoom = ZoomControls()
         prow.addWidget(self.analyze_zoom)
         cl.addLayout(prow)
@@ -560,8 +551,7 @@ class ProjectWindow(QMainWindow):
         rl.addWidget(self.outline_info)
         self.outline_measure_label = make_label("", role="infoText", wrap=True)
         rl.addWidget(self.outline_measure_label)
-        rl.addWidget(make_label("Selected point", role="cardTitle"))
-        self.outline_point_title = make_label("Click a point on the outline.", role="tiny")
+        self.outline_point_title = make_label("Click a point on the outline.", role="cardTitle")
         rl.addWidget(self.outline_point_title)
         pg = QGridLayout()
         pg.setHorizontalSpacing(6)
@@ -575,16 +565,8 @@ class ProjectWindow(QMainWindow):
         rl.addLayout(pg)
         self.outline_selected_edges = make_label("", role="tiny", wrap=True)
         rl.addWidget(self.outline_selected_edges)
-        self.outline_edges_label = make_label("", role="tiny", wrap=True)
-        self.outline_edges_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        rl.addWidget(self.outline_edges_label)
         rl.addWidget(make_separator())
         rl.addWidget(make_label("Board size", role="cardTitle"))
-        self.board_size_note = make_label(
-            "Real board size in mm — applying sets the outline extents to these X/Y sizes and re-runs photo analysis.",
-            role="tiny", wrap=True,
-        )
-        rl.addWidget(self.board_size_note)
         dg = QGridLayout()
         dg.setHorizontalSpacing(6)
         dg.setVerticalSpacing(3)
@@ -596,26 +578,25 @@ class ProjectWindow(QMainWindow):
         for i, (lab, ed) in enumerate((("Board width (X)", self.width_edit), ("Board depth (Y)", self.depth_edit))):
             dg.addWidget(make_label(lab + " mm", role="tiny"), (i // 2) * 2, i % 2)
             dg.addWidget(ed, (i // 2) * 2 + 1, i % 2)
+        dg.addWidget(make_label("PCB thickness mm", role="tiny"), 2, 0)
+        dg.addWidget(self.thickness_edit, 3, 0)
+        self.fr4_btn = make_button("1.6 mm", variant="outline", size="small", tooltip="Use standard 1.6 mm FR4 thickness.")
+        dg.addWidget(self.fr4_btn, 3, 1)
         rl.addLayout(dg)
         drow = QHBoxLayout()
-        self.apply_dims_btn = make_button("Apply board size", variant="outline", size="small")
+        self.apply_dims_btn = make_button(
+            "Apply board size", variant="outline", size="small",
+            tooltip="Set the board outline to these X/Y mm dimensions and re-run analysis.",
+        )
         drow.addWidget(self.apply_dims_btn)
         drow.addStretch(1)
         rl.addLayout(drow)
-        rl.addWidget(make_separator())
-        rl.addWidget(make_label("PCB thickness", role="cardTitle"))
-        trow = QHBoxLayout()
-        trow.addWidget(self.thickness_edit, 1)
-        trow.addWidget(make_label("mm", role="tiny"))
-        self.fr4_btn = make_button("Use 1.6 mm", variant="outline", size="small")
-        trow.addWidget(self.fr4_btn)
-        rl.addLayout(trow)
         rl.addWidget(make_separator())
         rl.addWidget(make_label("Enclosure height (optional)", role="cardTitle"))
         eg = QGridLayout()
         eg.setHorizontalSpacing(6)
         eg.setVerticalSpacing(3)
-        eg.addWidget(make_label("Enclosure height (Z) mm", role="tiny"), 0, 0)
+        eg.addWidget(make_label("Height mm", role="tiny"), 0, 0)
         eg.addWidget(make_label("Board top Z mm", role="tiny"), 0, 1)
         eg.addWidget(self.height_edit, 1, 0)
         eg.addWidget(self.base_z_edit, 1, 1)
@@ -691,7 +672,7 @@ class ProjectWindow(QMainWindow):
         list_head.addWidget(self.parts_list_summary)
         pl.addLayout(list_head)
         self.parts_list_hint = make_label(
-            "Select a box or row. Ctrl/⌘-click rows, then Join to make them one part.", role="tiny", wrap=True
+            "Ctrl/⌘-click to multi-select · Join merges · Split separates.", role="tiny", wrap=True
         )
         pl.addWidget(self.parts_list_hint)
         self.parts_list = QListWidget()
@@ -742,7 +723,7 @@ class ProjectWindow(QMainWindow):
             vgrid.addWidget(btn, i // 3, i % 3)
         vbox.addLayout(vgrid)
         self.parts_views_hint = make_label(
-            "Check a view to place this part there. Side views add an enclosure opening.", role="tiny", wrap=True
+            "Check a view to add/remove this part there.", role="tiny", wrap=True
         )
         vbox.addWidget(self.parts_views_hint)
         pl.addWidget(self.parts_views_box)
@@ -760,7 +741,7 @@ class ProjectWindow(QMainWindow):
         hole_head.addWidget(self.holes_list_summary)
         hl.addLayout(hole_head)
         self.holes_list_hint = make_label(
-            "Solid rings are holes; dashed rings are candidates — click one to add it.", role="tiny", wrap=True
+            "Click a dashed ring on the photo to add a hole.", role="tiny", wrap=True
         )
         hl.addWidget(self.holes_list_hint)
         self.holes_list = QListWidget()
@@ -887,9 +868,11 @@ class ProjectWindow(QMainWindow):
         self.export_summary = make_label("", role="tiny", wrap=True)
         rl.addWidget(self.export_summary)
         rl.addWidget(make_separator())
-        self.export_primary_btn = make_button("Export CAD files…", variant="primary", size="big")
+        self.export_primary_btn = make_button(
+            "Export CAD files…", variant="primary", size="big",
+            tooltip="Exports SVG, DXF, STL, 3MF, GLB, OBJ and JSON (all in mm).",
+        )
         rl.addWidget(self.export_primary_btn)
-        rl.addWidget(make_label("SVG, DXF, STL, 3MF, GLB, OBJ, JSON · mm", role="tiny", wrap=True))
         self.export_status = make_label("", role="tiny", wrap=True)
         self.export_status.hide()
         rl.addWidget(self.export_status)
@@ -916,14 +899,13 @@ class ProjectWindow(QMainWindow):
         self.photos_rotate_combo.currentIndexChanged.connect(self._on_photo_orientation_changed)
         self.photos_flip_check.toggled.connect(self._on_photo_orientation_changed)
         self.analyze_list.currentRowChanged.connect(self._on_analyze_item)
-        self.analyze_remove_btn.clicked.connect(self.remove_selected_analyze_photo)
-        self.role_combo.currentIndexChanged.connect(lambda _i: None)
-        self.apply_role_btn.clicked.connect(self.apply_role_transform)
+        self.role_combo.currentIndexChanged.connect(lambda _i: self.apply_role_transform())
+        self.rotate_combo.currentIndexChanged.connect(lambda _i: self.apply_role_transform())
+        self.flip_check.toggled.connect(lambda _c: self.apply_role_transform())
         self.run_llm_btn.clicked.connect(self._on_run_llm_clicked)
         self.import_hints_btn.clicked.connect(self.choose_hints_file)
         self.analysis_cancel_btn.clicked.connect(self.cancel_analysis)
-        self.cleaned_btn.clicked.connect(lambda: self.set_preview_mode(cleaned=True))
-        self.original_btn.clicked.connect(lambda: self.set_preview_mode(cleaned=False))
+        self.show_original_check.toggled.connect(lambda checked: self.set_preview_mode(cleaned=not checked))
         self.analyze_preview.guide_committed.connect(self._on_guide_committed)
         self.analyze_preview.guide_cancelled.connect(self._on_guide_cancelled)
         self.analyze_preview.view_changed.connect(self.analyze_zoom.set_zoom)
@@ -1021,6 +1003,21 @@ class ProjectWindow(QMainWindow):
     # ------------------------------------------------------------ helpers --
     def _set_status(self, text: str) -> None:
         self.status_label.setText(text)
+        self._status_is_guidance = False
+        if text:
+            self._status_timer.start()
+        else:
+            self._status_timer.stop()
+
+    def _expire_status(self) -> None:
+        if self._busy:
+            return
+        if self.step != 4 and self._guidance_text_cache:
+            self.status_label.setText(self._guidance_text_cache)
+            self._status_is_guidance = True
+        else:
+            self.status_label.setText("")
+            self._status_is_guidance = False
 
     # ------------------------------------------------------------ history --
     def _capture_state(self) -> str:
@@ -1245,16 +1242,19 @@ class ProjectWindow(QMainWindow):
         return out
 
     def _refresh_guidance(self) -> None:
-        # Guidance is shown in one place: the bottom strip on steps 1-4.  On
-        # Export (step 5): the panel checklist already includes the
-        # same messages, so hide the strip to avoid duplicating them.
+        # Guidance and action feedback share one bottom status bar on steps 1-4.
+        # On Export (step 5) the panel checklist already includes the guidance.
         notes = self.project.guidance or []
         lines = []
         for g in notes[:3]:
             sev = {"warn": "⚠", "info": "•"}.get(str(g.get("severity")), "•")
             lines.append(f"{sev} {g.get('message', '')}")
-        self.guidance_label.setText("\n".join(lines))
-        self.guidance_label.setVisible(self.step != 4 and bool(lines))
+        self._guidance_text_cache = "\n".join(lines)
+        if self.step == 4 or self._busy:
+            return
+        if not self.status_label.text() or self._status_is_guidance:
+            self.status_label.setText(self._guidance_text_cache)
+            self._status_is_guidance = True
 
     def _refresh_step_header(self) -> None:
         for i, btn in enumerate(self.step_buttons):
@@ -1285,10 +1285,10 @@ class ProjectWindow(QMainWindow):
         changed = step != self.step
         self.step = step
         self.stack.setCurrentIndex(step)
+        if changed:
+            self._set_status("")
         self._refresh_step_header()
         self._refresh_guidance()
-        if changed:
-            self.status_label.setText("")
         if step == 0:
             self._refresh_photos_page()
         elif step == 1:
@@ -1699,7 +1699,7 @@ class ProjectWindow(QMainWindow):
             self.analysis_progress_title.setText(title or "Working…")
             self.analysis_progress_label.setText(message or "Working…")
             self.analysis_panel.show()
-            self.status_label.setText("")
+            self._set_status("")
             self._spinner_timer.start()
             self._tick_spinner()
         else:
@@ -1709,8 +1709,8 @@ class ProjectWindow(QMainWindow):
         for w in (
             self.add_photos_btn, self.remove_photo_btn, self.photos_role_combo, self.photos_list,
             self.photos_rotate_combo, self.photos_flip_check,
-            self.analyze_list, self.analyze_remove_btn, self.role_combo, self.rotate_combo,
-            self.flip_check, self.apply_role_btn, self.run_llm_btn, self.import_hints_btn,
+            self.analyze_list, self.role_combo, self.rotate_combo,
+            self.flip_check, self.run_llm_btn, self.import_hints_btn,
             self.back_btn, self.next_btn,
         ):
             w.setEnabled(editable)
@@ -1719,13 +1719,11 @@ class ProjectWindow(QMainWindow):
         if not busy:
             self._refresh_step_header()
             self.remove_photo_btn.setEnabled(bool(self.project.views))
-            self.analyze_remove_btn.setEnabled(bool(self.project.views))
             self.run_llm_btn.setEnabled(True)
             self.import_hints_btn.setEnabled(True)
             self.role_combo.setEnabled(True)
             self.rotate_combo.setEnabled(True)
             self.flip_check.setEnabled(True)
-            self.apply_role_btn.setEnabled(True)
             self.photos_role_combo.setEnabled(bool(self._photo_selected_id))
             self.photos_rotate_combo.setEnabled(bool(self._photo_selected_id))
             self.photos_flip_check.setEnabled(bool(self._photo_selected_id))
@@ -1936,13 +1934,10 @@ class ProjectWindow(QMainWindow):
     def _refresh_analyze_page(self) -> None:
         avail = self._local_llm_available()
         if avail:
-            self.ai_hint_note.setText(
-                "Names parts and hides unrelated objects in top/bottom photos. Runs automatically during Analyze."
-            )
+            tip = "Names parts and hides unrelated objects in top/bottom photos. Runs automatically during Analyze."
         else:
-            self.ai_hint_note.setText(
-                "AI hints aren't available on this computer. Import hints from a file instead."
-            )
+            tip = "AI hints aren't available on this computer. Import hints from a file instead."
+        self.run_llm_btn.setToolTip(tip)
         with QSignalBlocker(self.analyze_list):
             self.analyze_list.clear()
             cur = self._current_view()
@@ -1955,7 +1950,6 @@ class ProjectWindow(QMainWindow):
                 self.analyze_list.addItem(item)
                 if cur is not None and v["id"] == cur["id"]:
                     self.analyze_list.setCurrentItem(item)
-        self.analyze_remove_btn.setEnabled(bool(self.project.views) and not self._busy)
         self._refresh_analyze_selection()
 
     def _on_analyze_item(self, row: int) -> None:
@@ -2008,11 +2002,8 @@ class ProjectWindow(QMainWindow):
                 path = v.get("photo")
         preview_path = path if path and Path(path).is_file() else v.get("photo")
         self.analyze_preview.set_source(preview_path)
-        with QSignalBlocker(self.cleaned_btn), QSignalBlocker(self.original_btn):
-            self.cleaned_btn.setChecked(use_clean)
-            self.original_btn.setChecked(not use_clean)
-        repolish(self.cleaned_btn)
-        repolish(self.original_btn)
+        with QSignalBlocker(self.show_original_check):
+            self.show_original_check.setChecked(not use_clean)
         with QSignalBlocker(self.role_combo), QSignalBlocker(self.rotate_combo), QSignalBlocker(self.flip_check):
             idx = self.role_combo.findData(v.get("role", "top"))
             self.role_combo.setCurrentIndex(max(0, idx))
@@ -2394,13 +2385,7 @@ class ProjectWindow(QMainWindow):
             f"Outline extents: {float(meas['width_mm']):.2f} × {float(meas['height_mm']):.2f} mm · "
             f"perimeter {float(meas['perimeter_mm']):.2f} mm"
         )
-        edges = meas.get("edges_mm") or []
-        if edges:
-            n = len(edges)
-            parts = [f"V{i + 1}→V{(i + 1) % n + 1} {float(length):.2f}" for i, length in enumerate(edges)]
-            self.outline_edges_label.setText("All edges (mm): " + " · ".join(parts))
-        else:
-            self.outline_edges_label.setText("")
+
 
     def _on_outline_add_toggled(self, checked: bool) -> None:
         st = self._outline_adapter
@@ -2790,10 +2775,6 @@ class ProjectWindow(QMainWindow):
                 for k in (row.get("member_keys") or [])
                 if ":" in str(k)
             }
-        missing_roles = [
-            role.capitalize() for role in ("top", "bottom", "front", "right", "back", "left")
-            if role not in available_roles
-        ]
         for role, btn in self.parts_view_btns.items():
             if role not in available_roles:
                 enabled = False
@@ -2824,20 +2805,8 @@ class ProjectWindow(QMainWindow):
             with QSignalBlocker(btn):
                 btn.setEnabled(enabled)
                 btn.setChecked(checked)
-                btn.setText(("✓ " if checked else "") + role.capitalize())
+                btn.setText(role.capitalize())
             btn.setToolTip(tip)
-        if hasattr(self, "parts_views_hint"):
-            if row is None and len(rows) == 1 and rows[0].get("disabled"):
-                hint = "Enable this part to change its views."
-            elif row is None:
-                hint = "Select one visible part to choose the views where it appears."
-            elif not row.get("has_plan", True):
-                hint = "Side-only part: place it on Top or Bottom to add other views."
-            else:
-                hint = "Check a view to place this part there. Side views add an enclosure opening."
-                if missing_roles:
-                    hint += f" No {'/'.join(missing_roles)} photo — add in Step 1."
-            self.parts_views_hint.setText(hint)
 
     def _update_parts_list_buttons(self) -> None:
         if not hasattr(self, "parts_join_btn"):
@@ -2861,20 +2830,6 @@ class ProjectWindow(QMainWindow):
             if self.parts_list_summary.property("tone") != tone:
                 self.parts_list_summary.setProperty("tone", tone)
                 repolish(self.parts_list_summary)
-        if hasattr(self, "parts_list_hint"):
-            if total == 0:
-                hint = "No parts yet. Use + Add part to add one, or re-run Analyze with LLM hints."
-            elif len(rows) >= 2:
-                hint = (
-                    f"{len(rows)} parts selected — click Join to make them one part."
-                    if len(active_rows) >= 2 else
-                    "Enable hidden rows to join them."
-                )
-            elif len(rows) == 1:
-                hint = "Check Shown on views below to add or remove placements; Split separates boxes into independent parts."
-            else:
-                hint = "Select a box or row. Ctrl/⌘-click rows, then Join to make them one part."
-            self.parts_list_hint.setText(hint)
         self.parts_join_btn.setText(f"Join ({len(active_rows)})" if len(active_rows) >= 2 else "Join")
         join_variant = "primary" if can_join else "outline"
         if self.parts_join_btn.property("variant") != join_variant:
@@ -2912,7 +2867,6 @@ class ProjectWindow(QMainWindow):
         if not hasattr(self, "holes_list"):
             return
         st = self._edit_adapter
-        plan_roles = {str(v.get("role")) for v in self.project.views if v.get("role") in PLAN_ROLES}
         holes = list(st.hole_draft) if st is not None and st.view.get("role") in PLAN_ROLES else []
         with QSignalBlocker(self.holes_list):
             self.holes_list.clear()
@@ -2925,14 +2879,6 @@ class ProjectWindow(QMainWindow):
                     item.setSelected(True)
         if hasattr(self, "holes_list_summary"):
             self.holes_list_summary.setText(f"{len(holes)} hole{'s' if len(holes) != 1 else ''}")
-        if hasattr(self, "holes_list_hint"):
-            if not plan_roles:
-                hint = "Add a Top or Bottom photo first to edit mounting holes."
-            elif {"top", "bottom"} <= plan_roles:
-                hint = "Holes go through the board and stay mirrored on Top and Bottom. Click a dashed ring to add a candidate."
-            else:
-                hint = "Holes are edited on this plan view. Click a dashed ring to add a candidate."
-            self.holes_list_hint.setText(hint)
 
     def _on_holes_list_selection(self) -> None:
         st = self._edit_adapter
@@ -3441,11 +3387,8 @@ class ProjectWindow(QMainWindow):
                         "Seen from top and bottom" if group.get("seen_from_both_sides")
                         else f"Shown on {len(group.get('member_keys') or [])} views"
                     )
-                self.f_meta.setText(
-                    f"ID {f.get('id')}"
-                    + (" · Overhangs board edge" if outside else "")
-                    + (("\n" + "\n".join(extra)) if extra else "")
-                )
+                meta_lines = (["Overhangs board edge"] if outside else []) + extra
+                self.f_meta.setText("\n".join(meta_lines))
             else:
                 for ed in (self.f_label, self.f_x, self.f_y, self.f_w, self.f_h, self.f_height):
                     with QSignalBlocker(ed):
@@ -3631,19 +3574,18 @@ class ProjectWindow(QMainWindow):
         side_cal = [v for v in self.project.views if v.get("role") in ("front", "back", "left", "right") and (v.get("side_analysis") or {}).get("status") == "ok"]
         n_measured = sum(1 for p in parts if p.get("height_source") == "side_view")
         checks = [
-            ("✓" if top is not None else "!") + f" Top outline: {len(top.get('outline_mm') or []) if top else 0} points",
-            ("✓" if both and fused else "•") + (" Bottom outline: shared with Top" if both and fused else (" Add a Bottom photo" if top is not None else " Add a Top photo")),
-            ("✓" if self.project.top_connectors() else "!") + f" Top connectors: {len(self.project.top_connectors())} (all sides: {len(conns)})",
-            ("✓" if parts else "!") + f" Parts: {n_top_parts} top / {n_bot_parts} bottom",
-            "•" + f" Holes: {top_holes}",
+            ("✓" if top is not None else "!") + " Top view outline",
+            ("✓" if both and fused else "•") + (" Bottom view: shared outline" if both else " No Bottom photo"),
+            ("✓" if self.project.top_connectors() else "!") + f" Connectors: {len(conns)}",
+            ("✓" if parts else "!") + f" Parts: {n_top_parts + n_bot_parts} ({n_top_parts} top / {n_bot_parts} bottom)",
+            ("✓" if top_holes else "•") + f" Mounting holes: {top_holes}",
             ("✓" if {"front", "right"} <= roles_have else "•") + f" Side views: {', '.join(sorted(roles_have & {'front', 'right', 'left', 'back'})) or 'none'}",
-            ("✓" if side_cal else "•") + f" Connector heights: {n_measured} measured" + (f" from {len(side_cal)} side view{'s' if len(side_cal) != 1 else ''}" if side_cal else ""),
+            ("✓" if side_cal else "•") + f" Heights from side views: {n_measured} parts measured",
         ]
         self.export_checks.setText("\n".join(checks))
-        n_views = len(self.project.views)
         self.export_summary.setText(
             f"Board {self.project.width_mm:g} × {self.project.depth_mm:g} mm · PCB {self.project.board_thickness_mm:g} mm\n"
-            f"Enclosure height {self.project.height_mm:g} mm · {n_views} photo{'s' if n_views != 1 else ''}"
+            f"Enclosure height {self.project.height_mm:g} mm"
         )
         self._refresh_3d()
         self._refresh_export_2d()
@@ -3740,7 +3682,7 @@ class ProjectWindow(QMainWindow):
         )
         self.export_status.setToolTip(str(out_dir))
         self.export_status.show()
-        self.status_label.setText("")
+        self._set_status("")
         self.open_export_btn.show()
         self._refresh_export_page()
         return files
