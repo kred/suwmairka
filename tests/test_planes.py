@@ -72,6 +72,16 @@ def test_parse_part_hints_salvages_truncated_looping_output_and_clips_boxes() ->
     assert parse_part_hints("not json", 55, 18) == []
 
 
+def test_parse_part_hints_keeps_bounded_height_mm() -> None:
+    raw = (
+        '[{"label":"USB-A","kind":"connector","bbox":[500,0,900,300],"height_mm":12.5},'
+        '{"label":"IC","kind":"ic","bbox":[100,200,300,400],"height_mm":999}]'
+    )
+    hints = parse_part_hints(raw, 55.0, 18.0)
+    assert hints[0]["height_mm"] == 12.5
+    assert "height_mm" not in hints[1]
+
+
 def test_committed_local_vlm_part_hint_artifacts_are_valid() -> None:
     back = json.loads((ROOT / "fixtures" / "hints" / "plane_hints_back.json").read_text())
     front = json.loads((ROOT / "fixtures" / "hints" / "plane_hints_front.json").read_text())

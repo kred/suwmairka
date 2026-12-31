@@ -56,31 +56,50 @@ def hint_key(text: str) -> str:
     return cleaned
 
 
-def plan_ocr_tiles(width: int, height: int, layout: str = "wide") -> list[dict[str, Any]]:
-    """Plan overlapping horizontal OCR tiles over a rectified board image.
+def auto_ocr_layouts(width: int, height: int) -> list[str]:
+    """Pick two independent tile layouts from the board's aspect ratio."""
+    width = int(width); height = int(height)
+    if width <= 0 or height <= 0:
+        raise ValueError("image dimensions must be positive")
+    return ["tall", "wide"] if height > width * 1.15 else ["wide", "narrow"]
 
-    ``wide`` uses three broad tiles; ``narrow`` uses four narrower tiles.  Each
-    layout covers the whole width.  Running both and intersecting label sets
-    lets Python reject single-layout misreads/hallucinations while retaining a
-    high-recall union as *unconfirmed* candidates.
+
+def plan_ocr_tiles(width: int, height: int, layout: str = "wide") -> list[dict[str, Any]]:
+    """Plan overlapping OCR tiles over a rectified board image.
+
+    ``wide`` uses three broad vertical slices; ``narrow`` uses four narrower
+    slices.  ``tall`` switches axes for portrait/square boards and stacks three
+    horizontal slices down the image.  Every layout covers the whole board.
+    Running two layouts and intersecting label sets lets Python reject
+    single-layout misreads/hallucinations while retaining a high-recall union
+    as *unconfirmed* candidates.
     """
     width = int(width); height = int(height)
     if width <= 0 or height <= 0:
         raise ValueError("image dimensions must be positive")
-    if layout == "wide":
-        tile_w = max(32, int(round(width * 560 / 1320)))
-        starts = [0, int(round(width * 360 / 1320)), width - tile_w]
-    elif layout == "narrow":
-        tile_w = max(32, int(round(width * 460 / 1320)))
-        starts = [0, int(round(width * 300 / 1320)), int(round(width * 600 / 1320)), width - tile_w]
-    else:
-        raise ValueError("layout must be 'wide' or 'narrow'")
-    tile_w = min(width, tile_w)
-    uniq_starts = sorted({max(0, min(width - tile_w, s)) for s in starts})
-    return [
-        {"layout": layout, "index": i, "box": [s, 0, s + tile_w, height]}
-        for i, s in enumerate(uniq_starts)
-    ]
+    if layout in ("wide", "narrow"):
+        if layout == "wide":
+            tile_w = max(32, int(round(width * 560 / 1320)))
+            starts = [0, int(round(width * 360 / 1320)), width - tile_w]
+        else:
+            tile_w = max(32, int(round(width * 460 / 1320)))
+            starts = [0, int(round(width * 300 / 1320)), int(round(width * 600 / 1320)), width - tile_w]
+        tile_w = min(width, tile_w)
+        uniq_starts = sorted({max(0, min(width - tile_w, s)) for s in starts})
+        return [
+            {"layout": layout, "index": i, "box": [s, 0, s + tile_w, height]}
+            for i, s in enumerate(uniq_starts)
+        ]
+    if layout == "tall":
+        tile_h = max(32, int(round(height * 560 / 1320)))
+        starts = [0, int(round(height * 360 / 1320)), height - tile_h]
+        tile_h = min(height, tile_h)
+        uniq_starts = sorted({max(0, min(height - tile_h, s)) for s in starts})
+        return [
+            {"layout": layout, "index": i, "box": [0, s, width, s + tile_h]}
+            for i, s in enumerate(uniq_starts)
+        ]
+    raise ValueError("layout must be 'wide', 'narrow' or 'tall'")
 
 
 def prepare_ocr_tile(

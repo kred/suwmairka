@@ -495,6 +495,108 @@ def test_project_json_is_portable_and_saved_atomically(tmp_path: Path) -> None:
     assert Path(reloaded.view("V1")["plane_image"]).is_file()
 
 
+def test_apply_llm_hints_preserves_connector_height_and_marks_vlm_outline_seed(tmp_path: Path) -> None:
+    proj = _top_project(tmp_path)
+    top = proj.top_view()
+    assert top is not None
+    # VLM outline seeding is only allowed when deterministic view quality is low.
+    top["metrics"] = {**top.get("metrics", {}), "view_quality": {"overall": 0.2}}
+    proj.save()
+    f = top["features"][0]
+    x0, y0 = f["x_mm"], f["y_mm"]
+    x1, y1 = x0 + f["w_mm"], y0 + f["h_mm"]
+    local_w, local_h = plane_dims("top", proj.width_mm, proj.depth_mm, proj.height_mm)
+    ox, oy, sw, sh = proj._llm_frame_mm(top, local_w, local_h)
+    hint = {
+        "views": {
+            Path(top["photo"]).name: {
+                "role": "top", "frame": "plane",
+                "outline_bbox_norm": [250, 250, 750, 750],
+                "connectors": [{
+                    "label": "USB-A",
+                    "kind": "connector",
+                    "bbox_norm": [
+                        (x0 - ox) / sw * 1000, (y0 - oy) / sh * 1000,
+                        (x1 - ox) / sw * 1000, (y1 - oy) / sh * 1000,
+                    ],
+                    "height_mm": 11.5,
+                    "confidence": 0.9,
+                }],
+            }
+        }
+    }
+    applied = proj.apply_llm_hints(hint)
+    top = proj.top_view()
+    assert top is not None
+    renamed = [p for p in top["features"] if p["label"] == "USB-A"]
+    assert renamed and math.isclose(float(renamed[0]["height_mm"]), 11.5)
+    assert applied.get("outline_bbox_used", 0) >= 1
+    assert top["outline_source"] == "vlm_assisted"
+
+
+def test_apply_part_hints_merges_and_keeps_manual_parts(tmp_path: Path) -> None:
+    proj = _top_project(tmp_path)
+    top = proj.top_view()
+    assert top is not None
+    feats = top["features"]
+    assert len(feats) >= 2
+    manual = feats[1]
+    proj.update_features(top["id"], [
+        dict(feats[0]),
+        {**manual, "label": "Keep me", "source": "manual", "confirmed": True},
+    ])
+    t = proj.top_view()["features"][0]
+    hint = {
+        "schema": "suwmairka.part_hints.v1",
+        "views": {
+            top["name"]: {
+                "hints": [{
+                    "label": "USB-A",
+                    "kind": "connector",
+                    "bbox_mm": [t["x_mm"], t["y_mm"], t["x_mm"] + t["w_mm"], t["y_mm"] + t["h_mm"]],
+                    "height_mm": 12.0,
+                    "confidence": 0.9,
+                }]
+            }
+        },
+    }
+    applied = proj.apply_part_hints(hint)
+    assert applied["views"] == 1 and applied["features"] >= 1
+    top = proj.top_view()
+    assert any(f["label"] == "USB-A" and f["source"] == "vlm+cv" and f["confirmed"] is False for f in top["features"])
+    kept = [f for f in top["features"] if f["label"] == "Keep me"]
+    assert kept and kept[0]["confirmed"] is True
+    # Manual feature stays even when a contradictory hint targets its box.
+    assert proj.top_view()["features"] == top["features"]
+
+
+def test_silkscreen_designator_cross_reference_annotates_nearest_part_once(tmp_path: Path) -> None:
+    proj = PlaneProject(tmp_path / "p", width_mm=55.0, depth_mm=18.0, height_mm=12.0)
+    top_img = tmp_path / "top.png"
+    Image.new("RGB", (400, 260), (230, 230, 225)).save(top_img)
+    top = proj.add_photo(top_img, role="top")
+    proj.views[0].update({
+        "processed": True,
+        "outline_mm": [[0.0, 0.0], [55.0, 0.0], [55.0, 18.0], [0.0, 18.0]],
+        "plane_image": str(top_img),
+        "image_px": [400, 260],
+        "method": "calibrated_plan",
+        "status": "ok",
+    })
+    proj.views[0]["features"] = proj._retag_features(proj.views[0], [
+        {"id": "C1", "kind": "connector", "label": "USB-A", "x_mm": 29.0, "y_mm": 0.0, "w_mm": 14.0, "h_mm": 6.0, "height_mm": 12.0, "source": "cv", "confirmed": False},
+    ])
+    (proj.dir / "hints.json").write_text(json.dumps({"labels": ["J3"]}))
+    (proj.dir / "guided_hints_details.json").write_text(json.dumps({
+        "views": [{"name": "view_1", "targeted_refinement": {"boxes_normalized_0_1000": {"J3": [600, 100, 700, 220]}}}]
+    }))
+    assert proj.apply_silkscreen_cross_reference() == 1
+    feat = proj.view("V1")["features"][0]
+    assert feat["label"] == "USB-A (J3)" and feat["designator"] == "J3"
+    # Second pass must not annotate the same part again.
+    assert proj.apply_silkscreen_cross_reference() == 0
+
+
 def test_apply_llm_hints_ignores_empty_views_and_preserves_manual_features(tmp_path: Path) -> None:
     proj = PlaneProject(tmp_path / "p", width_mm=55, depth_mm=18, height_mm=12)
     _side_image(tmp_path / "front.png")

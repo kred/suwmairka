@@ -304,6 +304,7 @@ def detect_board_polygon(
     partner_align: str = "auto",
     alignment_bonus: dict[str, float] | None = None,
     component_boxes_mm: Sequence[dict[str, Any]] | None = None,
+    seed_bbox_mm: Sequence[float] | None = None,
 ) -> dict[str, Any] | None:
     """Trace a detailed (concave-capable) PCB outer polygon in the envelope.
 
@@ -314,7 +315,10 @@ def detect_board_polygon(
     view and the masks are fused before tracing, filling occlusions that only
     appear on one side while preserving cut-outs that are absent on both sides.
     Detected component boxes (already mapped into the primary view) are used to
-    report which connectors sit in traced edge cut-outs.
+    report which connectors sit in traced edge cut-outs.  A coarse
+    ``seed_bbox_mm`` hint (from a validated VLM outline bbox) only restricts
+    which green solder-mask pixels are eligible; the polygon itself is still
+    traced deterministically from the photo mask.
 
     The result is clipped to ``[0, width_mm] x [0, height_mm]`` and keeps the
     deterministic mm frame used by calibration, holes and exports.
@@ -456,6 +460,27 @@ def detect_board_polygon(
                         "removed_cutout_mm2": round(newly / max(1e-9, scale_x * scale_y), 3),
                     })
             mask = work
+    seed_used = False
+    if seed_bbox_mm is not None and len(seed_bbox_mm) == 4:
+        try:
+            sx0, sx1 = sorted((float(seed_bbox_mm[0]), float(seed_bbox_mm[2])))
+            sy0, sy1 = sorted((float(seed_bbox_mm[1]), float(seed_bbox_mm[3])))
+        except (TypeError, ValueError):
+            sx0 = sy0 = sx1 = sy1 = 0.0
+        if all(math.isfinite(v) for v in (sx0, sy0, sx1, sy1)) and sx1 > sx0 and sy1 > sy0:
+            expand = max(2.0, 0.05 * max(width_mm, height_mm))
+            px0 = max(0, min(W - 1, int(round((sx0 - expand) * scale_x))))
+            py0 = max(0, min(H - 1, int(round((sy0 - expand) * scale_y))))
+            px1 = max(px0 + 1, min(W, int(round((sx1 + expand) * scale_x))))
+            py1 = max(py0 + 1, min(H, int(round((sy1 + expand) * scale_y))))
+            seed_mask = np.zeros((H, W), dtype=np.uint8)
+            seed_mask[py0:py1, px0:px1] = 255
+            before_area = float((mask > 0).sum())
+            seeded = cv2.bitwise_and(mask, seed_mask)
+            seeded_area = float((seeded > 0).sum())
+            if seeded_area >= max(0.12 * W * H, 0.25 * before_area):
+                mask = seeded
+                seed_used = True
     eff_close_mm = min(float(close_mm), 1.05) if fused else float(close_mm)
     k_close = max(3, int(round(eff_close_mm * 2.0 * ppm)) | 1)
     k_open = max(3, int(round(0.3 * 2.0 * ppm)) | 1)
@@ -560,6 +585,7 @@ def detect_board_polygon(
         "is_rectangular": is_rectangular,
         "fused": fused,
         "partner_alignment": alignment,
+        "seed_bbox_used": seed_used,
         "cutout_components": cutout_boxes,
         "component_fill": component_diag["filled"],
         "cutout_snap": component_diag["snapped"],

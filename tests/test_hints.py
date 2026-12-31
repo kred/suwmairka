@@ -6,6 +6,7 @@ from pathlib import Path
 from suwmairka.hints import (
     FORBIDDEN_GEOMETRY_KEYS,
     HintResult,
+    auto_ocr_layouts,
     build_hint_artifact,
     hint_key,
     parse_label_hints,
@@ -97,6 +98,45 @@ def test_plan_ocr_tiles_covers_width_for_both_layouts() -> None:
         assert all(t["box"][1] == 0 and t["box"][3] == 432 for t in tiles)
     with __import__("pytest").raises(ValueError):
         plan_ocr_tiles(100, 100, "diagonal")
+
+
+def test_plan_ocr_tiles_tall_layout_and_aspect_selection() -> None:
+    tall = plan_ocr_tiles(400, 800, "tall")
+    assert len(tall) == 3
+    assert all(t["box"][0] == 0 and t["box"][2] == 400 for t in tall)
+    assert tall[0]["box"][1] == 0 and tall[-1]["box"][3] == 800
+    assert all(t["box"][3] - t["box"][1] == round(800 * 560 / 1320) for t in tall)
+    assert auto_ocr_layouts(400, 800) == ["tall", "wide"]
+    assert auto_ocr_layouts(1320, 432) == ["wide", "narrow"]
+
+
+def test_guided_hints_masks_connector_boxes_before_tiling() -> None:
+    import numpy as np
+
+    mod = _guided_script_module()
+    hints = {
+        "views": {
+            "board.jpg": {
+                "connectors": [
+                    {"label": "USB-A", "bbox_norm": [200, 100, 500, 400]},
+                ]
+            }
+        }
+    }
+    boxes = mod._connector_boxes_for_view(hints, {"name": "view_1", "image_path": "/tmp/board.jpg"})
+    assert boxes == [[200.0, 100.0, 500.0, 400.0]]
+    assert mod._connector_boxes_for_view(hints, {"name": "view_2", "image_path": "/tmp/other.jpg"}) == []
+    img = np.full((100, 100, 3), (30, 120, 65), dtype=np.uint8)
+    img[10:40, 20:50] = (190, 190, 195)
+    blanked = mod._blank_exclude_boxes(img, boxes)
+    assert np.array_equal(blanked[15:35, 25:45], np.broadcast_to(np.array([30, 120, 65], dtype=np.uint8), (20, 20, 3)))
+    assert np.array_equal(blanked[60:90, 60:90], img[60:90, 60:90])
+    view = {"raw": img, "enhanced": img}
+    tile = mod._tile_image(view, [0, 0, 100, 100], "standard", exclude_boxes=boxes)
+    assert tile.size[0] == 1100
+    arr = np.asarray(tile)
+    # Masked connector area no longer contains bright silver pixels.
+    assert float(arr[200:300, 300:500].mean()) < 100.0
 
 
 def test_prepare_ocr_tile_upscales_and_preserves_aspect() -> None:

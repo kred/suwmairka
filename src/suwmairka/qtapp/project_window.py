@@ -398,6 +398,10 @@ class ProjectWindow(QMainWindow):
         self.llm_include_side_check = QCheckBox("Also analyze side views")
         self.llm_include_side_check.setToolTip("Off by default; side views add time and usually add little.")
         ll.addWidget(self.llm_include_side_check)
+        self.llm_parts_check = QCheckBox("Label parts with AI")
+        self.llm_parts_check.setChecked(True)
+        self.llm_parts_check.setToolTip("Adds local-AI part labels/boxes as unconfirmed hints on top/bottom planes.")
+        ll.addWidget(self.llm_parts_check)
         lay.addWidget(left)
         center = QFrame()
         center.setProperty("card", True)
@@ -1666,6 +1670,7 @@ class ProjectWindow(QMainWindow):
             run_llm=do_llm,
             llm_only=llm_only,
             include_side=include_side,
+            label_parts=bool(self.llm_parts_check.isChecked()),
             llm_script=str(self._llm_script) if avail else "",
             llm_py=str(self._llm_py) if avail else "",
             llm_root=str(self._llm_root) if avail else "",
@@ -1711,6 +1716,7 @@ class ProjectWindow(QMainWindow):
             self.photos_rotate_combo, self.photos_flip_check,
             self.analyze_list, self.role_combo, self.rotate_combo,
             self.flip_check, self.run_llm_btn, self.import_hints_btn,
+            self.llm_include_side_check, self.llm_parts_check,
             self.back_btn, self.next_btn,
         ):
             w.setEnabled(editable)
@@ -1863,6 +1869,13 @@ class ProjectWindow(QMainWindow):
             entry: dict[str, Any] = {"path": v.get("llm_input") or v.get("photo")}
             if v.get("llm_input") and v.get("llm_content_norm"):
                 entry["content_norm"] = v["llm_content_norm"]
+            origin = v.get("llm_origin_mm") or []
+            size = v.get("llm_size_mm") or []
+            if len(origin) == 2 and len(size) == 2:
+                try:
+                    entry["frame_mm"] = [float(origin[0]), float(origin[1]), float(size[0]), float(size[1])]
+                except (TypeError, ValueError):
+                    pass
             manifest["views"][v["name"]] = entry
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         out_json = self.project.dir / "llm_view_hints.json"
@@ -1891,6 +1904,11 @@ class ProjectWindow(QMainWindow):
                 msg = f"AI hints could not be applied: {exc}"
                 self._set_status(msg)
                 return msg
+            parts = self._run_local_parts(selected, env)
+            if parts:
+                applied = dict(applied or {})
+                applied["parts"] = int(parts.get("features", 0))
+                applied["parts_added"] = int(parts.get("added", 0))
             self.last_llm_applied = applied
             self.project.compute_guidance()
             self.project.save()
@@ -1903,6 +1921,44 @@ class ProjectWindow(QMainWindow):
                 )
             return applied
         return str(out_json)
+
+    def _run_local_parts(self, selected: list[dict[str, Any]], env: dict[str, str]) -> dict[str, Any] | None:
+        if not bool(self.llm_parts_check.isChecked()):
+            return None
+        script = Path(self._llm_script).with_name("detect_planes_llm.py")
+        if not script.is_file():
+            return None
+        plan_views = [
+            v for v in selected
+            if v.get("role") in ("top", "bottom") and v.get("plane_image") and Path(str(v["plane_image"])).is_file()
+        ]
+        if not plan_views:
+            return None
+        manifest: dict[str, Any] = {"views": {}}
+        for v in plan_views:
+            local_w, local_h = plane_dims(v["role"], self.project.width_mm, self.project.depth_mm, self.project.height_mm)
+            manifest["views"][v["name"]] = {
+                "path": str(v["plane_image"]),
+                "width_mm": float(local_w),
+                "height_mm": float(local_h),
+            }
+        manifest_path = self.project.dir / "llm_parts_manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        out_json = self.project.dir / "llm_part_hints.json"
+        try:
+            proc = subprocess.run(
+                [str(self._llm_py), str(script), "--manifest", str(manifest_path), "--out", str(out_json)],
+                cwd=str(self._llm_root), env=env, capture_output=True, text=True, timeout=300,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0 or not out_json.is_file():
+            return None
+        try:
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            return self.project.apply_part_hints(data)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            return None
 
     def choose_hints_file(self) -> None:
         if self._busy:

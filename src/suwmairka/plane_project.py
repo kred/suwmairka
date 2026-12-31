@@ -53,7 +53,7 @@ from .models import Measurement
 from .mesh3d import build_project_meshes, export_3mf, export_glb, export_stl
 from .outline import BoardDetectionError, detect_board_quad
 from .pipeline import load_image_rgb, reconstruct
-from .planes import KIND_COLORS, OVERHANG_LIMIT_MM, detect_planes, merge_plane_hints, validate_plane_layout
+from .planes import ALLOWED_KINDS, KIND_COLORS, OVERHANG_LIMIT_MM, detect_planes, merge_plane_hints, validate_plane_layout
 from .shape import (
     PLAN_TRANSFORMS,
     _align_partner_mask,
@@ -1571,6 +1571,11 @@ class PlaneProject:
                 "aspect": round(float(chosen["profile"]["aspect"]), 2),
                 "mode": "content_wall_match" if score > 0 else "aspect_fallback",
             }
+            v["metrics"] = {
+                **(v.get("metrics") or {}),
+                "side_role_score": round(float(score), 3),
+                "side_role_mode": report[v["id"]]["mode"],
+            }
         return report
 
     def process_all(self, *, force: bool = False) -> None:
@@ -1629,6 +1634,42 @@ class PlaneProject:
                 ppm = tuple(float(x) for x in (board.get("rectified_px_per_mm") or [20.0, 20.0]))
                 quality = _view_outline_quality(plane_img, outline, features, local_w, local_h)
                 padded = _write_padded_plane_photo(plan_img, np.asarray(quad, dtype=np.float64), w_dim, h_dim, ppm, out_dir)
+                outline_source = "auto"
+                outline_concave = (report.get("image_processing") or {}).get("shape", {}).get("concave_count")
+                outline_area_ratio = board.get("outline_area_ratio")
+                outline_kind = board.get("outline_kind")
+                if float(quality.get("overall", 0.0)) < 0.4:
+                    seed_bbox = self._outline_bbox_seed_mm(v, local_w, local_h, padded)
+                    if seed_bbox is not None:
+                        try:
+                            seed_rgb = np.asarray(Image.open(plane_img).convert("RGB"), dtype=np.uint8)
+                            comp_boxes = [
+                                {
+                                    "id": f.get("id"), "label": f.get("label"), "kind": f.get("kind"),
+                                    "x0": f["x_mm"], "y0": f["y_mm"],
+                                    "x1": f["x_mm"] + f["w_mm"], "y1": f["y_mm"] + f["h_mm"],
+                                }
+                                for f in features
+                            ]
+                            seeded = detect_board_polygon(
+                                seed_rgb, local_w, local_h, ppm[0], ppm[1],
+                                component_boxes_mm=comp_boxes, seed_bbox_mm=seed_bbox,
+                            )
+                        except Exception:
+                            seeded = None
+                        if seeded and seeded.get("seed_bbox_used"):
+                            poly = normalize_polygon_mm(seeded["polygon_mm"], local_w, local_h, margin_mm=OUTLINE_EDIT_MARGIN_MM)
+                            if len(poly) >= 3 and polygon_is_simple(poly):
+                                outline = poly
+                                outline_source = "vlm_assisted"
+                                v["_vlm_seed_used"] = True
+                                outline_concave = seeded.get("concave_count", outline_concave)
+                                outline_area_ratio = seeded.get("area_ratio", outline_area_ratio)
+                                outline_kind = "polygon"
+                                quality = {
+                                    **_view_outline_quality(plane_img, outline, features, local_w, local_h),
+                                    "vlm_seed": True,
+                                }
                 v.update(
                     {
                         "processed": True,
@@ -1643,14 +1684,14 @@ class PlaneProject:
                             "corners_px": [[float(x), float(y)] for x, y in board.get("corners_px") or []],
                             "width_mm": float(board.get("width_mm", self.width_mm)),
                             "height_mm": float(board.get("height_mm", self.depth_mm)),
-                            "outline_kind": board.get("outline_kind"),
-                            "outline_area_ratio": board.get("outline_area_ratio"),
+                            "outline_kind": outline_kind,
+                            "outline_area_ratio": outline_area_ratio,
                             "holes": report.get("holes") or [],
                             "hole_candidates": report.get("hole_candidates") or [],
                             "edge_support": board.get("edge_support") or [],
                             "rectified_px_per_mm": board.get("rectified_px_per_mm") or [20.0, 20.0],
                         },
-                        "outline_source": "auto",
+                        "outline_source": outline_source,
                         "shared_outline": False,
                         "metrics": {
                             "holes": len(report.get("holes") or []),
@@ -1659,7 +1700,8 @@ class PlaneProject:
                             "connectors": sum(1 for f in features if f["kind"] == "connector"),
                             "outline_method": (report.get("image_processing") or {}).get("shape", {}).get("method"),
                             "outline_vertices": len(outline),
-                            "outline_concave": (report.get("image_processing") or {}).get("shape", {}).get("concave_count"),
+                            "outline_concave": outline_concave,
+                            "outline_area_ratio": outline_area_ratio,
                             "view_quality": quality,
                         },
                     }
@@ -1713,7 +1755,11 @@ class PlaneProject:
                 "source_bbox_px": result["source_bbox_px"],
                 "plane_content_rect_px": result.get("plane_content_rect_px"),
                 "side_geometry_version": SIDE_GEOMETRY_VERSION,
-                "metrics": {"confidence": result["confidence"], "method": result["method"], "llm_bbox_used": result.get("llm_bbox_used", False)},
+                "metrics": {
+                    **(v.get("metrics") or {}),
+                    "confidence": result["confidence"], "method": result["method"],
+                    "llm_bbox_used": result.get("llm_bbox_used", False),
+                },
             }
         )
         guide_T = view_guide_matrix(v)
@@ -3814,7 +3860,7 @@ class PlaneProject:
             hint_items = [(str(item.get("view_id") or item.get("photo") or ""), item) for item in hints if isinstance(item, dict)]
         else:
             hint_items = []
-        applied = {"roles": 0, "features": 0, "views": 0, "outline_points_views": 0, "outline_points_used": 0, "ignored": 0}
+        applied = {"roles": 0, "features": 0, "views": 0, "outline_points_views": 0, "outline_points_used": 0, "outline_bbox_used": 0, "ignored": 0}
         matched: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for key, hint in hint_items:
             view = None
@@ -3859,6 +3905,7 @@ class PlaneProject:
         self._build_llm_inputs()
 
         pending_outline: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        pending_bbox: list[tuple[dict[str, Any], list[float], float, float]] = []
         for view, hint in matched:
             if view["role"] in PLAN_ROLES:
                 local_w, local_h = plane_dims(view["role"], self.width_mm, self.depth_mm, self.height_mm)
@@ -3902,6 +3949,13 @@ class PlaneProject:
                     ys = [float(p[1]) for p in mapped]
                     return [max(0.0, min(xs)), max(0.0, min(ys)), min(local_w, max(xs)), min(local_h, max(ys))]
 
+                raw_bbox = hint.get("outline_bbox_norm")
+                if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+                    bbox_mm = to_plane_mm(raw_bbox)
+                    if bbox_mm is not None:
+                        pending_bbox.append((view, bbox_mm, local_w, local_h))
+                        view["_llm_outline_bbox_mm"] = list(bbox_mm)
+
                 norm = hint.get("connectors") or hint.get("features") or []
                 if not isinstance(norm, list):
                     norm = []
@@ -3931,14 +3985,21 @@ class PlaneProject:
                     if not math.isfinite(conf):
                         conf = 0.6
                     conf = max(0.0, min(1.0, conf))
-                    converted.append(
-                        {
-                            "label": str(item.get("label") or "Connector")[:40],
-                            "kind": str(item.get("kind") or "connector").lower(),
-                            "bbox_mm": [x0, y0, x1, y1],
-                            "confidence": conf,
-                        }
-                    )
+                    hint_entry: dict[str, Any] = {
+                        "label": str(item.get("label") or "Connector")[:40],
+                        "kind": str(item.get("kind") or "connector").lower(),
+                        "bbox_mm": [x0, y0, x1, y1],
+                        "confidence": conf,
+                    }
+                    raw_height = item.get("height_mm")
+                    if raw_height not in (None, ""):
+                        try:
+                            h_val = float(raw_height)
+                        except (TypeError, ValueError):
+                            h_val = 0.0
+                        if math.isfinite(h_val) and 0.0 < h_val <= 100.0:
+                            hint_entry["height_mm"] = round(h_val, 2)
+                    converted.append(hint_entry)
                 if converted:
                     before_feats = [dict(f) for f in (view.get("features") or [])]
                     before_ids = {str(f.get("id")) for f in before_feats}
@@ -3974,6 +4035,8 @@ class PlaneProject:
         # detected components participate in cutout diagnostics before
         # outline-point hints snap to the deterministic contour.
         self._fuse_plan_outlines()
+        if pending_bbox and any(str(v.get("outline_source")) == "vlm_assisted" for v in self.plan_views()):
+            applied["outline_bbox_used"] = sum(1 for v in self.plan_views() if str(v.get("outline_source")) == "vlm_assisted")
         # Plan re-detection reset automatically measured z heights; re-apply
         # side-view measurements after merging validated connector hints.
         self.analyze_side_views()
@@ -4000,12 +4063,284 @@ class PlaneProject:
             view["metrics"] = {**(view.get("metrics") or {}), "llm_outline": diag}
             if used:
                 applied["outline_points_used"] += 1
+        applied["designators"] = self.apply_silkscreen_cross_reference()
         self.project_cutouts()
         self._build_llm_inputs()
         self.compute_guidance()
         if save:
             self.save()
         return applied
+
+    def apply_part_hints(
+        self,
+        hints: Sequence[dict[str, Any]] | dict[str, Any],
+        *,
+        view_id: str | None = None,
+        save: bool = True,
+    ) -> dict[str, Any]:
+        """Merge local-VLM part-hint labels/boxes into plan views, then reprocess.
+
+        Accepts the ``suwmairka.part_hints.v1`` artifact (single-image or
+        ``--manifest`` multi-view form) or a plain list of hint dicts for
+        ``view_id``.  Boxes are validated against the real photo foreground
+        evidence and merged by ``merge_plane_hints``; manual/confirmed parts
+        are preserved and all resulting features stay ``confirmed=False`` until
+        a human approves them.
+        """
+        applied = {"views": 0, "features": 0, "added": 0, "rejected": 0}
+        items: list[tuple[str, Any]] = []
+        if isinstance(hints, dict):
+            entries = hints.get("views")
+            if isinstance(entries, dict) and entries:
+                items = [(str(k), v) for k, v in entries.items()]
+            else:
+                raw_list = hints.get("hints") if isinstance(hints.get("hints"), list) else []
+                key = str(view_id or hints.get("view_id") or hints.get("photo") or "")
+                items = [(key, raw_list)]
+        elif isinstance(hints, list):
+            items = [(str(view_id or ""), hints)]
+        changed_any = False
+        for key, payload in items:
+            view = None
+            if key:
+                for v in self.views:
+                    if key in (v["id"], v["name"], Path(v["photo"]).name, v["photo"]):
+                        view = v
+                        break
+            if view is None and not key:
+                plans = self.plan_views()
+                if len(plans) == 1:
+                    view = plans[0]
+            if view is None:
+                continue
+            if view["role"] not in PLAN_ROLES or not view.get("plane_image"):
+                continue
+            local_w, local_h = plane_dims(view["role"], self.width_mm, self.depth_mm, self.height_mm)
+            raw_hints = payload.get("hints") if isinstance(payload, dict) else payload
+            if not isinstance(raw_hints, list):
+                continue
+            converted: list[dict[str, Any]] = []
+            for item in raw_hints[:80]:
+                if not isinstance(item, dict):
+                    continue
+                label = str(item.get("label") or "").strip()[:40]
+                if not label:
+                    continue
+                kind = str(item.get("kind") or "component").strip().lower()
+                if kind not in ALLOWED_KINDS:
+                    kind = "component"
+                box = item.get("bbox_mm")
+                box_vals: list[float] | None = None
+                if isinstance(box, (list, tuple)) and len(box) == 4:
+                    try:
+                        box_vals = [float(v) for v in box]
+                    except (TypeError, ValueError):
+                        box_vals = None
+                if box_vals is None:
+                    bn = item.get("bbox_norm") or item.get("bbox")
+                    if isinstance(bn, (list, tuple)) and len(bn) == 4:
+                        try:
+                            vals = [float(v) for v in bn]
+                        except (TypeError, ValueError):
+                            vals = []
+                        if len(vals) == 4 and all(math.isfinite(v) for v in vals):
+                            if max(vals) > 1.5:
+                                vals = [v / 1000.0 for v in vals]
+                            x0, x1 = sorted((max(0.0, min(1.0, vals[0])), max(0.0, min(1.0, vals[2]))))
+                            y0, y1 = sorted((max(0.0, min(1.0, vals[1])), max(0.0, min(1.0, vals[3]))))
+                            box_vals = [x0 * local_w, y0 * local_h, x1 * local_w, y1 * local_h]
+                if box_vals is None or not all(math.isfinite(v) for v in box_vals):
+                    applied["rejected"] += 1
+                    continue
+                x0, x1 = sorted((box_vals[0], box_vals[2]))
+                y0, y1 = sorted((box_vals[1], box_vals[3]))
+                lim = OVERHANG_LIMIT_MM
+                x0, x1 = max(-lim, min(local_w + lim, x0)), max(-lim, min(local_w + lim, x1))
+                y0, y1 = max(-lim, min(local_h + lim, y0)), max(-lim, min(local_h + lim, y1))
+                if x1 - x0 < 0.3 or y1 - y0 < 0.3:
+                    applied["rejected"] += 1
+                    continue
+                if (x1 - x0) > 0.92 * local_w and (y1 - y0) > 0.92 * local_h:
+                    applied["rejected"] += 1
+                    continue
+                try:
+                    conf = float(item.get("confidence", 0.55) or 0.55)
+                except (TypeError, ValueError):
+                    conf = 0.55
+                if not math.isfinite(conf):
+                    conf = 0.55
+                hint_entry: dict[str, Any] = {
+                    "label": label,
+                    "kind": kind,
+                    "bbox_mm": [x0, y0, x1, y1],
+                    "confidence": max(0.0, min(1.0, conf)),
+                }
+                raw_height = item.get("height_mm")
+                if raw_height not in (None, ""):
+                    try:
+                        h_val = float(raw_height)
+                    except (TypeError, ValueError):
+                        h_val = 0.0
+                    if math.isfinite(h_val) and 0.0 < h_val <= 100.0:
+                        hint_entry["height_mm"] = round(h_val, 2)
+                converted.append(hint_entry)
+            if not converted:
+                continue
+            applied["views"] += 1
+            before = [dict(f) for f in (view.get("features") or [])]
+            before_by_id = {str(f.get("id")): f for f in before}
+            before_ids = set(before_by_id)
+            protected = {
+                str(f["id"]): dict(f) for f in before
+                if str(f.get("source") or "") in ("manual", "assigned") or bool(f.get("confirmed"))
+            }
+            existing_labels = [str(f.get("label", "")).lower() for f in before if f.get("kind") == "connector"]
+            merged = merge_plane_hints(before, converted, local_w, local_h)
+            kept: list[dict[str, Any]] = []
+            for f in merged:
+                fid = str(f.get("id"))
+                if fid in protected:
+                    kept.append(dict(protected[fid]))
+                    continue
+                if fid not in before_ids:
+                    lab = str(f.get("label", "")).lower()
+                    if any(lab and (lab in ex or ex in lab) for ex in existing_labels):
+                        applied["rejected"] += 1
+                        continue
+                    evid = self._feature_board_evidence(view, f, local_w, local_h)
+                    f["component_fraction"] = round(evid, 3)
+                    if evid < 0.25:
+                        applied["rejected"] += 1
+                        continue
+                kept.append(f)
+            after = self._retag_features(view, kept)
+            for f in after:
+                old = before_by_id.get(str(f.get("id")))
+                if old is None:
+                    applied["added"] += 1
+                    applied["features"] += 1
+                elif any(old.get(k) != f.get(k) for k in ("label", "kind", "x_mm", "y_mm", "w_mm", "h_mm", "height_mm")):
+                    applied["features"] += 1
+            view["features"] = after
+            changed_any = changed_any or after != before
+        if changed_any:
+            self._fuse_plan_outlines()
+            self.analyze_side_views()
+            applied["designators"] = self.apply_silkscreen_cross_reference()
+            self.project_cutouts()
+            self._build_llm_inputs()
+            self.compute_guidance()
+            if save:
+                self.save()
+        return applied
+
+    def apply_silkscreen_cross_reference(self, *, max_distance_mm: float = 8.0) -> int:
+        """Annotate unconfirmed plan parts with nearby OCR designators.
+
+        Reads confirmed silkscreen labels from ``hints.json`` in the project
+        folder and, when ``guided_hints_details.json`` provides confirmed
+        label boxes, joins each designator to the nearest compatible plan part
+        whose bounding-box centre is within ``max_distance_mm``.  When no box
+        is available the join is only made if exactly one compatible part
+        exists.  Manual/confirmed parts keep their user label.
+        """
+        hints_path = self.dir / "hints.json"
+        details_path = self.dir / "guided_hints_details.json"
+        labels: list[str] = []
+        if hints_path.is_file():
+            try:
+                data = json.loads(hints_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("labels"), list):
+                    labels = [str(x) for x in data["labels"] if str(x).strip()]
+            except (OSError, json.JSONDecodeError):
+                labels = []
+        if not labels:
+            return 0
+        boxes_by_label: dict[str, list[tuple[str, list[float]]]] = {}
+        if details_path.is_file():
+            try:
+                details = json.loads(details_path.read_text(encoding="utf-8"))
+                for v in details.get("views") or []:
+                    name = str(v.get("name") or "")
+                    boxes = ((v.get("targeted_refinement") or {}).get("boxes_normalized_0_1000") or {})
+                    if isinstance(boxes, dict):
+                        for lab, box in boxes.items():
+                            if isinstance(box, (list, tuple)) and len(box) == 4:
+                                boxes_by_label.setdefault(str(lab).upper(), []).append((name, [float(x) for x in box]))
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                boxes_by_label = {}
+        prefix_kinds = {
+            "J": {"connector"}, "CN": {"connector"}, "CON": {"connector"},
+            "P": {"connector"}, "USB": {"connector"},
+            "U": {"ic", "module", "shielded"}, "IC": {"ic", "module", "shielded"},
+            "L": {"shielded", "ic"}, "T": {"shielded", "ic"},
+            "Q": {"ic", "component"}, "D": {"ic", "component"}, "M": {"module", "component"},
+        }
+        plan_views = self.plan_views()
+
+        def designator_prefix(label: str) -> str:
+            m = re.match(r"^([A-Za-z]{1,4})\d{1,2}[+-]?$", label.strip())
+            return m.group(1).upper() if m else ""
+
+        used_targets: set[tuple[str, str]] = set()
+        changed = 0
+        for label in labels:
+            des = label.strip().upper()
+            prefix = designator_prefix(des)
+            if not prefix:
+                continue
+            kinds = prefix_kinds.get(prefix)
+            if not kinds:
+                continue
+            candidates: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
+            for view in plan_views:
+                local_w, local_h = plane_dims(view["role"], self.width_mm, self.depth_mm, self.height_mm)
+                for feat in view.get("features") or []:
+                    if str(feat.get("kind") or "").lower() not in kinds:
+                        continue
+                    if bool(feat.get("confirmed")) or str(feat.get("source") or "") in ("manual", "assigned"):
+                        continue
+                    fid = str(feat.get("id"))
+                    if (view["id"], fid) in used_targets:
+                        continue
+                    cur_label = str(feat.get("label") or "")
+                    if des in cur_label.upper() or str(feat.get("designator") or "").upper() == des:
+                        continue
+                    candidate_boxes = boxes_by_label.get(des) or []
+                    if candidate_boxes:
+                        for box in candidate_boxes:
+                            try:
+                                x0, y0, x1, y1 = box[1]
+                                cx = (x0 + x1) / 2000.0 * local_w
+                                cy = (y0 + y1) / 2000.0 * local_h
+                                fx0, fy0 = float(feat["x_mm"]), float(feat["y_mm"])
+                                fx1, fy1 = fx0 + float(feat["w_mm"]), fy0 + float(feat["h_mm"])
+                                fcx, fcy = (fx0 + fx1) / 2.0, (fy0 + fy1) / 2.0
+                                dist = math.hypot(cx - fcx, cy - fcy)
+                            except (TypeError, ValueError, KeyError):
+                                continue
+                            candidates.append((dist, view, feat))
+                    else:
+                        # No positional data: only annotate when the match is
+                        # unambiguous (single compatible part exists).
+                        candidates.append((0.0, view, feat))
+            if not candidates:
+                continue
+            if boxes_by_label.get(des):
+                best = min(candidates, key=lambda item: item[0])
+                if best[0] > max_distance_mm:
+                    continue
+                _, view, feat = best
+            else:
+                if len(candidates) != 1:
+                    continue
+                _, view, feat = candidates[0]
+            base = str(feat.get("label") or "Part").strip()
+            feat["label"] = f"{base} ({des})"[:60]
+            feat["designator"] = des
+            used_targets.add((view["id"], str(feat.get("id"))))
+            changed += 1
+        return changed
 
     def _feature_board_evidence(self, view: dict[str, Any], feature: dict[str, Any], local_w: float, local_h: float) -> float:
         """Fraction of non-green component pixels inside a feature box.
@@ -4464,6 +4799,35 @@ class PlaneProject:
 
         boxes_top = self._component_boxes_in_frame("top", mode)
         boxes_bottom = self._component_boxes_in_frame("bottom", mode)
+        def _seed_allowed(view: dict[str, Any] | None) -> bool:
+            if view is None:
+                return False
+            if bool(view.get("_vlm_seed_used")) or str(view.get("outline_source")) == "vlm_assisted":
+                return True
+            q = (view.get("metrics") or {}).get("view_quality")
+            try:
+                overall = float(q.get("overall", 1.0)) if isinstance(q, dict) else 1.0
+            except (TypeError, ValueError):
+                overall = 1.0
+            return overall < 0.4
+
+        seed_top = top.get("_llm_outline_bbox_mm") if _seed_allowed(top) else None
+        seed_bottom = bottom.get("_llm_outline_bbox_mm") if _seed_allowed(bottom) else None
+
+        def _map_seed_bbox(box: Sequence[float] | None, mode_name: str) -> list[float] | None:
+            if not isinstance(box, (list, tuple)) or len(box) != 4:
+                return None
+            try:
+                x0, y0, x1, y1 = (float(v) for v in box)
+            except (TypeError, ValueError):
+                return None
+            pts = transform_plan_points([[x0, y0], [x1, y1]], mode_name, W, D)
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            return [min(xs), min(ys), max(xs), max(ys)]
+
+        if seed_top is None and seed_bottom is not None:
+            seed_top = _map_seed_bbox(seed_bottom, mode)
         llm_votes: list[str] = []
         for v in valid_plan:
             s = str(v.get("llm_outline_candidate") or "").strip().lower()
@@ -4474,7 +4838,9 @@ class PlaneProject:
         candidates: dict[str, dict[str, Any]] = {}
         if top_rgb is not None:
             try:
-                res_top = detect_board_polygon(top_rgb, W, D, sx, sy, component_boxes_mm=boxes_top)
+                res_top = detect_board_polygon(
+                    top_rgb, W, D, sx, sy, component_boxes_mm=boxes_top, seed_bbox_mm=seed_top,
+                )
             except Exception:
                 res_top = None
             if res_top:
@@ -4485,7 +4851,9 @@ class PlaneProject:
         if bot_rgb is not None:
             b_sx, b_sy = (float(v) for v in ((bottom.get("board") or {}).get("rectified_px_per_mm") or [20.0, 20.0]))
             try:
-                res_bot = detect_board_polygon(bot_rgb, W, D, b_sx, b_sy, component_boxes_mm=boxes_bottom)
+                res_bot = detect_board_polygon(
+                    bot_rgb, W, D, b_sx, b_sy, component_boxes_mm=boxes_bottom, seed_bbox_mm=seed_bottom,
+                )
             except Exception:
                 res_bot = None
             if res_bot:
@@ -4501,7 +4869,7 @@ class PlaneProject:
                 res_both = detect_board_polygon(
                     top_rgb, W, D, sx, sy,
                     partner_image_rgb=bot_rgb, partner_align=mode,
-                    component_boxes_mm=boxes_top,
+                    component_boxes_mm=boxes_top, seed_bbox_mm=seed_top,
                 )
             except Exception:
                 res_both = None
@@ -4581,6 +4949,8 @@ class PlaneProject:
         res = chosen["res"]
         top_poly = chosen["poly_top"]
         source = "fused_top_bottom" if best_name == "combined" else ("candidate_bottom" if best_name == "bottom" else "auto_detail")
+        if res.get("seed_bbox_used"):
+            source = "vlm_assisted"
         primary_view = bottom if best_name == "bottom" else top
         if best_name == "combined":
             partner = bottom
@@ -4620,8 +4990,8 @@ class PlaneProject:
     @staticmethod
     def _llm_frame_mm(view: dict[str, Any], local_w: float, local_h: float) -> tuple[float, float, float, float]:
         """Plane-mm frame covered by the LLM input image (including overhang pad)."""
-        origin = view.get("llm_origin_mm") or []
-        size = view.get("llm_size_mm") or []
+        origin = view.get("llm_origin_mm") or view.get("padded_origin_mm") or []
+        size = view.get("llm_size_mm") or view.get("padded_size_mm") or []
         try:
             if len(origin) == 2 and len(size) == 2:
                 ox, oy = float(origin[0]), float(origin[1])
@@ -4631,6 +5001,47 @@ class PlaneProject:
         except (TypeError, ValueError):
             pass
         return 0.0, 0.0, float(local_w), float(local_h)
+
+    def _outline_bbox_seed_mm(
+        self,
+        view: dict[str, Any],
+        local_w: float,
+        local_h: float,
+        padded: dict[str, Any] | None = None,
+    ) -> list[float] | None:
+        """Validated coarse board bbox in local plane-mm coordinates, if any."""
+        raw_mm = view.get("_llm_outline_bbox_mm")
+        try:
+            if isinstance(raw_mm, (list, tuple)) and len(raw_mm) == 4:
+                x0, x1 = sorted((float(raw_mm[0]), float(raw_mm[2])))
+                y0, y1 = sorted((float(raw_mm[1]), float(raw_mm[3])))
+                if all(math.isfinite(v) for v in (x0, y0, x1, y1)) and x1 > x0 and y1 > y0:
+                    return [max(0.0, x0), max(0.0, y0), min(local_w, x1), min(local_h, y1)]
+        except (TypeError, ValueError):
+            pass
+        raw = view.get("_llm_outline_bbox_norm")
+        if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+            return None
+        try:
+            vals = [float(v) for v in raw]
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in vals):
+            return None
+        if max(vals) > 1.5:
+            vals = [v / 1000.0 for v in vals]
+        x0, x1 = sorted((max(0.0, min(1.0, vals[0])), max(0.0, min(1.0, vals[2]))))
+        y0, y1 = sorted((max(0.0, min(1.0, vals[1])), max(0.0, min(1.0, vals[3]))))
+        if x1 <= x0 or y1 <= y0:
+            return None
+        frame_view = view
+        if padded:
+            origin = view.get("llm_origin_mm") or view.get("padded_origin_mm") or padded.get("padded_origin_mm") or []
+            size = view.get("llm_size_mm") or view.get("padded_size_mm") or padded.get("padded_size_mm") or []
+            if len(origin) == 2 and len(size) == 2:
+                frame_view = {**view, "llm_origin_mm": origin, "llm_size_mm": size}
+        ox, oy, sw, sh = self._llm_frame_mm(frame_view, local_w, local_h)
+        return [ox + x0 * sw, oy + y0 * sh, ox + x1 * sw, oy + y1 * sh]
 
     def _build_llm_inputs(self) -> None:
         """Create rectified images for the VLM, including padded margins.

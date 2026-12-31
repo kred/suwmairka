@@ -47,6 +47,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from suwmairka.geometry import solve_board_dimensions
 from suwmairka.hints import (
     HintResult,
+    auto_ocr_layouts,
     build_hint_artifact,
     hint_key,
     parse_label_hints,
@@ -158,10 +159,82 @@ def _load_view(image_path: Path, report_path: Path, ppm: float, out: Path, index
     }
 
 
-def _tile_image(view: dict, box: list[int], preprocess: str, target_width: int = 1100) -> Image.Image:
+def _connector_boxes_for_view(hints_data: dict, view: dict) -> list[list[float]]:
+    """Return normalized 0..1000 connector bboxes from a view-hints artifact."""
+    if not isinstance(hints_data, dict):
+        return []
+    entries = hints_data.get("views")
+    if not isinstance(entries, dict) or not entries:
+        return []
+    want = Path(str(view.get("image_path") or "")).name
+    entry = entries.get(want)
+    if not isinstance(entry, dict):
+        for key, val in entries.items():
+            if Path(str(key)).name == want or str(key) == str(view.get("name")):
+                entry = val if isinstance(val, dict) else None
+                break
+    if not isinstance(entry, dict) and len(entries) == 1 and not want:
+        only = next(iter(entries.values()))
+        entry = only if isinstance(only, dict) else None
+    if not isinstance(entry, dict):
+        return []
+    boxes: list[list[float]] = []
+    for item in entry.get("connectors") or []:
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("bbox_norm") or item.get("bbox")
+        if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+            continue
+        try:
+            vals = [float(v) for v in raw]
+        except (TypeError, ValueError):
+            continue
+        if max(vals) <= 1.5:
+            vals = [v * 1000.0 for v in vals]
+        x0, x1 = sorted((max(0.0, min(1000.0, vals[0])), max(0.0, min(1000.0, vals[2]))))
+        y0, y1 = sorted((max(0.0, min(1000.0, vals[1])), max(0.0, min(1000.0, vals[3]))))
+        if x1 - x0 < 5 or y1 - y0 < 5:
+            continue
+        if (x1 - x0) * (y1 - y0) > 0.82 * 1_000_000:
+            continue
+        boxes.append([x0, y0, x1, y1])
+    return boxes
+
+
+def _blank_exclude_boxes(image_rgb: np.ndarray, boxes: list[list[float]] | None) -> np.ndarray:
+    """Fill known connector regions with median solder-mask colour."""
+    if not boxes:
+        return image_rgb
+    img = np.array(image_rgb, dtype=np.uint8, copy=True)
+    if img.ndim != 3 or img.shape[0] < 2 or img.shape[1] < 2:
+        return img
+    h, w = img.shape[:2]
+    median = np.median(img.reshape(-1, 3), axis=0).astype(np.uint8)
+    for box in boxes:
+        x0, y0, x1, y1 = (float(v) for v in box)
+        if max(x0, y0, x1, y1) <= 1.5:
+            x0, y0, x1, y1 = x0 * 1000.0, y0 * 1000.0, x1 * 1000.0, y1 * 1000.0
+        px0 = max(0, min(w - 1, int(round(x0 / 1000.0 * w))))
+        py0 = max(0, min(h - 1, int(round(y0 / 1000.0 * h))))
+        px1 = max(px0 + 1, min(w, int(round(x1 / 1000.0 * w))))
+        py1 = max(py0 + 1, min(h, int(round(y1 / 1000.0 * h))))
+        img[py0:py1, px0:px1] = median
+    return img
+
+
+def _tile_image(
+    view: dict,
+    box: list[int],
+    preprocess: str,
+    target_width: int = 1100,
+    exclude_boxes: list[list[float]] | None = None,
+) -> Image.Image:
+    source = view["enhanced"] if preprocess == "enhanced" else view["raw"]
+    if exclude_boxes:
+        source = _blank_exclude_boxes(source, exclude_boxes)
     if preprocess == "enhanced":
-        return prepare_ocr_tile(Image.fromarray(view["enhanced"]), box, target_width=target_width, postprocess=False)
-    return prepare_ocr_tile(Image.fromarray(view["raw"]), box, target_width=target_width)
+        return prepare_ocr_tile(Image.fromarray(source), box, target_width=target_width, postprocess=False)
+    return prepare_ocr_tile(Image.fromarray(source), box, target_width=target_width)
 
 
 def _parse_grounding(text: str, suspect_keys: set[str]) -> dict[str, list[int]]:
@@ -421,26 +494,42 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--model", default="mlx-community/Qwen3-VL-4B-Instruct-4bit")
     ap.add_argument("--revision", default=None)
-    ap.add_argument("--layouts", nargs="*", default=["wide", "narrow"])
+    ap.add_argument("--layouts", nargs="*", default=None,
+                    help="Tile layouts: wide, narrow, tall. Default: choose two from the board aspect ratio")
+    ap.add_argument("--view-hints", type=Path, default=None,
+                    help="Optional view_hints.json whose connector boxes are blanked out before OCR")
     ap.add_argument("--preprocess", choices=["standard", "enhanced"], default="standard",
                     help="standard: Pillow tile contrast/sharpening (default); enhanced: white balance + CLAHE + unsharp board, upscale only")
     ap.add_argument("--max-tokens", type=int, default=160)
     ap.add_argument("--rectified-px-per-mm", type=float, default=24.0)
     ap.add_argument("--refine-unconfirmed", action=argparse.BooleanOptionalAction, default=True,
                     help="High-resolution grounding + close-up verification for unconfirmed designators")
-    ap.add_argument("--detail-px-per-mm", type=float, default=36.0, help="Resolution for targeted refinement crops")
+    ap.add_argument("--detail-px-per-mm", type=float, default=48.0, help="Resolution for targeted refinement crops")
     ap.add_argument("--max-refine-labels", type=int, default=8, help="Maximum unconfirmed + confirmed-neighbour designators to refine")
     ap.add_argument("--expected", type=Path, default=None, help="Optional JSON list of expected labels for metrics")
     args = ap.parse_args()
     if len(args.image) != len(args.report):
         ap.error("--image and --report must be given in matching pairs (same count and order)")
-    if len(args.layouts) < 1:
+    if args.layouts is not None and len(args.layouts) < 1:
         ap.error("at least one tile layout is required")
 
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     multi = len(args.image) > 1
     views = [_load_view(img, rep, args.rectified_px_per_mm, out, i + 1, multi) for i, (img, rep) in enumerate(zip(args.image, args.report))]
+    view_hints: dict = {}
+    view_hints_path = args.view_hints
+    if view_hints_path is None:
+        for candidate in (out / "llm_view_hints.json", out.parent / "llm_view_hints.json"):
+            if candidate.is_file():
+                view_hints_path = candidate
+                break
+    if view_hints_path is not None:
+        try:
+            view_hints = json.loads(view_hints_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"warning: could not read --view-hints {view_hints_path}: {exc}", file=sys.stderr)
+            view_hints = {}
 
     from mlx_vlm import generate, load
     from mlx_vlm.prompt_utils import apply_chat_template
@@ -459,11 +548,15 @@ def main() -> None:
         vname = v["name"]
         view_layouts[vname] = {}
         prefix = f"{vname}_" if multi else ""
-        for layout in args.layouts:
+        layouts = list(args.layouts) if args.layouts is not None else auto_ocr_layouts(
+            v["raw"].shape[1], v["raw"].shape[0]
+        )
+        exclude_boxes = _connector_boxes_for_view(view_hints, v)
+        for layout in layouts:
             labels_this: list[str] = []
             tiles = plan_ocr_tiles(v["raw"].shape[1], v["raw"].shape[0], layout)
             for tile in tiles:
-                tile_img = _tile_image(v, tile["box"], args.preprocess)
+                tile_img = _tile_image(v, tile["box"], args.preprocess, exclude_boxes=exclude_boxes)
                 tile_path = out / f"{prefix}tile_{layout}_{tile['index']}.jpg"
                 tile_img.save(tile_path, quality=93)
                 # Feed the exact saved JPEG artifact to the model so runs are reproducible from disk.
@@ -556,7 +649,9 @@ def main() -> None:
         "stages": ["tile_ocr_consensus", "targeted_grounding_closeup"] if args.refine_unconfirmed else ["tile_ocr_consensus"],
         "max_tokens": int(args.max_tokens),
         "label_conflicts": conflicts,
-        "layouts": list(dict.fromkeys(args.layouts)),
+        "layouts": list(dict.fromkeys(
+            layout for vname_layouts in view_layouts.values() for layout in vname_layouts
+        )),
         "preprocess": args.preprocess,
         "unconfirmed_candidates": unconfirmed,
         "views": [

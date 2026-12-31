@@ -524,7 +524,8 @@ PART_HINT_PROMPT = (
     "rise above the board surface: connectors (USB-A, USB-C, micro-USB, JST/header), large ICs, inductors/shielded "
     "parts, buttons and modules. Ignore silkscreen text, traces, solder blobs, small passives and mounting holes. "
     "Return ONLY a JSON array of objects with keys: label (short name), kind (connector|ic|shielded|module|component), "
-    "bbox [x0,y0,x1,y1] as integers from 0 to 1000 on the image (x right, y down), confidence (0..1). "
+    "bbox [x0,y0,x1,y1] as integers from 0 to 1000 on the image (x right, y down), "
+    "height_mm (estimated height above the PCB surface in mm), confidence (0..1). "
     "Do not include coordinates outside 0..1000, no prose, no markdown."
 )
 
@@ -587,19 +588,21 @@ def parse_part_hints(text: str, width_mm: float, height_mm: float) -> list[dict[
         if key in seen:
             continue
         seen.add(key)
-        out.append(
-            {
-                "label": label,
-                "kind": kind,
-                "bbox_norm": [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)],
-                "bbox_mm": [
-                    round(x0 / 1000.0 * width_mm, 3),
-                    round(y0 / 1000.0 * height_mm, 3),
-                    round(x1 / 1000.0 * width_mm, 3),
-                    round(y1 / 1000.0 * height_mm, 3),
-                ],
-                "confidence": round(max(0.0, min(1.0, conf)), 2),
-                "source": "vlm_hint",
-            }
-        )
+        entry: dict[str, Any] = {
+            "label": label,
+            "kind": kind,
+            "bbox_norm": [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)],
+            "bbox_mm": [
+                round(x0 / 1000.0 * width_mm, 3),
+                round(y0 / 1000.0 * height_mm, 3),
+                round(x1 / 1000.0 * width_mm, 3),
+                round(y1 / 1000.0 * height_mm, 3),
+            ],
+            "confidence": round(max(0.0, min(1.0, conf)), 2),
+            "source": "vlm_hint",
+        }
+        height = _num(item.get("height_mm"), 0.0)
+        if 0.0 < height <= 100.0:
+            entry["height_mm"] = round(height, 2)
+        out.append(entry)
     return out[:40]

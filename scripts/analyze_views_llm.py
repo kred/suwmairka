@@ -40,11 +40,106 @@ PROMPT = (
     'frame ("plane"), outline_bbox ([x0,y0,x1,y1] normalized 0..1000), '
     'outline_points (ordered clockwise polygon list of [x,y] normalized 0..1000, up to 40 points, tracing the PCB '
     'outer edge including clipped/concave cut corners and notches; exclude connector bodies, components, wires and unrelated items from the outline), '
-    'connectors (for top/bottom planes list the visible connector bodies: array of at most 6 objects {label, kind, bbox:[x0,y0,x1,y1]} normalized 0..1000; empty for side planes), '
+    'connectors (for top/bottom planes list the visible connector bodies: array of at most 6 objects '
+    '{label, kind, bbox:[x0,y0,x1,y1], height_mm} normalized 0..1000 where height_mm is the estimated height above '
+    'the PCB surface in mm, e.g. 12.0 for USB-A, 3.2 for USB-C; empty for side planes), '
     'outline_candidate (top|bottom|both; which side should be trusted most for the PCB outline — use bottom when the top outline is heavily hidden by connectors/components, top when bottom is occluded, or both when they complement each other), '
     'ignored_elements (short strings naming unrelated elements you ignored, e.g. wires, hands, mat, battery), '
     'notes (one short sentence). Use coordinates 0..1000, x right, y down. Do not repeat the same connector or point.'
 )
+
+# Focused prompts used by the default split two-call profile: the 4B model is
+# far more reliable when it only has to emit a small JSON object per call.
+CLASSIFY_PROMPT = (
+    "This is a PREPROCESSED orthographic plane image of a small PCB power-bank assembly for enclosure design. "
+    "Classify which orthographic plane it is: top = flat green PCB component side; bottom = flat solder/battery side; "
+    "front = connector edge viewed mostly face-on (USB-A and USB-C openings side by side); back = opposite edge; "
+    "left/right = edge-on side views perpendicular to the connector edge showing height/depth. "
+    "Return ONLY one JSON object, no markdown/prose, with keys: "
+    'role (top|bottom|front|back|left|right), rotation_deg (0/90/180/270 to make it upright landscape), '
+    'frame ("plane"), outline_candidate (top|bottom|both; which side should be trusted most for the PCB outline), '
+    'ignored_elements (short strings naming unrelated elements you ignored, e.g. wires, hands, mat, battery), '
+    'notes (one short sentence). No extra keys.'
+)
+STRUCTURE_PROMPT = (
+    "This is a PREPROCESSED orthographic plane image of a small PCB power-bank assembly for enclosure design: the plane "
+    "is rectified with a margin around the PCB edge (so connectors/USB sockets may protrude outside the green board area); "
+    "include connectors even when they sit outside the PCB outline, and keep the PCB edge as the outline. "
+    "Return ONLY one JSON object, no markdown/prose, with keys: "
+    'outline_bbox ([x0,y0,x1,y1] normalized 0..1000), '
+    'outline_points (ordered clockwise polygon list of [x,y] normalized 0..1000, up to 40 points, tracing the PCB '
+    'outer edge including clipped/concave cut corners and notches; exclude connector bodies, components, wires and unrelated items from the outline), '
+    'connectors (for top/bottom planes list the visible connector bodies: array of at most 6 objects '
+    '{label, kind, bbox:[x0,y0,x1,y1], height_mm} normalized 0..1000 where height_mm is the estimated height above '
+    'the PCB surface in mm, e.g. 12.0 for USB-A, 3.2 for USB-C; return [] for side planes). '
+    "Use coordinates 0..1000, x right, y down. Do not repeat the same connector or point."
+)
+SIDE_VERIFY_PROMPT = (
+    "Image 1 is a top-down view of a printed circuit board. Image 2 is an edge-on side photo of the same board. "
+    "On the top view (image 1) the four board edges are: front = top edge, back = bottom edge, left = left edge, right = right edge. "
+    'Which board edge does image 2 show? Return ONLY a JSON object {"role": "front"|"back"|"left"|"right"}, no prose.'
+)
+
+
+def default_prompt_profile(model: str) -> str:
+    """Pick a prompt profile from the model name (small models get minimal)."""
+    name = str(model or "")
+    m = re.search(r"(\d+(?:\.\d+)?)\s*B\b", name, re.I)
+    if m:
+        try:
+            return "minimal" if float(m.group(1)) <= 2.0 else "standard"
+        except ValueError:
+            pass
+    m = re.search(r"(\d+(?:\.\d+)?)\s*M\b", name, re.I)
+    if m:
+        try:
+            return "minimal" if float(m.group(1)) <= 2000.0 else "standard"
+        except ValueError:
+            pass
+    return "standard"
+
+
+def _clamp_height(value: object) -> float | None:
+    try:
+        h = float(value)
+    except (TypeError, ValueError):
+        return None
+    if h != h or h <= 0.0 or h > 100.0:  # NaN or out of range
+        return None
+    return round(h, 2)
+
+
+def merge_hints(primary: dict, secondary: dict) -> dict:
+    """Merge classify-call and structure-call hint dicts (primary wins conflicts)."""
+    out = dict(primary or {})
+    sec = secondary or {}
+    for key in ("role", "outline_candidate", "notes"):
+        if not out.get(key) or out.get(key) == "unknown":
+            if sec.get(key) and sec.get(key) != "unknown":
+                out[key] = sec[key]
+    if not out.get("outline_bbox_norm") and sec.get("outline_bbox_norm"):
+        out["outline_bbox_norm"] = sec["outline_bbox_norm"]
+    if not out.get("outline_points") and sec.get("outline_points"):
+        out["outline_points"] = sec["outline_points"]
+    if not out.get("connectors") and sec.get("connectors"):
+        out["connectors"] = sec["connectors"]
+    if not out.get("ignored_elements") and sec.get("ignored_elements"):
+        out["ignored_elements"] = sec["ignored_elements"]
+    return out
+
+
+def parse_side_verify(text: str) -> str:
+    role_m = re.search(r'"role"\s*:\s*"([a-zA-Z]+)"', re.sub(r"```(?:json)?", "", str(text or "")).strip())
+    if role_m:
+        role = role_m.group(1).lower()
+        if role in {"front", "back", "left", "right"}:
+            return role
+    # Fallback: plain word answer.
+    low = str(text or "").lower()
+    for role in ("front", "back", "left", "right"):
+        if low.strip().strip(".") == role:
+            return role
+    return ""
 
 
 def parse_view_hint(text: str) -> dict:
@@ -122,7 +217,20 @@ def parse_view_hint(text: str) -> dict:
         if key in seen:
             continue
         seen.add(key)
-        out["connectors"].append({"label": label, "kind": kind, "bbox_norm": [x0, y0, x1, y1], "confidence": 0.6})
+        conf_m = re.search(r'"confidence"\s*:\s*"?(\d+(?:\.\d+)?)"?', chunk)
+        try:
+            conf = float(conf_m.group(1)) if conf_m else 0.6
+        except (TypeError, ValueError):
+            conf = 0.6
+        if conf != conf or conf <= 0.0 or conf > 1.0:
+            conf = 0.6
+        entry = {"label": label, "kind": kind, "bbox_norm": [x0, y0, x1, y1], "confidence": round(conf, 2)}
+        height_m = re.search(r'"height_mm"\s*:\s*"?(\d+(?:\.\d+)?)"?', chunk)
+        if height_m:
+            height = _clamp_height(height_m.group(1))
+            if height is not None:
+                entry["height_mm"] = height
+        out["connectors"].append(entry)
         if len(out["connectors"]) >= 8:
             break
     return out
@@ -178,6 +286,10 @@ def main() -> int:
     ap.add_argument("--model", default="mlx-community/Qwen3-VL-4B-Instruct-4bit")
     ap.add_argument("--revision", default="2fd8dacbdb8f1e54b8c005f081ec5bf79c56376b")
     ap.add_argument("--max-tokens", type=int, default=420)
+    ap.add_argument("--prompt-profile", choices=["auto", "minimal", "standard", "full"], default="auto",
+                    help="minimal: role+rotation only; standard: split classify + structure calls; full: one monolithic JSON")
+    ap.add_argument("--verify-side-manifest", default="",
+                    help="JSON manifest {top: {path}, sides: {name: {path}}} to verify side-view roles with two images")
     args = ap.parse_args()
 
     from mlx_vlm import generate, load
@@ -188,15 +300,91 @@ def main() -> int:
     model, processor = load(args.model, revision=args.revision)
     config = load_config(args.model, revision=args.revision)
     load_s = time.time() - t0
-    prompt = apply_chat_template(processor, config, PROMPT, num_images=1)
     from PIL import Image, ImageOps
 
-    views: dict = {}
-    raw_log: dict = {}
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     scaled_dir = Path(tempfile.mkdtemp(prefix="pcb_view_llm_", dir=str(out.parent)))
-    items: list[tuple[str, str, list[float] | None]] = []
+
+    def _save_scaled(source: Path, stem: str, suffix: str = "") -> Path:
+        with Image.open(source) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            im.thumbnail((1280, 1280))
+            safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("._") or "view"
+            scaled = scaled_dir / (f"{safe_stem}{suffix}.jpg")
+            im.save(scaled, quality=90)
+        return scaled
+
+    # -- side-role verification mode (top view + side photo in one prompt) ----
+    if args.verify_side_manifest:
+        manifest = json.loads(Path(args.verify_side_manifest).read_text(encoding="utf-8"))
+        top_entry = manifest.get("top") if isinstance(manifest, dict) else None
+        top_path = top_entry.get("path") if isinstance(top_entry, dict) else (str(top_entry) if top_entry else "")
+        sides = manifest.get("sides") if isinstance(manifest, dict) else {}
+        verified: dict = {}
+        raw_verify: dict = {}
+        if top_path and isinstance(sides, dict):
+            try:
+                top_scaled = str(_save_scaled(Path(top_path), "top", "_verify"))
+            except Exception as exc:  # noqa: BLE001
+                top_scaled = ""
+                raw_verify["error"] = f"{type(exc).__name__}: {exc}"
+            if top_scaled:
+                verify_prompt = apply_chat_template(processor, config, SIDE_VERIFY_PROMPT, num_images=2)
+                for name, entry in sides.items():
+                    side_path = entry.get("path") if isinstance(entry, dict) else str(entry)
+                    if not side_path:
+                        continue
+                    t1 = time.time()
+                    try:
+                        side_scaled = str(_save_scaled(Path(side_path), str(name), "_verify_side"))
+                        gen = generate(model, processor, verify_prompt, image=[top_scaled, side_scaled],
+                                       max_tokens=40, temperature=0.0, verbose=False)
+                        text = getattr(gen, "text", str(gen))
+                        role = parse_side_verify(text)
+                    except Exception as exc:  # noqa: BLE001
+                        text, role = "", ""
+                        raw_verify[str(name)] = {"error": f"{type(exc).__name__}: {exc}"}
+                    verified[str(name)] = {"role": role or "unknown", "seconds": round(time.time() - t1, 2)}
+                    raw_verify.setdefault(str(name), {}).update({"raw_response": text})
+                    print(f"{name}: verified role={role or 'unknown'} ({time.time()-t1:.1f}s)", flush=True)
+        payload = {
+            "schema": "suwmairka.side_role_verify.v1",
+            "model": args.model,
+            "revision": args.revision,
+            "load_s": round(load_s, 2),
+            "used_for_geometry": False,
+            "human_confirmation_required": True,
+            "views": verified,
+            "raw": raw_verify,
+        }
+        shutil.rmtree(scaled_dir, ignore_errors=True)
+        out.write_text(json.dumps(payload, indent=2) + "\n")
+        print(json.dumps({"out": str(out), "views": len(verified), "load_s": round(load_s, 2)}))
+        return 0
+
+    profile = args.prompt_profile
+    if profile == "auto":
+        profile = default_prompt_profile(args.model)
+    if profile == "minimal":
+        prompts = [("classify", CLASSIFY_PROMPT, min(100, args.max_tokens))]
+    elif profile == "standard":
+        # Call 1 is deliberately tiny (role/rotation only).  Call 2 runs only
+        # for plan views, so side photos never pay for outline/connector JSON.
+        prompts = [
+            ("classify", CLASSIFY_PROMPT, 100),
+            ("structure", STRUCTURE_PROMPT, max(int(args.max_tokens), 420)),
+        ]
+    else:
+        prompts = [("full", PROMPT, max(int(args.max_tokens), 800))]
+    formatted_prompts = {
+        key: apply_chat_template(processor, config, prompt_text, num_images=1)
+        for key, prompt_text, _tokens in prompts
+    }
+
+    views: dict = {}
+    raw_log: dict = {}
+    items: list[tuple[str, str, list[float] | None, list[float] | None]] = []
     if args.manifest:
         manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
         raw_views = manifest.get("views") if isinstance(manifest, dict) else {}
@@ -204,32 +392,50 @@ def main() -> int:
             for name, entry in raw_views.items():
                 path = entry.get("path") if isinstance(entry, dict) else str(entry)
                 content = entry.get("content_norm") if isinstance(entry, dict) else None
+                frame = entry.get("frame_mm") if isinstance(entry, dict) else None
                 if path:
-                    items.append((str(name), str(path), content))
+                    items.append((str(name), str(path), content, frame))
     for photo in args.photos:
-        items.append((Path(photo).name, str(photo), None))
-    for name, path, content in items:
+        items.append((Path(photo).name, str(photo), None, None))
+    for name, path, content, frame in items:
         p = Path(path)
         t1 = time.time()
+        texts: dict[str, str] = {}
         try:
-            with Image.open(p) as im:
-                im = ImageOps.exif_transpose(im).convert("RGB")
-                im.thumbnail((1280, 1280))
-                safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(name).stem).strip("._") or "view"
-                scaled = scaled_dir / (safe_stem + ".jpg")
-                im.save(scaled, quality=90)
-            gen = generate(model, processor, prompt, image=[str(scaled)], max_tokens=args.max_tokens, temperature=0.0, verbose=False)
-            text = getattr(gen, "text", str(gen))
+            scaled = _save_scaled(p, Path(name).stem)
+            hint: dict = {}
+            for key, _prompt_text, max_tokens in prompts:
+                if profile == "standard" and key == "structure" and hint.get("role") not in ("top", "bottom"):
+                    continue
+                gen = generate(model, processor, formatted_prompts[key], image=[str(scaled)],
+                               max_tokens=max_tokens, temperature=0.0, verbose=False)
+                text = getattr(gen, "text", str(gen))
+                texts[key] = text
+                parsed = parse_view_hint(text)
+                hint = parsed if key == "full" else merge_hints(hint, parsed)
         except Exception as exc:  # noqa: BLE001
-            text = ""
             raw_log[name] = {"error": f"{type(exc).__name__}: {exc}", "generation_s": round(time.time() - t1, 2)}
             views[name] = {"role": "unknown", "rotation_deg": 0, "connectors": []}
             continue
-        hint = parse_view_hint(text)
         if content:
             hint = map_hint_to_content(hint, content)
             hint["frame"] = "plane"
-        raw_log[name] = {"raw_response": text, "source_image": str(path), "content_norm": content, "generation_s": round(time.time() - t1, 2)}
+        if isinstance(frame, (list, tuple)) and len(frame) == 4:
+            try:
+                vals = [float(v) for v in frame]
+                if all(v == v for v in vals) and vals[2] > 0 and vals[3] > 0:
+                    hint["frame_mm"] = [round(v, 3) for v in vals]
+            except (TypeError, ValueError):
+                pass
+        raw_log[name] = {
+            "raw_response": texts.get("full") or texts.get("classify", ""),
+            "raw_responses": texts,
+            "prompt_profile": profile,
+            "source_image": str(path),
+            "content_norm": content,
+            "frame_mm": hint.get("frame_mm"),
+            "generation_s": round(time.time() - t1, 2),
+        }
         views[name] = hint
         print(f"{name}: role={hint['role']} outline_pts={len(hint['outline_points'])} connectors={len(hint['connectors'])} ignored={len(hint['ignored_elements'])} ({time.time()-t1:.1f}s)", flush=True)
     payload = {
@@ -237,6 +443,7 @@ def main() -> int:
         "model": args.model,
         "revision": args.revision,
         "load_s": round(load_s, 2),
+        "prompt_profile": profile,
         "used_for_geometry": False,
         "human_confirmation_required": True,
         "views": views,
