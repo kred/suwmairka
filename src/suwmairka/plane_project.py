@@ -4213,6 +4213,9 @@ class PlaneProject:
                         h_val = 0.0
                     if math.isfinite(h_val) and 0.0 < h_val <= 100.0:
                         hint_entry["height_mm"] = round(h_val, 2)
+                mount_side_raw = str(item.get("mount_side") or "").strip().lower()
+                if mount_side_raw in ("top", "bottom", "edge", "through"):
+                    hint_entry["mount_side"] = mount_side_raw
                 converted.append(hint_entry)
             if not converted:
                 continue
@@ -4263,6 +4266,76 @@ class PlaneProject:
             if save:
                 self.save()
         return applied
+
+    def _suggest_cross_side_merges_for_llm(self) -> list[dict[str, Any]]:
+        """Return gray-zone cross-side merge candidates for optional LLM confirmation.
+
+        These are top/bottom feature pairs that overlap weakly (similar position
+        but not confident enough for automatic merge).  Each entry has:
+          top_patch_mm: [x, y, w, h] in the top view's local mm frame
+          bot_patch_mm: [x, y, w, h] in the bottom view's local mm frame
+          top_view_id, bot_view_id, top_label, bot_label
+          score: float in roughly 0.08..0.33
+          area_ratio: float
+        The caller may crop the two patches, ask the VLM with
+        ``CROSS_SIDE_CONFIRM_PROMPT``, and apply manual joins on confirmation.
+        Nothing is merged automatically here.
+        """
+        plan_views = [v for v in self.views if v.get("role") in PLAN_ROLES]
+        top_views = [v for v in plan_views if v.get("role") == "top"]
+        bottom_views = [v for v in plan_views if v.get("role") == "bottom"]
+        if not top_views or not bottom_views:
+            return []
+        out: list[dict[str, Any]] = []
+        for tv in top_views:
+            for bv in bottom_views:
+                for tf in tv.get("features") or []:
+                    if not isinstance(tf, dict) or tf.get("disabled"):
+                        continue
+                    t_world = self._plan_box_to_top_world(tv, tf)
+                    ax0, ay0 = float(t_world["x_mm"]), float(t_world["y_mm"])
+                    ax1, ay1 = ax0 + float(t_world["w_mm"]), ay0 + float(t_world["h_mm"])
+                    area_a = max(1e-6, (ax1 - ax0) * (ay1 - ay0))
+                    for bf in bv.get("features") or []:
+                        if not isinstance(bf, dict) or bf.get("disabled"):
+                            continue
+                        b_world = self._plan_box_to_top_world(bv, bf)
+                        bx0, by0 = float(b_world["x_mm"]), float(b_world["y_mm"])
+                        bx1, by1 = bx0 + float(b_world["w_mm"]), by0 + float(b_world["h_mm"])
+                        area_b = max(1e-6, (bx1 - bx0) * (by1 - by0))
+                        ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+                        ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+                        inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+                        if inter <= 0:
+                            continue
+                        iou = inter / max(1e-9, area_a + area_b - inter)
+                        min_ov = inter / min(area_a, area_b)
+                        # Gray zone: weak overlap (not a confident auto-merge, but
+                        # spatially related enough to ask the VLM).
+                        if not ((iou >= 0.10 or min_ov >= 0.30) and iou < 0.35 and min_ov < 0.60):
+                            continue
+                        out.append({
+                            "top_patch_mm": [
+                                round(float(tf.get("x_mm", 0.0)), 3),
+                                round(float(tf.get("y_mm", 0.0)), 3),
+                                round(float(tf.get("w_mm", 0.0)), 3),
+                                round(float(tf.get("h_mm", 0.0)), 3),
+                            ],
+                            "bot_patch_mm": [
+                                round(float(bf.get("x_mm", 0.0)), 3),
+                                round(float(bf.get("y_mm", 0.0)), 3),
+                                round(float(bf.get("w_mm", 0.0)), 3),
+                                round(float(bf.get("h_mm", 0.0)), 3),
+                            ],
+                            "top_view_id": str(tv["id"]),
+                            "bot_view_id": str(bv["id"]),
+                            "top_label": str(tf.get("label", "")),
+                            "bot_label": str(bf.get("label", "")),
+                            "score": round(float(max(iou, min_ov * 0.85)), 4),
+                            "area_ratio": round(float(max(area_a, area_b) / min(area_a, area_b)), 3),
+                        })
+        out.sort(key=lambda c: -float(c.get("score", 0.0)))
+        return out[:20]
 
     def apply_silkscreen_cross_reference(self, *, max_distance_mm: float = 8.0) -> int:
         """Annotate unconfirmed plan parts with nearby OCR designators.
@@ -5297,6 +5370,11 @@ class PlaneProject:
             la, lb = _label_key(a), _label_key(b)
             return bool(la and lb and (la in lb or lb in la))
 
+        def _is_edge_item(item: dict[str, Any]) -> bool:
+            """True when the item's bounding box overhangs the board edge by >= 2 mm."""
+            x0, y0, x1, y1 = _box(item)
+            return x0 < -2.0 or y0 < -2.0 or x1 > W + 2.0 or y1 > D + 2.0
+
         def _compat(a: dict[str, Any], b: dict[str, Any]) -> tuple[bool, float]:
             if a.get("view_id") == b.get("view_id"):
                 return False, 0.0
@@ -5327,9 +5405,50 @@ class PlaneProject:
                 if iou >= 0.28 or (min_ov >= 0.50 and ratio <= 2.6):
                     return True, max(iou, min_ov * 0.80) + 0.15
                 return False, 0.0
-            if _kinds_compatible(a, b):
-                if iou >= 0.35 or min_ov >= 0.60:
-                    return True, max(iou, min_ov * 0.85) + 0.10
+            # Cross-side, both non-connectors.
+            if not _kinds_compatible(a, b):
+                return False, 0.0
+            ax0, ay0, ax1, ay1 = _box(a)
+            bx0, by0, bx1, by1 = _box(b)
+            a_edge = _is_edge_item(a)
+            b_edge = _is_edge_item(b)
+            a_area = max(1e-6, (ax1 - ax0) * (ay1 - ay0))
+            b_area = max(1e-6, (bx1 - bx0) * (by1 - by0))
+            area_ratio_ab = max(a_area, b_area) / min(a_area, b_area)
+            # Area-ratio gate: one detection much larger than the other and
+            # neither overhanging the edge -> body (large) vs solder-pad shadow
+            # (small); do not merge.  A pad wholly inside the body has min_ov=1
+            # but tiny IoU, so only IoU (position+size closeness) can rescue it.
+            if area_ratio_ab > 3.5 and not (a_edge or b_edge):
+                la_exact, lb_exact = _label_key(a), _label_key(b)
+                if la_exact and lb_exact and la_exact == lb_exact and iou >= 0.25:
+                    return True, max(iou, min_ov * 0.85) + 0.08
+                return False, 0.0
+            # LLM-provided mounting-side hints (from part hints): reconcile with
+            # the cross-side geometry evidence.
+            a_ms = str(a.get("mount_side") or "")
+            b_ms = str(b.get("mount_side") or "")
+            if a_ms and b_ms:
+                if a_ms == b_ms and a_ms in ("top", "bottom"):
+                    return False, 0.0
+                if a_ms in ("edge", "through") or b_ms in ("edge", "through"):
+                    if iou >= 0.20 or min_ov >= 0.45:
+                        return True, max(iou, min_ov * 0.85) + 0.15
+                    return False, 0.0
+            # Edge-mounted cross-side (button/side connector): looser threshold.
+            if a_edge or b_edge:
+                if iou >= 0.20 or min_ov >= 0.45:
+                    return True, max(iou, min_ov * 0.85) + 0.12
+                return False, 0.0
+            # Interior, similar-area: through-hole component seen from both sides.
+            # A matching exact label is a strong signal -> lower threshold.
+            la_exact, lb_exact = _label_key(a), _label_key(b)
+            if la_exact and lb_exact and la_exact == lb_exact:
+                if iou >= 0.20 or min_ov >= 0.45:
+                    return True, max(iou, min_ov * 0.85) + 0.15
+                return False, 0.0
+            if iou >= 0.35 or min_ov >= 0.60:
+                return True, max(iou, min_ov * 0.85) + 0.10
             return False, 0.0
 
         n = len(items)
@@ -5497,6 +5616,39 @@ class PlaneProject:
                 round(self._view_quality_score(view), 3),
             )
 
+        def _classify_mount_side(plan_members: list[dict[str, Any]]) -> str:
+            """Classify the board-side mounting of a component group.
+
+            Returns one of: "edge", "top_smt", "bottom_smt", "through_hole",
+            "large_body", "unknown".
+            """
+            top_ms = [m for m in plan_members if m.get("side") == "top"]
+            bot_ms = [m for m in plan_members if m.get("side") == "bottom"]
+            # Edge-mounted takes priority over all area checks.
+            for m in plan_members:
+                if _is_edge_item(m):
+                    return "edge"
+            if top_ms and not bot_ms:
+                return "top_smt"
+            if bot_ms and not top_ms:
+                return "bottom_smt"
+            if not top_ms and not bot_ms:
+                return "unknown"
+            top_area = max(
+                (float(m.get("w_mm", 0.0)) * float(m.get("h_mm", 0.0)) for m in top_ms),
+                default=0.0,
+            )
+            bot_area = max(
+                (float(m.get("w_mm", 0.0)) * float(m.get("h_mm", 0.0)) for m in bot_ms),
+                default=0.0,
+            )
+            if top_area <= 0 or bot_area <= 0:
+                return "unknown"
+            area_ratio = max(top_area, bot_area) / min(top_area, bot_area)
+            if area_ratio < 2.5:
+                return "through_hole"
+            return "large_body"
+
         merged_parts: list[dict[str, Any]] = []
         side_only_parts: list[dict[str, Any]] = []
         for group in final_groups:
@@ -5524,6 +5676,7 @@ class PlaneProject:
                 rep["primary_role"] = str(rep.get("view_role") or "")
                 rep["has_plan"] = False
                 rep["seen_from_both_sides"] = False
+                rep["mount_side"] = "edge"
                 rep["disabled"] = all(bool(m.get("disabled")) for m in ordered_side)
                 rep["seen_in_views"] = sorted({str(m.get("view_id")) for m in ordered_side})
                 rep["paired_side_ids"] = [m.get("id") for m in ordered_side[1:]]
@@ -5548,6 +5701,7 @@ class PlaneProject:
                 rep["kind"] = "connector"
                 rep["color"] = KIND_COLORS["connector"]
             rep["seen_from_both_sides"] = len({m.get("side") for m in plan_members}) > 1
+            rep["mount_side"] = _classify_mount_side(plan_members)
             rep["disabled"] = all(bool(m.get("disabled")) for m in plan_members)
             plan_views_used = sorted({str(m.get("view_id")) for m in ordered})
             rep["seen_in_views"] = plan_views_used

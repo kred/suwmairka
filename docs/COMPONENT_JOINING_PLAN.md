@@ -5,7 +5,7 @@
 improve automatic grouping of the same physical component seen from top and bottom,  
 while preventing false merges of different components at similar positions.  
 LLM can optionally validate ambiguous cross-view merge decisions.  
-**Status:** Design ready; implementation pending.
+**Status:** Implemented (steps 1–5 + optional step 6 helpers); tests in `tests/test_component_joining.py`; 253 tests pass.
 
 ---
 
@@ -701,3 +701,22 @@ No geometry or export is produced without human confirmation.
 
 The LLM validation step (§4.7) only proposes additional merges. All VLM suggestions  
 remain `confirmed=False` and are never automatically exported.
+
+---
+
+## 11. Implementation Notes
+
+Implemented in `src/suwmairka/plane_project.py`, `src/suwmairka/planes.py`,
+`src/suwmairka/qtapp/project_window.py`; tests in `tests/test_component_joining.py`.
+
+- **Area-ratio gate (§4.2):** the exact-label rescue condition is `iou >= 0.25`
+  only (not `or min_ov >= 0.60` as drafted). A solder pad fully inside the IC body
+  has `min_ov = 1.0` but `iou ≈ 0.06`; the draft condition would have merged the
+  body/pad pair that the gate exists to block (and its own test asserts they stay
+  separate). Requiring IoU keeps "position very close" meaningful for differing sizes.
+- **Step 6 (optional):** `CROSS_SIDE_CONFIRM_PROMPT` (planes.py) and
+  `PlaneProject._suggest_cross_side_merges_for_llm()` (plane_project.py) are
+  implemented as helpers returning gray-zone candidate pairs; they are not
+  auto-wired into a new LLM subprocess call.
+- **UI:** the Part inspector meta text shows the `mount_side` classification
+  (Edge-mounted / Top-side SMD / Bottom-side SMD / Through-hole / Body + pads).

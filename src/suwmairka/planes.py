@@ -331,6 +331,7 @@ def merge_plane_hints(
     by_id = {str(p["id"]): p for p in merged}
     next_idx = len(merged) + 1
     claimed: set[str] = set()
+    vlm_added: list[dict[str, Any]] = []  # VLM-only planes added in this call (dedup)
     ordered_hints = sorted(
         [h for h in (hints or []) if isinstance(h, dict)],
         key=lambda h: -_num(h.get("confidence"), 0.55),
@@ -453,6 +454,8 @@ def merge_plane_hints(
             best["kind"] = kind
             best["color"] = KIND_COLORS.get(kind, best.get("color", "#a78bfa"))
             best["height_mm"] = float(raw.get("height_mm") or _hint_default_height(label, kind, (x0, y0, x1, y1)))
+            if raw.get("mount_side"):
+                best["mount_side"] = str(raw["mount_side"])
             best["source"] = "vlm+cv"
             best["confirmed"] = False
             continue
@@ -470,6 +473,23 @@ def merge_plane_hints(
                 contained = True
                 break
         if contained:
+            continue
+        # Skip hints that substantially overlap a VLM-only plane already added
+        # in this call (symmetric duplicate check, e.g. an LLM emitting the same
+        # connector box several times with slight variations).
+        already_duplicate = False
+        for prev in vlm_added:
+            pax0, pay0 = float(prev["x_mm"]), float(prev["y_mm"])
+            pax1 = pax0 + float(prev["w_mm"])
+            pay1 = pay0 + float(prev["h_mm"])
+            ix0v, iy0v = max(x0, pax0), max(y0, pay0)
+            ix1v, iy1v = min(x1, pax1), min(y1, pay1)
+            inter_v = max(0.0, ix1v - ix0v) * max(0.0, iy1v - iy0v)
+            prev_area = max(1e-6, float(prev["w_mm"]) * float(prev["h_mm"]))
+            if inter_v >= 0.60 * min(area, prev_area):
+                already_duplicate = True
+                break
+        if already_duplicate:
             continue
         pid = f"P{next_idx}"
         while pid in by_id:
@@ -498,8 +518,11 @@ def merge_plane_hints(
             )
         except (ValueError, TypeError):
             continue
+        if raw.get("mount_side"):
+            plane["mount_side"] = str(raw["mount_side"])
         merged.append(plane)
         by_id[pid] = plane
+        vlm_added.append(plane)
     # Keep deterministic order, then any extra hints.
     return merged
 
@@ -525,8 +548,25 @@ PART_HINT_PROMPT = (
     "parts, buttons and modules. Ignore silkscreen text, traces, solder blobs, small passives and mounting holes. "
     "Return ONLY a JSON array of objects with keys: label (short name), kind (connector|ic|shielded|module|component), "
     "bbox [x0,y0,x1,y1] as integers from 0 to 1000 on the image (x right, y down), "
+    "mount_side: 'edge' if the part is at the board edge and its opening/body is visible from the other side too "
+    "(USB ports, JST headers, side buttons); 'top' if it is surface-mounted only visible from above (most ICs, "
+    "shielded cans, top-mounted caps); 'bottom' if it appears to be a solder joint or bottom-mounted component; "
+    "'through' if it is a through-hole part visible from both sides (tall electrolytic caps, through-hole headers), "
     "height_mm (estimated height above the PCB surface in mm), confidence (0..1). "
     "Do not include coordinates outside 0..1000, no prose, no markdown."
+)
+
+# Optional VLM confirmation prompt for ambiguous cross-side merge candidates
+# (see PlaneProject._suggest_cross_side_merges_for_llm).
+CROSS_SIDE_CONFIRM_PROMPT = (
+    "You are shown two cropped images of the same PCB region. "
+    "Image 1 is from the TOP side of the board. "
+    "Image 2 is from the BOTTOM side of the board (flipped for alignment). "
+    "Decide: are these two images showing the SAME physical component seen from "
+    "opposite sides of the board? "
+    "Reply with ONLY a JSON object: "
+    '{"same_component": true|false, "confidence": 0.0-1.0, "reason": "one sentence"}. '
+    "No prose, no markdown."
 )
 
 
@@ -604,5 +644,8 @@ def parse_part_hints(text: str, width_mm: float, height_mm: float) -> list[dict[
         height = _num(item.get("height_mm"), 0.0)
         if 0.0 < height <= 100.0:
             entry["height_mm"] = round(height, 2)
+        mount_side_raw = str(item.get("mount_side") or "").strip().lower()
+        if mount_side_raw in ("top", "bottom", "edge", "through"):
+            entry["mount_side"] = mount_side_raw
         out.append(entry)
     return out[:40]

@@ -3468,6 +3468,16 @@ class ProjectWindow(QMainWindow):
                         "Seen from top and bottom" if group.get("seen_from_both_sides")
                         else f"Shown on {len(group.get('member_keys') or [])} views"
                     )
+                mount_labels = {
+                    "edge": "Edge-mounted",
+                    "top_smt": "Top-side SMD",
+                    "bottom_smt": "Bottom-side SMD",
+                    "through_hole": "Through-hole (both sides)",
+                    "large_body": "Body + pads on both sides",
+                }
+                mount_side = str(group.get("mount_side") or "") if group is not None else ""
+                if mount_side in mount_labels:
+                    extra.append(mount_labels[mount_side])
                 meta_lines = (["Overhangs board edge"] if outside else []) + extra
                 self.f_meta.setText("\n".join(meta_lines))
             else:
