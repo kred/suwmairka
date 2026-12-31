@@ -1,8 +1,14 @@
 # Local-LLM Pipeline Audit
 
 **Date:** 2026-12-31  
-**Trigger:** User reports a brief error message appearing in the analysis progress panel during local-AI-assisted analysis, disappearing when analysis finishes (making it impossible to copy).  
-**Root symptom:** `AnalysisWorker._run_parts_llm` raises an exception → `progress.emit("Part labelling skipped: …")` shown in the progress panel → panel hides on success → error disappears.
+**Trigger:** User reports a brief error message appearing during local-AI-assisted analysis, disappearing after a few seconds (making it impossible to copy).  
+**Actual root symptom (verified):** `scripts/analyze_views_llm.py` crashes with
+`KeyError: 'ignored_elements'` in the default `standard`/`minimal` prompt profile because
+`merge_hints()` drops empty-list defaults from the parsed hint dict; the print line then
+indexes the missing key. The script exits before writing `llm_view_hints.json`.
+`AnalysisWorker._run_llm` is unguarded, so the `RuntimeError` reaches
+`_on_worker_failed` → `_set_status("Analysis failed: …")`, and the 5-second
+`_status_timer` then wipes the status bar message. See Finding B for the full chain.
 
 ---
 
@@ -77,26 +83,125 @@ except Exception as exc:
 
 ---
 
-### Finding B — The actual visible error (What the user sees)
+### Finding B — The actual `_run_llm` crash: `KeyError: 'ignored_elements'` (CRITICAL — ROOT CAUSE)
 
-**Root cause of the brief error message:**
+**This is the real root cause of the error the user sees.** It is a deterministic
+crash in `scripts/analyze_views_llm.py`, NOT a model-load failure and NOT the parts
+script.
 
-1. `_run_llm` / `analyze_views_llm.py` runs successfully → view hints applied.
-2. `_run_parts_llm` / `detect_planes_llm.py` fails (most likely cause: model re-load failure after `analyze_views_llm.py` has already consumed GPU/RAM, OR an `ImportError` for `mlx_vlm` in a cold environment).
-3. `_run_script` raises `RuntimeError("Local AI parts failed: …")`.
-4. This is caught → `self.progress.emit("Part labelling skipped: RuntimeError: Local AI parts failed: …")` → visible in the analysis progress panel for a few seconds.
-5. Analysis finishes successfully → `_set_busy(False)` hides the progress panel.
-6. Status bar shows "Analysis complete: …" → error message gone, impossible to copy.
+#### What happens, step by step
 
-Additionally, while the failing script is running, `_run_script` streams every stdout/stderr line as a progress message:
+1. `AnalysisWorker._run_llm` runs `analyze_views_llm.py --manifest … --out llm_view_hints.json`.
+2. The default model is `mlx-community/Qwen3-VL-4B-Instruct-4bit`; `--prompt-profile auto`
+   resolves to `standard` (`default_prompt_profile` regex matches `4B` → > 2.0).
+3. With `standard` profile the script makes **two** calls per view and merges them:
+   ```python
+   parsed = parse_view_hint(text)
+   hint = parsed if key == "full" else merge_hints(hint, parsed)
+   ```
+4. `parse_view_hint()` always returns a **complete** dict with defaults:
+   `{"role": "unknown", "rotation_deg": 0, "frame": "plane", "outline_candidate": "",
+     "outline_bbox_norm": None, "outline_points": [], "connectors": [],
+     "ignored_elements": [], "notes": ""}`.
+5. `merge_hints(primary, secondary)` starts from `out = dict(primary or {})` and
+   **only copies a secondary key when its value is truthy**:
+   ```python
+   if not out.get("ignored_elements") and sec.get("ignored_elements"):
+       out["ignored_elements"] = sec["ignored_elements"]
+   ```
+   Because `[]` is falsy, an empty list is **never written into `out`**.
+6. First call (`classify`): `merge_hints({}, parsed_classify)` therefore produces
+   only the truthy keys, typically `{"role": "top", "outline_candidate": "top", "notes": "…"}`
+   — no `outline_points`, no `connectors`, no `ignored_elements`.
+7. Second call (`structure`) for a top/bottom view: `merge_hints(hint, parsed_structure)`
+   copies `outline_bbox_norm`, `outline_points`, `connectors` — but
+   `STRUCTURE_PROMPT` never asks for `ignored_elements`, so the parsed value is `[]`
+   → falsy → **`ignored_elements` key is still missing**.
+8. The per-view summary print at the end of the loop unconditionally indexes all
+   three keys:
+   ```python
+   print(f"{name}: role={hint['role']} outline_pts={len(hint['outline_points'])} "
+         f"connectors={len(hint['connectors'])} ignored={len(hint['ignored_elements'])} ...")
+   ```
+   → **`KeyError: 'ignored_elements'`** (or `'outline_points'` / `'connectors'` if the
+   structure call was skipped — e.g. side views — or returned empty arrays).
+9. This `KeyError` is **outside** the `try/except` that wraps the generate loop, so it
+   escapes `main()`, the script exits non-zero (traceback on stderr), and:
+   - `out.write_text(...)` is never reached → `llm_view_hints.json` is **not** written;
+   - `shutil.rmtree(scaled_dir)` is never reached → `pcb_view_llm_*` tempdirs are
+     left behind (observed in `.tmp/projects/project/` at 11:13 and twice at 11:52,
+     each containing only the first view's scaled JPG);
+   - the previous `llm_view_hints.json` stays stale (last mtime 10:37 vs manifest 11:52).
+10. `AnalysisWorker._run_script` sees rc != 0 → raises
+    `RuntimeError("Local AI hints failed: …KeyError: 'ignored_elements'")`.
+11. `_run_steps` has NO try/except around `_run_llm` (Finding A) → the exception
+    escapes to `run()` → `failed.emit("RuntimeError: Local AI hints failed: …")` →
+    `_on_worker_failed` → `_set_status("Analysis failed: …")`.
+12. **Why it disappears after a few seconds:** `_set_status` starts a single-shot
+    `self._status_timer` with `setInterval(5000)` (5 s). On timeout
+    `_expire_status()` replaces the status bar with the guidance text (or clears it).
+    So the "Analysis failed: …" message is visible for exactly ~5 seconds and then
+    becomes unrecoverable — matching the user's report.
 
-```python
-self.progress.emit(f"{label}: {text[:110]}")
+Note: `_run_parts_llm` is never reached in this failure (no `pcb_parts_llm_*` dirs,
+no `llm_parts_manifest.json`/`llm_part_hints.json` exist) — the view-hints crash
+aborts the worker first.
+
+#### Why previous tests missed it
+
+- `tests/test_llm_helpers.py` calls `merge_hints(classify, structure)` only with
+  fixtures where `outline_points`/`connectors` are non-empty, and it never asserts
+  `ignored_elements in merged`.
+- No test executes the per-view loop/print in `analyze_views_llm.main()` or feeds a
+  realistic "empty list" response through `merge_hints`.
+- The `full` profile (pre-audit default) does `hint = parsed` (no merge) and therefore
+  always has all keys → the crash was introduced by the audit's split-prompt change
+  (commit `19d0128`, `merge_hints()` + `standard` profile).
+
+#### Reproduction (verified)
+
+```bash
+# 1. helper-level reproduction (no ML needed):
+.venv/bin/python - <<'PY'
+import importlib.util
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("m", Path("scripts/analyze_views_llm.py"))
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+c = m.parse_view_hint('{"role":"top","outline_candidate":"top","ignored_elements":[],"notes":"top"}')
+s = m.parse_view_hint('{"outline_bbox":[100,100,900,900],"outline_points":[[100,100],[900,100],[900,900]],"connectors":[]}')
+h = m.merge_hints(m.merge_hints({}, c), s)
+print(sorted(h))            # lacks 'ignored_elements', 'connectors'
+print('ignored_elements' in h)  # False → KeyError at print line
+PY
 ```
 
-So the user may also see individual traceback lines (e.g. "Local AI parts: Traceback (most recent call last):" etc.) before the final "Part labelling skipped: …" message.
+Real invocation of the committed script with the user's manifest crashes as:
 
-**Secondary effect:** No matter which script fails (`detect_planes_llm.py` or any script called through `_run_script`), the user has no persistent record of what went wrong.  The error is invisible after a few seconds.
+```text
+File ".../scripts/analyze_views_llm.py", line 440, in main
+    print(f"{name}: role={hint['role']} outline_pts={len(hint['outline_points'])} ...")
+KeyError: 'ignored_elements'
+```
+
+Also applies to the `minimal` profile (`hint = merge_hints({}, parsed)` only runs the
+classify prompt → `outline_points`/`connectors`/`ignored_elements` are always absent →
+`KeyError: 'outline_points'`). The `full` profile is safe because `parse_view_hint`
+returns complete defaults.
+
+Even after the print line is fixed, a second latent defect remains: because `merge_hints`
+drops falsy keys, `rotation_deg` and `frame` are also absent from the merged hint
+(`rotation_deg` is `0`, `frame` is `"plane"` — both falsy checks mean they are not copied).
+`apply_llm_hints` reads `hint.get("rotation_deg")` / `hint.get("frame")` and therefore the
+VLM's rotation/plane-frame hints are silently dropped. Fix 0 (defaults from the full
+schema) fixes this too.
+
+#### Secondary (independent) cause of "disappears after a few seconds"
+
+Even after the KeyError is fixed, failures reported through `_set_status()` are
+erased after 5 seconds by `_status_timer`. Any error that should be actionable must
+persist in the status bar (stop the timer for error/failure states) or be recorded in
+a visible log/history, or the same "can't copy the message" symptom will recur for
+every other failure.
 
 ---
 
@@ -174,7 +279,8 @@ This is a minor code quality issue (the comment is misleading), not a functional
 | Finding | Severity | User-visible symptom |
 |---------|----------|----------------------|
 | A — `_run_llm` unguarded | High | If view-hint script fails → hard "Analysis failed" in status bar, CV results lost |
-| B — Brief error from parts | High | "Part labelling skipped: …" flashes in progress panel, impossible to copy or act on |
+| B — `KeyError: 'ignored_elements'` in `analyze_views_llm.py` | **Critical — root cause** | View-hints script always crashes in default `standard`/`minimal` profiles → "Analysis failed: … KeyError: 'ignored_elements'" flashes for 5 s then vanishes (because `_status_timer` expires), LLM hints never applied, stale `llm_view_hints.json` kept, tempdirs leaked |
+| B2 — 5 s `_status_timer` erases failure status | High | Even correct error messages disappear after 5 s, impossible to copy/act on |
 | C — Async LLM untested | High | Any regression in the worker path goes undetected |
 | D — Sync/async inconsistency | Medium | Parts failure is silent in sync path, noisy in async path |
 | E — wait timeout | Low | Misleading code, not a real bug |
@@ -183,7 +289,130 @@ This is a minor code quality issue (the comment is misleading), not a functional
 
 ## 4. Exact Fixes for a Less-Capable Model
 
-Apply all five changes to the files listed.  No other files need to change.
+Apply the fixes in order.  **Fix 0 is the actual bug the user hit; Fix 1–5 are the
+robustness fixes from the original audit.**  No other files need to change.
+
+---
+
+### Fix 0 — Make `merge_hints` always return the full schema (Finding B: root cause)
+
+**File:** `scripts/analyze_views_llm.py`
+
+**Why:** `parse_view_hint()` always returns all 9 keys, but `merge_hints()` starts from
+`dict(primary or {})` and only copies truthy values from `secondary`. Empty lists /
+None / "" defaults disappear, so the caller (and the print line) can `KeyError` on
+`ignored_elements`, `outline_points`, or `connectors`. This breaks `standard` (default
+for the 4B model) and `minimal` profiles.
+
+**Locate** `def merge_hints(primary: dict, secondary: dict) -> dict:` (approx. line 112):
+
+```python
+def merge_hints(primary: dict, secondary: dict) -> dict:
+    """Merge classify-call and structure-call hint dicts (primary wins conflicts)."""
+    out = dict(primary or {})
+    sec = secondary or {}
+    for key in ("role", "outline_candidate", "notes"):
+        if not out.get(key) or out.get(key) == "unknown":
+            if sec.get(key) and sec.get(key) != "unknown":
+                out[key] = sec[key]
+    if not out.get("outline_bbox_norm") and sec.get("outline_bbox_norm"):
+        out["outline_bbox_norm"] = sec["outline_bbox_norm"]
+    if not out.get("outline_points") and sec.get("outline_points"):
+        out["outline_points"] = sec["outline_points"]
+    if not out.get("connectors") and sec.get("connectors"):
+        out["connectors"] = sec["connectors"]
+    if not out.get("ignored_elements") and sec.get("ignored_elements"):
+        out["ignored_elements"] = sec["ignored_elements"]
+    return out
+```
+
+**Replace the body** with a version that starts from the full default schema (identical
+to what `parse_view_hint()` returns) and overlays primary, then fills anything still
+empty from secondary:
+
+```python
+def merge_hints(primary: dict, secondary: dict) -> dict:
+    """Merge classify-call and structure-call hint dicts (primary wins conflicts)."""
+    out: dict = {
+        "role": "unknown",
+        "rotation_deg": 0,
+        "frame": "plane",
+        "outline_candidate": "",
+        "outline_bbox_norm": None,
+        "outline_points": [],
+        "connectors": [],
+        "ignored_elements": [],
+        "notes": "",
+    }
+    out.update(primary or {})
+    sec = secondary or {}
+    for key in ("role", "outline_candidate", "notes"):
+        if not out.get(key) or out.get(key) == "unknown":
+            if sec.get(key) and sec.get(key) != "unknown":
+                out[key] = sec[key]
+    if out.get("rotation_deg") in (None, 0) and sec.get("rotation_deg"):
+        out["rotation_deg"] = sec["rotation_deg"]
+    if not out.get("frame") and sec.get("frame"):
+        out["frame"] = sec["frame"]
+    if not out.get("outline_bbox_norm") and sec.get("outline_bbox_norm"):
+        out["outline_bbox_norm"] = sec["outline_bbox_norm"]
+    if not out.get("outline_points") and sec.get("outline_points"):
+        out["outline_points"] = sec["outline_points"]
+    if not out.get("connectors") and sec.get("connectors"):
+        out["connectors"] = sec["connectors"]
+    if not out.get("ignored_elements") and sec.get("ignored_elements"):
+        out["ignored_elements"] = sec["ignored_elements"]
+    return out
+```
+
+(Note: the `rotation_deg` copy is needed because the first call is
+`merge_hints({}, parsed_classify)` — i.e. the classify result arrives as *secondary*.
+The original merge loop never copied `rotation_deg` from secondary at all.)
+
+**Also harden the print line** (defense in depth; the same key-indexing pattern
+would crash again if any future path returns a sparse dict). Locate approx. line 440:
+
+```python
+        print(f"{name}: role={hint['role']} outline_pts={len(hint['outline_points'])} connectors={len(hint['connectors'])} ignored={len(hint['ignored_elements'])} ({time.time()-t1:.1f}s)", flush=True)
+```
+
+**Replace with:**
+
+```python
+        print(
+            f"{name}: role={hint.get('role', 'unknown')} "
+            f"outline_pts={len(hint.get('outline_points') or [])} "
+            f"connectors={len(hint.get('connectors') or [])} "
+            f"ignored={len(hint.get('ignored_elements') or [])} ({time.time()-t1:.1f}s)",
+            flush=True,
+        )
+```
+
+**Regression test** — add to `tests/test_llm_helpers.py`:
+
+```python
+def test_merge_hints_keeps_full_schema_when_secondary_lists_are_empty() -> None:
+    mod = _load_views_script()
+    classify = mod.parse_view_hint(
+        '{"role":"top","rotation_deg":90,"outline_candidate":"top","ignored_elements":[],"notes":"top"}'
+    )
+    structure = mod.parse_view_hint(
+        '{"outline_bbox":[100,100,900,900],"outline_points":[[100,100],[900,100],[900,900]],"connectors":[]}'
+    )
+    merged = mod.merge_hints(mod.merge_hints({}, classify), structure)
+    for key in ("role", "rotation_deg", "frame", "outline_candidate",
+                "outline_bbox_norm", "outline_points", "connectors",
+                "ignored_elements", "notes"):
+        assert key in merged, f"merge_hints dropped key {key!r}"
+    assert merged["rotation_deg"] == 90
+    assert merged["ignored_elements"] == []
+    assert merged["outline_points"] == [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]
+```
+
+**Optional but recommended:** add a test that invokes the script's main-loop logic
+without the ML runtime (e.g. `--photos` with a stubbed `generate`), or at minimum
+assert that the summary print is reached with an empty-list hint — see Finding C
+(Fix 4).
 
 ---
 
@@ -387,17 +616,84 @@ assert isinstance(result, dict)
 
 ---
 
+### Fix 6 — Keep failure messages on screen (Finding B2)
+
+**File:** `src/suwmairka/qtapp/project_window.py`
+
+`_set_status` currently starts a 5-second single-shot timer for every message;
+`_expire_status()` then replaces it with guidance text (or "").  Failures must not
+be silently erased.
+
+**Locate** `_set_status` (approx. line 1008):
+
+```python
+def _set_status(self, text: str) -> None:
+    self.status_label.setText(text)
+    self._status_is_guidance = False
+    if text:
+        self._status_timer.start()
+    else:
+        self._status_timer.stop()
+```
+
+**Option A (minimal):** add a `sticky: bool = False` parameter; callers that report
+errors pass `sticky=True` and the timer is not started.  At minimum update
+`_on_worker_failed` and `_on_worker_cancelled` to pass `sticky=True`.
+
+```python
+def _set_status(self, text: str, *, sticky: bool = False) -> None:
+    self.status_label.setText(text)
+    self._status_is_guidance = False
+    if sticky:
+        self._status_timer.stop()
+    elif text:
+        self._status_timer.start()
+    else:
+        self._status_timer.stop()
+```
+
+and in `_on_worker_failed`:
+```python
+self._set_status(f"Analysis failed: {message}", sticky=True)
+```
+
+**Option B (recommended):** also make the full failure text copyable/selectable by
+setting `self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)`
+and ensure the failed message contains the tail of the subprocess traceback
+(`_run_script` already appends `tail`).
+
+---
+
 ## 5. Files to Change Summary
 
 | File | Change |
 |------|--------|
+| `scripts/analyze_views_llm.py` | **Fix 0: `merge_hints` full-schema defaults; `.get()` print line** |
+| `tests/test_llm_helpers.py` | **Fix 0: regression test for empty lists** |
 | `src/suwmairka/qtapp/analysis_worker.py` | Fix 1: wrap `_run_llm`; Fix 2: accumulate warnings in return value |
-| `src/suwmairka/qtapp/project_window.py` | Fix 2: show warnings in status bar on success; Fix 3: `_run_local_parts` error reporting |
+| `src/suwmairka/qtapp/project_window.py` | Fix 2: show warnings; Fix 3: `_run_local_parts` error reporting; Fix 6: sticky error status |
 | `tests/test_qt_project_window.py` | Fix 4: add worker LLM test with `Popen` patch; Fix 5: add `apply=True` parts test |
 
 ---
 
 ## 6. Evidence
+
+**Direct reproduction of the crash (verified on this machine):**
+
+```text
+File ".../scripts/analyze_views_llm.py", line 440, in main
+    print(f"{name}: role={hint['role']} outline_pts={len(hint['outline_points'])} connectors={len(hint['connectors'])} ignored={len(hint['ignored_elements'])} ({time.time()-t1:.1f}s)", flush=True)
+KeyError: 'ignored_elements'
+```
+
+**Filesystem evidence from the user's project (`.tmp/projects/project/`):**
+
+- `pcb_view_llm_xwdmdbsk/`, `pcb_view_llm_jdyk5ibm/` (11:52) and `pcb_view_llm_bye4b5dq/` (11:13)
+  each contain only `IMG_20261229_110851673_HDR.jpg` (the first manifest view) —
+  leftover `scaled_dir` tempdirs because `shutil.rmtree` at line 452 never ran.
+- `llm_manifest.json` mtime 11:52; `llm_view_hints.json` mtime 10:37 (stale) —
+  the script crashed before `out.write_text` at line 453.
+- No `pcb_parts_llm_*` dirs, no `llm_parts_manifest.json` — `_run_parts_llm` never ran.
 
 **Code evidence (analysis_worker.py lines 153–182):**
 
@@ -417,6 +713,9 @@ try:
 except Exception as exc:
     self.progress.emit(f"Part labelling skipped: {exc}")  # THIS is what the user sees
 ```
+
+**Code evidence (project_window.py `_status_timer`):** `setInterval(5000)` at line 230;
+`_expire_status()` at line 1016 replaces the text with guidance when `step != 4`.
 
 **Test evidence (test_qt_project_window.py lines 619–627):**
 
