@@ -2,7 +2,7 @@
 
 **Date:** 2027-01-01
 **Based on:** `docs/VIDEO_PHOTOGRAMMETRY_RESEARCH.md` (commit `b71a4d2`)
-**Status:** Revised after three independent reviews (geometry, architecture/UX, validation/performance); see §11
+**Status:** Revised after six independent reviews (geometry, architecture/UX, validation/performance; then KISS/DRY/actionability, cross-platform portability, UI/UX anti-patterns); see §11, §12
 **Scope:** lens distortion correction (Phase 1), video multi-frame mosaic (Phase 2), evidence-based two-sided alignment (Phase 3). No new dependencies, no network, no change to the app goal or VLM hint-only safety contract.
 
 ---
@@ -48,29 +48,54 @@ These came from code inspection and independent probes (OpenCV 5.1.0 / Pillow / 
 
 ## 3. Architecture and Data Flow
 
-### 3.1 Canonical prepared source frame (`PlaneProject.prepare_source_image`)
+### 3.1 Coordinate frames (reference table)
 
-One function owns "what pixels the app works on" for a view:
+| Frame name | Description | Where used |
+|---|---|---|
+| **raw** | Pixels as stored on disk before any correction; EXIF-rotated to upright | `v["raw_image_size_px"]`, `board.source_corners_px`, `measurements[].p1/p2` |
+| **working** (prepared) | Raw → undistorted + valid-mask crop when a profile is active; equals raw when no profile | `v["image_size_px"]`, `board.corners_px`, guide click mapping, side analysis |
+| **oriented** | Working → flip/rotation as set by the user | Previews, `oriented_photo_path`, LLM crops |
+| **board mm** | Real-world mm in the rectified board plane | All `_mm` fields, axis guides, exports |
+
+All coordinate arithmetic cross-references this table. When "working frame" is mentioned elsewhere in this document, it means the "working (prepared)" row above.
+
+### 3.2 Canonical prepared source frame (`PlaneProject.prepare_source_image`)
+
+One function owns "what pixels the app works on" for a view. It returns a **typed** result:
 
 ```python
-def prepare_source_image(self, view: dict, *, profile_override=None) -> tuple[np.ndarray, dict]:
-    # returns RGB uint8 in the view's working pixel frame (pre-flip/pre-rotation) + camera info
+@dataclass
+class SourceImageInfo:
+    applied: bool               # True if lens correction was applied
+    source: str                 # "profile", "mosaic", or "none"
+    profile_id: str | None
+    profile_hash: str | None
+    source_size_px: tuple[int, int]   # (w, h) before correction
+    working_size_px: tuple[int, int]  # (w, h) after correction / crop
+    crop_offset_px: tuple[int, int]   # (x, y) offset; (0, 0) when not applied
+    new_K: list[list[float]] | None   # 3×3 camera matrix in working frame
+    reason: str | None                # human-readable reason when applied=False
+    mosaic_stale: bool = False        # video view only
+    mosaic_missing: bool = False      # video view only
+
+def prepare_source_image(self, view: dict, *, profile_override=None) -> tuple[np.ndarray, SourceImageInfo]:
+    # returns RGB uint8 in working frame (pre-flip/pre-rotation) + typed info
 ```
 
-- **Photo view:** load raw `v["photo"]` via `load_image_rgb` (EXIF-normalized) → if an effective camera profile is resolved and applicable, undistort once with isotropic K + valid-mask crop (§5.1) → return image + `info` (`profile_id`, `profile_hash`, `applied`, `reason`, `source_size`, `working_size`, `crop_offset`, `new_K`). If no profile: returns the raw image unchanged and `applied=False`.
-- **Video view:** `v["photo"]` is the current still (`mosaic.png`, or `poster.jpg` before the first Analyze). `prepare_source_image` never decodes video synchronously; it returns the current still as-is and records whether the mosaic is fresh. When the mosaic is fresh and already lens-corrected by `mosaic_from_video`, `info = {applied: True, source: "mosaic", profile_hash: ...}` and no profile is re-applied. When the recipe is stale or no mosaic exists, `info` records `mosaic_stale=True` / `mosaic_missing=True`, `applied=False`; `compute_guidance()` surfaces that Analyze will rebuild, and the worker rebuilds before processing (§6.2).
-- Caching: in-memory per-`PlaneProject` LRU (max 2 images, ~72 MB worst case) keyed by `(photo path, mtime_ns, size, profile_hash, PREPARE_VERSION)`; no derived PNG written. `info` is persisted on the view (`preprocess.camera`) so other processes can convert coordinates; project embeds the profile snapshot (§4.1).
-- **All raw-photo consumers switch to `prepare_source_image`**: `classify_roles`, `process_view` (plan + side), `_write_padded_plane_photo` caller, `_write_side_padded_image`, `classify_side_roles`, `analyze_side_views`, `oriented_photo_path`. Existing flip/rotation order is unchanged but now operates on the prepared image; the prepared frame is the canonical processed frame.
-- `v["image_size_px"]` becomes the prepared working size (same as raw when no profile); `v["raw_image_size_px"]` records raw dimensions. `board.corners_px`, `source_bbox_px`, `plane_content_rect_px`, guide transforms and preview normalization (`axis_guides.plane_to_preview_norm` / `preview_norm_to_plane`) all operate in the prepared/oriented frame because previews (`oriented_photo_path`) also render from the prepared image. Raw provenance is kept in `board.source_corners_px` and `report["image_processing"]["lens_correction"]`; axis guides remain in board mm and are unaffected.
-- `oriented_photo_path` cache key adds the prepared-source key (photo path, mtime, size, profile hash) plus rotation/flip/max_side, so poster→mosaic replacement or profile changes invalidate previews.
-- Preview/guide coordinate round-trip tests must cover nonzero crop offset + rotation/flip combinations; `oriented_photo_path` and guide click mapping use the same prepared frame.
+- **Photo view:** load raw `v["photo"]` via `load_image_rgb` (EXIF-normalized) → if an effective camera profile is resolved and applicable, undistort once with isotropic K + valid-mask crop (§5.1) → return image + `SourceImageInfo(applied=True, ...)`. If no profile: return raw image + `SourceImageInfo(applied=False, source="none", crop_offset_px=(0,0), ...)`.
+- **Video view:** `v["photo"]` is the current still (`mosaic.png`, or `poster.jpg` before the first Analyze). `prepare_source_image` never decodes video synchronously; it returns the current still as-is. When the mosaic is fresh and already lens-corrected by `mosaic_from_video`, returns `SourceImageInfo(applied=True, source="mosaic", ...)` and no profile is re-applied. When the recipe is stale or no mosaic exists, returns `SourceImageInfo(applied=False, mosaic_stale=True/mosaic_missing=True, ...)`; `compute_guidance()` surfaces that Analyze will rebuild (§6.2).
+- Caching: in-memory per-`PlaneProject` LRU (max 2 images, ~72 MB worst case) keyed by `(photo path, mtime_ns, size, profile_hash)`; no derived PNG written. The `SourceImageInfo` is persisted on the view (`preprocess.camera`) for coordinate conversion by other processes; project embeds the profile snapshot (§4.1).
+- **Consumers that switch to `prepare_source_image`**: `process_view` (plan + side), `_write_padded_plane_photo` caller, `_write_side_padded_image`, `classify_side_roles`, `analyze_side_views`. **`classify_roles` and `oriented_photo_path` use the raw image directly** — `classify_roles` only needs a coarse quad detection for role assignment (no geometry measurements; undistorting for a go/no-go check wastes time), and `oriented_photo_path` writes a display thumbnail (no geometry measurement; applying full undistortion to a 1600 px thumbnail provides no geometric benefit). Existing flip/rotation order is unchanged but now operates on the prepared image for geometry consumers.
+- `v["image_size_px"]` becomes the working size (same as raw when no profile); `v["raw_image_size_px"]` records raw dimensions. The 12 existing callers of `v["image_size_px"]` in `plane_project.py` for geometry calculations continue using it correctly (working frame); display-only callers (thumbnail generation) use `raw_image_size_px`. Enumerated at PR2 implementation time.
+- `oriented_photo_path` cache key adds `(photo path, mtime, size, profile_hash)` plus rotation/flip/max_side so poster→mosaic replacement or profile changes invalidate previews.
+- Preview/guide coordinate round-trip tests must cover nonzero crop offset + rotation/flip combinations; guide click mapping uses the prepared frame.
 
-### 3.2 Data flow
+### 3.3 Data flow
 
 ```
 Single-photo CLI/library:
 raw photo (EXIF-normalized)
-  → [profile?] camera_profile.prepare_rgb(): isotropic undistort + valid crop
+  → [profile?] camera_profile.undistort_rgb(): isotropic undistort + valid crop
        → remap corners + Measurement endpoints (raw→working; guide does inverse)
   → detect_board_quad → solve_board_dimensions → rectify_image
   → holes/shape/planes → artifacts (report records working + source corners)
@@ -79,13 +104,13 @@ Project view:
 source: photo | video (poster.jpg until analysis)
   video → [Phase 2 worker] mosaic_from_video (profile applied per frame, already undistorted)
              → mosaic.png + mosaic.json (profile_hash, recipe)
-  → prepare_source_image(view) (no double correction for video)
-  → classify_roles (prepared) → process_view plan/side (prepared, existing flip/rot)
-  → [Phase 3] stereo_align.evaluate_plan_alignment() (+ legacy/auto/user policy)
+  → prepare_source_image(view) → SourceImageInfo (no double correction for video)
+  → classify_roles (raw image, coarse only) → process_view plan/side (prepared, existing flip/rot)
+  → [Phase 3] evaluate_plan_alignment() (+ legacy/auto/user policy)
   → fuse/merge/cutouts/LLM inputs/guidance → save
 ```
 
-### 3.3 New / modified modules
+### 3.4 New / modified modules
 | Path | Type | Responsibility |
 |---|---|---|
 | `src/suwmairka/camera_profile.py` | new | `CameraProfile`, store/resolution/embedding, EXIF fingerprint, isotropic undistort + valid crop, forward/inverse point maps, config dirs |
@@ -105,12 +130,12 @@ source: photo | video (poster.jpg until analysis)
 ## 4. Data Contracts (additive, versioned)
 
 ### 4.1 Camera profile (`suwmairka.camera_profile.v1`)
-Store directory: `SUWMAIRKA_CAMERA_PROFILES` env override; else pure-stdlib platform config:
-- macOS `~/Library/Application Support/suwmairka/camera_profiles`
-- Linux `$XDG_CONFIG_HOME/suwmairka/camera_profiles` or `~/.config/suwmairka/camera_profiles`
-- Windows `%APPDATA%/suwmairka/camera_profiles`
+Store directory: `SUWMAIRKA_CAMERA_PROFILES` env override; else use the **same** resolution as the existing `paths.py` (`QStandardPaths.writableLocation(AppDataLocation)`) so both paths agree on the same machine. For headless/CLI use without Qt, fall back to:
+- macOS: `Path.home() / "Library" / "Application Support" / "suwmairka" / "camera_profiles"`
+- Linux: `Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "suwmairka" / "camera_profiles"` (note: `XDG_DATA_HOME`, not `XDG_CONFIG_HOME` — profiles are persistent user data, not config)
+- Windows: `Path(os.environ["APPDATA"]) / "suwmairka" / "camera_profiles"` — `%APPDATA%` must be expanded via `os.environ`, never via `pathlib.Path("$APPDATA/...")` or `Path("%APPDATA%/...")` which create literal directory names on Windows.
 
-No PySide6 import in core; CLI works headless. One JSON per profile `<id>.json`:
+The store directory is created on first use with `Path.mkdir(parents=True, exist_ok=True)`. No PySide6 import in core; CLI works headless. One JSON per profile `<id>.json` (lowercase IDs only to avoid case-sensitivity divergence between Linux and macOS/Windows):
 
 ```json
 {
@@ -127,15 +152,44 @@ No PySide6 import in core; CLI works headless. One JSON per profile `<id>.json`:
 }
 ```
 - `dist_coeffs` always normalized to 5 values (k3=0 when `CALIB_FIX_K3`); validation: finite, positive focal lengths, aspect/principal point sanity, bounded distortion displacement.
-- **Embedding & resolution:** whenever a profile is used, `PlaneProject.ensure_profile_embedded(profile)` stores a snapshot (minus source path) in `project["camera_profiles"][id]`. Resolution priority for a view: (1) explicit per-view `camera_profile_id` or project default (`camera_profile_id`, default `"auto"`), (2) embedded snapshot for that id, (3) store file by id, (4) for `"auto"` only: unique EXIF make+model+lens match from store; ambiguous/missing → no profile + reason. Video views never auto-match from poster EXIF (poster has none); the UI/CLI requires explicit selection or calibration from video. Changing a profile updates its snapshot hash; projects remain reproducible if store files are deleted.
+- **JSON serialization:** all profile JSON files are written with `Path.write_text(json.dumps(..., indent=2), encoding="utf-8", newline="\n")` (explicit `newline="\n"` required — Python text mode writes CRLF on Windows by default, which would differ across platforms in content hashes). Paths stored in project/mosaic JSON use POSIX separators (`path.as_posix()`).
+- **Embedding & resolution:** whenever a profile is used, `PlaneProject.ensure_profile_embedded(profile)` stores a snapshot (minus source path) in `project["camera_profiles"][id]`. Resolution priority for a view: (1) explicit per-view `camera_profile_id`, (2) project default (`camera_profile_id`, default `"auto"`), (3) embedded snapshot for that id, (4) store file by id, (5) for `"auto"` only: unique EXIF make+model+lens match from store; ambiguous/missing → no profile + reason. Video views never auto-match from poster EXIF (poster has none); the UI/CLI requires explicit selection or calibration from video. Changing a profile updates its snapshot hash; projects remain reproducible if store files are deleted.
 - Profile hash = sha256 of `(calibrated_size_px, camera_matrix, dist_coeffs)`; stored with view/mosaic.
+
+**Example view in project.json (before → after video import with profile):**
+
+```jsonc
+// Before (photo view, no profile):
+{
+  "photo": "views/V1/photo.jpg",
+  "source_kind": "photo",
+  "image_size_px": [3024, 4032]
+}
+
+// After (video view with mosaic built, profile applied):
+{
+  "photo": "views/V2/mosaic.png",
+  "source_kind": "video",
+  "video": "views/V2/source.mp4",
+  "poster_image": "views/V2/poster.jpg",
+  "mosaic_image": "views/V2/mosaic.png",
+  "mosaic_ready": true,
+  "mosaic_recipe": {"video_mtime_ns": 1735123456789012345, "max_frames": 40, "max_side": 2000, "median_window": 5, "profile_hash": "a1b2c3d4", "mosaic_version": "1.0"},
+  "mosaic_status": {"state": "ok", "message": "18 frames used"},
+  "image_size_px": [1920, 1080],
+  "raw_image_size_px": [1920, 1080],
+  "camera_profile_id": "cal_20270102_ab12cd",
+  "preprocess": {"camera": {"applied": true, "source": "mosaic", "profile_hash": "a1b2c3d4", "crop_offset_px": [0, 0], "working_size_px": [1920, 1080]}}
+}
+```
 
 ### 4.2 View fields
 - `source_kind: "photo" | "video"` (absent = photo), `video`, `poster_image`, `mosaic_image`, `mosaic_ready`, `mosaic_recipe`, `mosaic_status: {state, message}`, `mosaic_meta` (path-free).
-- `camera_profile_id: str | None` (None = inherit project default; `"none"`/None semantics defined), `preprocess.camera = {...}` merged, never replaced.
+- `camera_profile_id: str | None` (None = inherit project default; `"none"`/None semantics defined), `preprocess.camera = {...}` merged (never replaced — fix for `_build_llm_inputs` wholesale overwrite of `v["preprocess"]`: change that line to `v.setdefault("preprocess", {}).update({"camera": cam_info})`).
 - `plan_alignment_source: "auto" | "user" | "legacy"`; `metrics.alignment = {...}`; `raw_image_size_px`.
-- `from_dict` path keys add `video`, `poster_image`, `mosaic_image`; metadata objects contain no paths. `from_dict` migration: if a view has `plan_alignment` but no `plan_alignment_source`, set `"legacy"`.
-- `to_dict` relative path handling covers new root keys; tests for nested metadata round-trip.
+- `from_dict` **path keys** add `video`, `poster_image`, `mosaic_image` — these must be added to the `path_keys` tuple in `from_dict()` so relative POSIX paths are resolved to absolute on load. Without this, projects containing video views cannot be reopened on any platform. Metadata objects contain no absolute paths.
+- `from_dict` migration: if a view has `plan_alignment` but no `plan_alignment_source`, set `"legacy"`.
+- `to_dict` stores all new path fields as POSIX-relative strings (`path.relative_to(project_dir).as_posix()`); round-trip tests for moved project.
 
 ### 4.3 Report additions
 - `report["image_processing"]["lens_correction"] = {profile_id, name, profile_hash, applied, source, calibrated_size_px, source_size_px, working_size_px, crop_offset_px, new_K, rms_px}` (when a profile was used; also recorded for pre-corrected project path via `lens_correction_info`).
@@ -149,25 +203,27 @@ No PySide6 import in core; CLI works headless. One JSON per profile `<id>.json`:
 ### 5.1 `camera_profile.py`
 - `CameraProfile` dataclass, `to_dict/from_dict`, `save/load`, validation (including distortion polynomial monotonic radial mapping over the covered radius; max correction displacement ≤20% half-diagonal; warn if fx/fy outside [0.75,1.35] or principal point >15% off centre).
 - `read_camera_exif(path)` (Pillow `getexif()` before transpose) → device/lens fingerprint; `load_image_rgb` still handles EXIF normalization.
-- **Target-frame compatibility (strict):** scale K only when target aspect ratio matches calibrated aspect within 1% **and** orientation is the same (no 90° K transposition); uniform scale `s = w/cal_w` must match `h/cal_h` within 1%. Otherwise return `applied=False` with reason (`resolution_or_aspect_mismatch`, `orientation_mismatch`); UI shows "profile not applied to this photo/video mode". Photo vs video/EIS modes are separate profiles.
+- **Target-frame compatibility (strict):** scale K only when target aspect ratio matches calibrated aspect within 1% **and** orientation is the same (no 90° K transposition); isotropic scale `s = (w/cal_w + h/cal_h) / 2` (average of width and height ratios; only valid when both ratios agree within 1%, otherwise `applied=False`). If they don't agree: `applied=False` with reason `resolution_or_aspect_mismatch`; UI shows "Lens profile skipped — made from a different camera mode or resolution". Photo vs video/EIS modes are separate profiles.
+- **Shared utilities (DRY):** `frame_sharpness(gray_uint8) -> float` (Laplacian variance, used by both `calibrate_camera.py` and `video_mosaic.py`); `OperationCancelledError(Exception)` (single cancellation exception for both calibration and mosaic; replaces separate `CalibrationCancelled`/`MosaicCancelled`); `ProgressCallback = Callable[[int, int, str], None]` (step, total, message).
 - **Undistortion (isotropic + valid-mask crop):**
-  - `K_t = scale(K, s)`, `new_K = K_t` (no `getOptimalNewCameraMatrix(alpha=0)`). Build maps `cv2.initUndistortRectifyMap(K_t, dist, None, K_t, target_size, cv2.CV_32FC1)` (cache LRU max 2 map pairs; generate once per video run and release after).
-  - Valid mask via `cv2.remap(ones, mapx, mapy, INTER_NEAREST, borderValue=0)`; erode 2 px; find the largest axis-aligned inscribed rectangle; crop; if resulting area <60% of input or valid fraction <0.5, refuse with reason. Record `crop_offset_px` + `working_size_px`. (This avoids anisotropic matrices and guarantees no invalid border enters `detect_board_quad`.)
-  - `undistort_rgb(img, profile) → (rgb, info)`; `prepare_rgb` accepts raw RGB already EXIF-normalized.
-  - **Forward point map (raw→working):** `pts_w = cv2.undistortPoints(pts_raw.reshape(-1,1,2), K_t, dist, P=K_t).reshape(-1,2) - crop_offset`. **Inverse (working→raw):** `norm = cv2.undistortPoints(pts_w + crop_offset, K_t, None, P=None)`; rays `(norm, 1)`; `raw = cv2.projectPoints(rays, 0, 0, K_t, dist)[0]`. Tests validate forward map against remap ring/blob positions and inverse round-trip, not just self-consistency.
+  - `K_t = K * s` (uniform scale; `new_K = K_t`). Build maps `cv2.initUndistortRectifyMap(K_t, dist, None, K_t, target_size, cv2.CV_32FC1)` (cache LRU max 2 map pairs, keyed by `(profile_hash, target_w, target_h)`; release after video mosaic run).
+  - Valid mask via `cv2.remap(ones, mapx, mapy, INTER_NEAREST, borderValue=0)`; erode 2 px; find the largest axis-aligned inscribed rectangle; crop; if resulting area <60% of input or valid fraction <0.5, refuse with reason. Record `crop_offset_px` + `working_size_px`.
+  - `undistort_rgb(img, profile) → (rgb, SourceImageInfo)`; `prepare_rgb` accepts raw RGB already EXIF-normalized.
+  - **Forward point map (raw→working):** `pts_w = cv2.undistortPoints(pts_raw.reshape(-1,1,2), K_t, dist, P=K_t).reshape(-1,2) - crop_offset_px`. **Inverse (working→raw):** `norm = cv2.undistortPoints((pts_w + crop_offset_px).reshape(-1,1,2), K_t, None, P=None)`; rays `(norm, 1)`; `raw = cv2.projectPoints(rays, 0, 0, K_t, dist)[0]`. Tests validate forward map against remap ring/blob positions and inverse round-trip.
 - EXIF/fingerprint ambiguity: `find_explicit_or_unique_match`; if multiple profiles share make+model and lens/focal is absent → no auto-match, UI asks user to pick.
 - `transform_measurements(ms, fn)` helper used by `pipeline.reconstruct`.
+- **`USAC_MAGSAC` guard** (used by `video_mosaic.py`): `_HOMOGRAPHY_METHOD = cv2.USAC_MAGSAC if hasattr(cv2, "USAC_MAGSAC") else cv2.RANSAC` — defined once in `camera_profile.py` and imported by `video_mosaic.py`; emits `logging.warning` if falling back.
 
 ### 5.2 `calibrate_camera.py`
-- Target spec matching research/generated asset: 7×5 squares, 30 mm square, 22 mm marker, `DICT_5X5_250`, 24 inner ChArUco corners; generated with OpenCV 5 kwargs `CharucoBoard(size=(7,5), squareLength=0.030, markerLength=0.022, dictionary=...)` and `generateImage(size, marginSize=50, borderBits=1)`. **Printable output:** `write_printable_target(path, *, square_mm=30.0, format="png")` creates the 2100×1500 image and saves with DPI metadata `237.1` (280 px = 30 mm; full image 225×160.7 mm fits A4 landscape at 100%); include printed instructions "Print at 100% / Actual Size; verify 7-square span is 210 mm". Runtime dialog/CLI generates this file into a user-chosen path (no dependency on repo docs path in packaged builds); keep `docs/assets/calibration_mat_A4.png` regenerated with the same DPI/spec for reference, with a pixel/DPI/size test.
-- **Capture modes:** photo folders are loaded with `load_image_rgb` (EXIF-normalized); video frames use `VideoCapture` decoded orientation; `CalibrationResult` records `capture_mode` (`photo`/`video`) and `calibrated_size_px`. Calibration from video sets `capture_mode="video"`; from frames `"photo"` or `"video"` per flag. Profiles are matched only to same orientation/aspect (per §5.1) with actionable UI/CLI messages; no automatic 90° remapping.
-- **Frame selection:** detect via `cv2.aruco.CharucoDetector(board).detectBoard(img)`; require ≥12 valid corners/frame; estimate planar homography from object corners to image with `cv2.findHomography` (guard <4/invalid; no K needed) for coverage and tilt proxy; sharpness = relative Laplacian variance (reject bottom quartile **and** absolute floor) plus blur/darkness tests; coverage: target corners spread across ≥6 of 3×3 frame cells including ≥2 opposite outer/corner cells; pose diversity: target corner displacement/tilt bins ≥3; deduplicate near-identical views; min 8 accepted, max 30 used. Actionable `CalibrationError` if insufficient.
-- **Calibration:** `cv2.calibrateCamera(object_points, image_points, size, None, None)` (5 coeffs; retry `CALIB_FIX_K3` if RMS >1.0 px or per-view max >1.5 px; normalize stored dist to 5 values). Iterative outlier rejection: drop views with RMS > max(1.5 px, 3×median RMS), refit if ≥8 remain. Sanity gates: RMS ≤1.0 px (error), RMS ≤0.6 px (warn), focal ratio in [0.75, 1.35], principal point within 15% of centre (warn) / 25% (error), distortion polynomial monotonic over image radius and max correction displacement ≤20% half-diagonal, finite values, covariance/conditioning warning. Store `per_view_rms_px`, `coverage`, `flags`.
-- APIs:
-  - `calibrate_from_frames(frames, *, capture_mode="photo", min_frames=8, max_frames=30, progress=None, cancel=None) -> CalibrationResult`
-  - `calibrate_from_video(path, *, max_frames=30, progress=None, cancel=None)` samples ~45 frames via grab/retrieve and delegates.
+- Target spec matching research/generated asset: 7×5 squares, 30 mm square, 22 mm marker, `DICT_5X5_250`, 24 inner ChArUco corners; generated with OpenCV 5.x API `cv2.aruco.CharucoBoard((7, 5), 0.030, 0.022, dictionary)` (positional, not kwargs — `size=` keyword does not exist in OpenCV 5.1.0; do not use keyword arguments for this call). `board.generateImage((2100, 1500), marginSize=50, borderBits=1)`. **Printable output:** `write_printable_target(path, *, square_mm=30.0)` creates the 2100×1500 PNG and saves with `img.save(path, dpi=(237.1, 237.1))` (Pillow encodes the `pHYs` chunk correctly for all platform print dialogs at 237.1 DPI; include printed instructions "Print at 100% / Actual Size on A4 landscape; verify 7-square span is 210 mm with a ruler"). The target is always generated dynamically from code; no static asset path from `__file__` is accessed at runtime (safe for packaged/frozen builds).
+- **Capture modes:** photo folders loaded with `load_image_rgb` (EXIF-normalized); video frames via `cv2.VideoCapture(path, cv2.CAP_FFMPEG)` (explicit backend to avoid GStreamer/DirectShow on Linux/Windows). `CalibrationResult` records `capture_mode` and `calibrated_size_px`. Profiles matched only to same orientation/aspect.
+- **Frame selection:** detect via `cv2.aruco.CharucoDetector(board).detectBoard(img)`; sharpness via shared `frame_sharpness()` from `camera_profile.py`; require ≥12 valid corners/frame; coverage: target corners spread across ≥6 of 3×3 frame cells including ≥2 opposite outer/corner cells; pose diversity: ≥3 tilt bins; dedup near-identical views; min 8 accepted, max 30 used. Actionable `CalibrationError` if insufficient.
+- **Calibration:** `cv2.calibrateCamera(object_points, image_points, size, None, None)` (5 coeffs; retry `CALIB_FIX_K3` if RMS >1.0 px or per-view max >1.5 px). Iterative outlier rejection: drop views with RMS > max(1.5 px, 3×median RMS), refit if ≥8 remain. Sanity gates: RMS ≤1.0 px (error), RMS ≤0.6 px (warn), focal ratio in [0.75, 1.35], principal point within 15% of centre (warn) / 25% (error), distortion polynomial monotonic, finite values.
+- APIs — **`calibrate_from_video` is a thin wrapper** that opens the video with `VideoCapture(path, cv2.CAP_FFMPEG)`, samples ~45 frames via `grab()`/`retrieve()` (no `set(CAP_PROP_POS_FRAMES, ...)` — seek accuracy is backend-dependent), and calls `calibrate_from_frames(...)`. This ensures the algorithm is implemented once:
+  - `calibrate_from_frames(frames, *, capture_mode="photo", min_frames=8, max_frames=30, progress: ProgressCallback | None = None, cancel: Callable[[], bool] | None = None) -> CalibrationResult`
+  - `calibrate_from_video(path, *, max_frames=30, progress=None, cancel=None) -> CalibrationResult` (wrapper only)
   - `CalibrationResult(profile, rms_px, frames_used, frames_total, per_view_rms_px, coverage, warnings)`.
-  - `CancelledError`/`CalibrationCancelled` propagated, never swallowed.
+  - Cancellation: raise `OperationCancelledError` (shared from `camera_profile.py`); never swallowed.
 
 ### 5.3 Pipeline / project / CLI insertion
 - `pipeline.reconstruct(..., camera_profile=None, lens_correction_info=None)`:
@@ -186,9 +242,22 @@ No PySide6 import in core; CLI works headless. One JSON per profile `<id>.json`:
   - Double-correction guard: if input has sibling `mosaic.json` with `lens_correction.applied=true` and user passes `--camera-profile`, refuse with exit 2 explaining the mosaic is already corrected; without the flag, proceed and record the sidecar's lens info if present.
 
 ### 5.4 UI
-- **Photos step** (`_build_photos_page`): add `Add video…` button beside `Browse photos…`; add project-level `Lens correction` combo (`Auto (match camera)` / `None` / saved profile names) and `Calibrate camera…` button in the drop/hero or card; status label showing effective profile/match reason (e.g., `Matched iPhone 14 · RMS 0.38 px`, `Profile not applied: 4:3 photo vs 16:9 video profile`, `No profile`). Per-view override combo in the selected-photo panel (`Inherit project` / `None` / profiles) stored in `view.camera_profile_id`; resolution priority documented in tooltip. Video views show poster + "Select lens profile" prompt when none.
-- **`CalibrationDialog`** (`qtapp/calibration_dialog.py`): choose calibration video file (or photo folder), name/device fields (editable; EXIF prefill for photos; required name for video), print-target button/save dialog using `write_printable_target` (no repo-path dependency), capture instructions, `CalibrateWorker(QThread)` with progress/cancel, result panel (RMS, frames used, coverage, warnings), save to store and set as selected profile/effective default. Cancel/reject handled cleanly; offscreen Qt test uses mocked worker or tiny synthetic video.
-- Changing profile marks stale views (`mosaic_recipe`/prepared cache); Analyze reprocesses (`force=True`). Guidance entry when a view's capture mode mismatches the chosen profile or a video has no profile.
+**Design principle:** Lens correction is a precision detail. The primary photo import flow must not require users to understand lens profiles. Put advanced controls in context, not front-and-centre.
+
+- **Photos step** (`_build_photos_page`): add `Add video…` button beside `Browse photos…`. Show a compact status line below the import area only when a profile is active or mismatched: `Lens correction: [iPhone 14 ▼]` (profile name in a small combo) or `Lens correction: off`. A `Manage profiles…` link beside it opens the calibration settings. **No per-view override combo in the primary photo panel** — per-view overrides go behind a disclosure `▸ Override for this photo` in the detail panel (accessible name: "Override lens profile for this photo"), visible only to users who explicitly need it. Combo options use plain language: `Auto-detect` / `No correction` / `<profile name>`. Video views show the poster with a `🎬` badge; no prompt shown for missing profile in the tile (instead, the guidance checklist surfaces it: "This video has no lens correction applied — choose one above").
+- **`CalibrationDialog`** step-by-step flow (not a form):
+  1. *Print the target* — `Print target…` button (saves PNG; instructions: "Print at 100% on A4 landscape, check 7 squares span 210 mm"); no repo asset path used.
+  2. *Record a video* — plain-language instructions: "Hold the board flat. Move the printed target to 8–10 different positions and tilt angles while recording. Aim for good even lighting."
+  3. *Import footage* — video file picker (`cv2.CAP_FFMPEG` used; same filter as video import).
+  4. *Name this profile* — editable name field; autogenerated default from EXIF or `"Camera — <date>"` for video (user may edit; field not required to block calibration).
+  5. *Calibrate* — `CalibrateWorker(QThread)` with step-by-step progress labels: "Finding calibration board…" → "Selecting best frames…" → "Computing lens model…" → "Checking result quality…"; cancel button always enabled.
+  6. *Result* — plain-language quality: `✅ Excellent accuracy (18 frames)` / `⚠ Acceptable — some distortion may remain` / `❌ Poor result — try again with better coverage`. RMS px shown only in an expandable "Details" section for experts.
+  7. *Save* — "Save and use" / "Save anyway" (if warn) / "Try again" (if error). No save on error unless user overrides.
+- Changing profile marks views stale; Analyze reprocesses. Status messages (guidance checklist):
+  - `video_needs_profile` → **"This video has no lens correction applied — choose one above"**
+  - `mosaic_failed` → **"Couldn't build a composite image from this video — try re-importing"**
+  - `mosaic_low_registration` → **"Video frames couldn't be combined reliably — try a steadier pass over the board"**
+  - Capture-mode mismatch → **"This lens profile was made from video, not photos — accuracy may be reduced"**
 
 ### 5.5 Validation and acceptance
 - Independent synthetic renderer in tests/benchmark: implement the explicit Brown–Conrady forward formula locally in test code (or use `cv2.projectPoints`) to project truth corners into the distorted frame; render the distorted image by **inverse sampling** each distorted pixel into an ideal synthetic image using a local iterative inverse solver (or `cv2.undistortPoints`, itself validated against the local forward formula on ground-truth points). Test renderer∘undistortion identity in the valid interior and never reuse `camera_profile` point maps. Cases include nonzero principal point, tangential terms p1/p2, k3, `k1=-0.12`, 1600×1100 and 4000×3000 (rescaled profile), board near frame edge and centered; circle-roundness/isotropy fixture.
@@ -207,26 +276,34 @@ APIs (streaming, bounded memory):
 @dataclass
 class MosaicResult:
     image_rgb: np.ndarray   # HxWx3 uint8 in reference frame coordinates
-    conf: Any               # internal/for metadata
     meta: dict[str, Any]    # schema suwmairka.mosaic.v1 (no absolute paths)
+
+def mosaic_from_frames(frame_factory_or_list, *, frame_count=None,
+                       camera_profile=None, max_frames=40, max_side=2000,
+                       median_window=5, progress: ProgressCallback | None = None,
+                       cancel: Callable[[], bool] | None = None) -> MosaicResult
+
 def mosaic_from_video(path, *, camera_profile=None, max_frames=40, max_side=2000,
                       median_window=5, progress=None, cancel=None) -> MosaicResult
-def mosaic_from_frames(frame_factory_or_list, *, frame_count=None, ...)-> MosaicResult
+# mosaic_from_video is a thin wrapper: opens VideoCapture(path, cv2.CAP_FFMPEG),
+# yields frames as a generator, calls mosaic_from_frames. Algorithm lives once.
 ```
-- **Two-pass decode/sampling (video):** pass 1 samples up to 8 evenly spread frames to pick the reference; pass 2 resumes from the start and processes sampled frames in order. Deterministic sample indices across 5–95% of `FRAME_COUNT`/duration; when count is unknown, read sequentially and retain indices at fixed stride (documented; deterministic given same file). `grab()` skipped frames, `retrieve()` sampled; BGR→RGB; note backend orientation handling (`CAP_PROP_ORIENTATION_AUTO/META` exists); calibration profile modes must match orientation/aspect. `mosaic_from_frames` accepts a re-iterable sequence/factory; for non-reiterable iterables it falls back to single-pass with reference from first acceptable frame among buffered candidates; document memory. Tests primarily pass generators/sequences of small arrays.
-- **Per-frame lens correction:** apply applicable profile once per decoded frame (prepare_rgb); record `lens_correction` info in metadata; frames become the working reference frame (mosaic is already undistorted; `prepare_source_image` skips re-application; recipe hash ensures rebuild on profile change).
-- **Reference selection:** candidates from pass 1; score = sharpness (Laplacian variance) + geometry score from detected quad (prefer near-frontal: opposite-edge ratios near 1, corner angle deviation, board area fraction 0.15–0.85; reject severe tilt); require `detect_board_quad` success on chosen frame; if none, choose sharpest frame, produce mosaic with warning `no_board_quad` (still valid image; `process_view` handles failure normally). Store reference sharpness/quad/board polygon mask (expanded 2%).
-- **Feature extraction/registration:** grayscale long side ≤960, `cv2.SIFT_create(nfeatures=2000)`; board-polygon mask when ≥60 keypoints; fallback unmasked retry if masked fails; BFMatcher kNN + Lowe 0.75; `cv2.findHomography(src, ref, cv2.USAC_MAGSAC, 2.0, maxIters=5000, confidence=0.999)` with guards: `<4` matches skip; `H is None`/empty mask skip; finite check. Accept frame if: ≥25 inliers, inlier ratio ≥0.25, median reprojection error ≤1.5 px, spatial inliers cover ≥25% of board diagonal over ≥3 grid cells, warped reference board quad in source frame is convex with positive orientation and edge lengths within [0.4, 2.5]× reference edges. Retry once with unmasked features; skip with reason counts. If >30% direct failures: chain pass registers failed frames to nearest accepted frame, composes H, validates same gates + consistency against reference features where overlap; keep max skipped cap. Record warning `no_camera_profile` when profile absent/not applied (radial distortion makes planar homography approximate; tolerances still apply).
-- **Photometric normalization & accumulation:** per-channel gain estimated in approximate linear light (sRGB decode γ≈2.2) from median luma/RGB in warped board overlap vs reference, clamp [0.8, 1.25], encode back; verify `_solder_mask`/hole stability in tests. Sharpness/inlier weights used for mean fallback and reference ordering; median accumulation is unweighted after exposure normalization (no "weighted median" claim).
-  - **Always include reference frame (identity, weight 1)** in accumulation/median so uncovered reference pixels are never zero.
-  - Select up to `median_window=5` accepted frames including reference, spread by index/tim; store only these warped working frames in a uint8 stack (at 2000×1500×5×3 ≈ 45 MB) and compute per-pixel median via `np.partition` on uint8 (masked valid pixels; fallback mean where <3 valid); tile/row chunks with `cancel()` check per tile. If <3 accepted frames: weighted mean of available.
-- **Output/meta (`mosaic.json`, `suwmairka.mosaic.v1`):** `version`, `frames_total`, `frames_sampled`, `frames_registered`, `frames_used`, `reference_index`, `working_size`, `method` (`sift_magsac_median` / `sift_magsac_mean` / `single_frame_fallback`), `inlier_median`, `reproj_error_median_px`, `warnings`, `lens_correction` (`profile_id/hash/applied/new_K/crop`), `recipe` (`video_size`, `mtime_ns`/hash, params, profile_hash, MOSAIC_VERSION), `elapsed_s` (excluded from determinism comparisons). No absolute paths.
-- Determinism: fixed sampling, fixed feature config; verify byte-identical output across repeated runs (excluding `elapsed_s`); if MAGSAC uses global RNG in practice, set seed locally under worker-only assumption and keep regression test; no untouched global state after call. Cancellation: dedicated `MosaicCancelled`/`CalibrationCancelled` exception; checks each frame, registration and median tile; propagate (never caught by broad `except`).
+- **Frame decode:** `cv2.VideoCapture(path, cv2.CAP_FFMPEG)` (explicit backend). On each decoded frame, attempt to read orientation via `cap.get(cv2.CAP_PROP_ORIENTATION_META)` — if the returned value is ≥ 0, apply the rotation; if it returns `-1.0` (unsupported — common on GStreamer/DirectShow), skip silently without error. Do **not** call `cap.set(CAP_PROP_POS_FRAMES, ...)` for seeking; use only sequential `grab()`/`retrieve()` for sampled frame access (frame seek accuracy is backend-dependent and unreliable on non-FFMPEG backends). Sample indices are computed upfront from `FRAME_COUNT` or duration; deterministic given same file + backend.
+- **Per-frame lens correction:** apply `camera_profile.undistort_rgb(frame, profile)` once per decoded frame; record profile hash in meta; frames are already in working frame (mosaic is pre-corrected; `prepare_source_image` skips re-application).
+- **Reference selection:** evaluate up to 8 evenly-spread candidate frames from the first pass. Score = `frame_sharpness(gray)` × `quad_fill_ratio` where `quad_fill_ratio = board_quad_area / (frame_w * frame_h)` clamped to [0, 1] (0 if no quad detected). Pick the highest-scoring candidate as reference. If no candidate has a detected quad, pick the sharpest frame and emit warning `no_board_quad`. This is a simple, explicit formula; no "tilt bins" or multi-criterion selection.
+- **Registration:** grayscale, long side ≤960, `cv2.SIFT_create(nfeatures=2000)`; BFMatcher kNN + Lowe 0.75; `cv2.findHomography(src, ref, _HOMOGRAPHY_METHOD, 2.0, maxIters=5000, confidence=0.999)` (`_HOMOGRAPHY_METHOD` from §5.1 guard). Accept frame if: `H is not None`, finite, ≥25 inliers, inlier ratio ≥0.25, median reprojection error ≤1.5 px. If a frame fails, skip with count; if >50% fail, emit warning `low_registration` and fall back to sharpest registered frame. **No chain-pass registration** — chain drift compounds errors; if video quality is insufficient for direct registration the user should re-shoot.
+- **Exposure normalization:** decode sRGB uint8 to approximate linear light (`lin = (px/255)**2.2`); compute per-channel median of warped overlap vs reference; gain = `ref_median / frame_median`, clamp to [0.8, 1.25]; re-encode to sRGB; apply before accumulation.
+- **Accumulation:** include reference frame (identity H) + up to `median_window-1` accepted frames, spread by index. Store uint8 stack (at 2000×1500×5×3 ≈ 45 MB); per-pixel median via `np.partition` on uint8, tiled with `cancel()` check per tile; mean fallback <3 valid frames.
+- **Determinism:** fixed sampling, fixed SIFT config. RNG: use `rng = np.random.default_rng(42)` (NumPy 2.x stable API, thread-local) if MAGSAC needs a seed; do not use legacy `np.random.seed()` (deprecated in NumPy 2.x and mutates global state across threads).
+- **Output/meta (`mosaic.json`, `suwmairka.mosaic.v1`):** keep minimal — `version`, `frames_used`, `method` (`sift_magsac_median` / `sift_magsac_mean` / `single_frame_fallback`), `warnings`, `lens_correction` (profile_id/hash/applied), `recipe` (video mtime_ns, profile_hash, params, `MOSAIC_VERSION`). Diagnostic fields (`inlier_median`, `reproj_error_median_px`, `elapsed_s`, `frames_total`, `frames_sampled`, `reference_index`) stored under `meta.diagnostics` (optional, excluded from determinism comparisons and recipe freshness checks). No absolute paths.
+- **Atomic write:** temp files created via `path.with_name(path.name + ".tmp")` (same directory as target, never `tempfile.gettempdir()`, avoids cross-device rename error on Windows and Linux). `os.replace(tmp, dest)` (not `Path.rename` — the latter fails on Windows if destination exists). On `PermissionError` during replace (Windows file lock from antivirus), retry once after 200 ms, then raise with actionable message.
+- Cancellation: raise `OperationCancelledError` (shared from `camera_profile.py`); checked each frame, each registration, each median tile; never caught by broad `except`.
 
 ### 6.2 Project integration
 - `PlaneProject.add_video(path, *, role=None) -> view`:
-  - Shared view-creation helper refactored with `add_photo`; copy to temp/verify readability and extract first decodable frame (`VideoCapture`) before appending view/consuming id; on any failure remove copied files/partial dir and raise actionable error (no partial view).
-  - On success: `views/Vx/source.<ext>`, `poster.jpg` (check RGB channel order), `photo=poster`, `source_kind="video"`, `video`, `poster_image`, `mosaic_image=""`, `mosaic_ready=False`, `mosaic_recipe={}`, `mosaic_status={"state":"pending"}`, `photo_quality` on poster, role/fields as `add_photo`; `image_size_px`/`raw_image_size_px` from poster.
+  - Shared view-creation helper refactored with `add_photo`; **copy video to project directory first** (not to `tempfile.gettempdir()` — cross-device rename would fail on Windows); verify readability by opening `VideoCapture(copied_path, cv2.CAP_FFMPEG)` and reading at least one frame before appending view/consuming id; on any failure remove copied files/partial dir and raise actionable error (no partial view). Do not use `tempfile.NamedTemporaryFile(delete=True)` and pass its `.name` to `VideoCapture` — on Windows, the file is held open exclusively and the second open raises `PermissionError`.
+  - On success: `views/Vx/source.<ext>`, `poster.jpg` (first decoded frame, check BGR→RGB), `photo=poster`, `source_kind="video"`, `video`, `poster_image`, `mosaic_image=""`, `mosaic_ready=False`, `mosaic_recipe={}`, `mosaic_status={"state":"pending"}`, `photo_quality` on poster, role/fields as `add_photo`; `image_size_px`/`raw_image_size_px` from poster.
+  - **Undo:** video import is added to the undo stack (consistent with photo import). The video tile shows a ✕ remove button on hover.
 - `PlaneProject.ensure_mosaic(view, *, profile_info, progress, cancel) -> bool` / `build_view_mosaic(...)`:
   - Freshness: recipe matches current video (size+mtime/hash), params, effective profile hash, `MOSAIC_VERSION`, `mosaic.png` exists → skip; else rebuild.
   - Uses resolved effective profile (explicit/embedded/store/auto; video never EXIF-auto), calls `mosaic_from_video`, writes `mosaic.png` + `mosaic.json` atomically (tmp + replace), sets `photo=mosaic`, `mosaic_image`, `mosaic_ready=True`, updates `image_size_px`, `raw_image_size_px`, `photo_quality`, `refresh_photo_checks()` (duplicate state), clears `oriented_photo` cache key via source key change, stores `preprocess.mosaic` (merged). On failure: keep old mosaic/poster for preview, set `mosaic_status={"state":"error","message":...}`, `mosaic_ready=False`; propagate cancellation. If all registration fails, still save `single_frame_fallback` mosaic with warning.
@@ -235,9 +312,15 @@ def mosaic_from_frames(frame_factory_or_list, *, frame_count=None, ...)-> Mosaic
 - Path keys: add `video`, `poster_image`, `mosaic_image`; keep metadata path-free; `from_dict` resolves them; tests for moved project round-trip.
 
 ### 6.3 UI
-- Photos step: `Add video…` next to `Browse photos…` (filter `Videos (*.mp4 *.mov *.m4v *.avi *.mkv);;All files (*)`); `ProjectWindow.import_videos()` calls `project.add_video` per path, catches errors, refreshes list/status; video tile shows poster + `video · still built on Analyze`; Photos preview works from poster; role/rotation/flip controls work as photos.
-- Tooltip/status capture guidance: "Record 5–10 s steady, slow pass over the board (top-down, good light). Analyze builds a denoised still." Show mosaic status/errors on the Analyze checklist and via `compute_guidance` (`video_needs_profile`, `mosaic_failed`, `mosaic_low_registration`).
-- Rebuild on Analyze when recipe stale; no new dialog; existing progress panel/cancel used; UI stays responsive.
+- Photos step: `Add video…` next to `Browse photos…` (filter `Videos (*.mp4 *.mov *.m4v *.avi *.mkv);;All files (*)`; on Linux, check case-folded extension at import since the filesystem is case-sensitive); `ProjectWindow.import_videos()` calls `project.add_video` per path, catches errors with specific messages (see below), refreshes list/status.
+- **Video tile:** shows poster prominently with a `🎬` badge; state label: `Video — processed when you Analyze` (pending) / `Video — ready` (mosaic built) / `Video — processing failed` (error). Shows a ✕ remove button on hover.
+- **Error messages for video import failures** (specific, not generic "Import failed"):
+  - Unsupported format / no decodable frames: "This video format couldn't be read. Try converting to MP4 (H.264)."
+  - File unreadable / permissions: "Can't read this file — check that you have permission to access it."
+  - No video track: "This file doesn't appear to contain video."
+- Tooltip/guidance capture guidance: "Record a slow, steady 5–10 second video directly above the board in good light. The app will combine frames for a sharper image."
+- Rebuild on Analyze when recipe stale; worker emits per-frame progress ("Building composite image from video — frame 12 of 40"); existing cancel button used.
+- After worker completes mosaic step (before `classify_roles`), update the video tile's thumbnail to show the mosaic image immediately — don't wait for full analysis to complete.
 
 ### 6.4 CLI
 ```
@@ -256,29 +339,32 @@ Writes `OUTDIR/mosaic.png` + `mosaic.json`; records `lens_correction`; prints su
 ## 7. Phase 3 — Evidence-Based Two-Sided Alignment
 
 ### 7.1 `stereo_align.py`
-- Preserve existing `PlaneProject._alignment_bonus()` and `_choose_plan_alignment()` numeric behavior for current tests and fallback (keep implementations/weights; add new evaluator alongside; `_fuse_plan_outlines` uses new evaluator with explicit legacy/user/auto policy). Existing `test_plan_alignment.py` expectations remain green.
-- New API:
+- Preserve existing `PlaneProject._alignment_bonus()` and `_choose_plan_alignment()` numeric behavior for current tests and fallback.
+- New API — lean typed result:
 ```python
 @dataclass
 class AlignmentResult:
-    mode: str
-    confidence: float              # 0..1, derived from best score and margin
-    margin: float                  # best_score - runner_up_score
-    auto_ok: bool
-    scores: dict[str, dict[str, float]]  # per mode per family + total
-    evidence: dict[str, Any]       # gaps, matched pairs, warnings
-    warnings: list[str]
+    mode: str               # best mode ("same", "flipx", "flipy", "rot180")
+    auto_ok: bool           # True only when discriminative evidence is clear
+    reason: str             # plain-English reason for display (not a code key)
+    warnings: list[str]     # plain-English warnings for display
+    # Internal detail; not exposed to UI layer:
+    _margin: float          # best_score - runner_up_score (for tests)
+    _scores: dict[str, float]  # per-mode total score (for tests)
+
 def evaluate_plan_alignment(top_view, bottom_view, top_rgb, bottom_rgb,
                             local_w, local_h, *, all_top_views=None, all_bottom_views=None) -> AlignmentResult
 ```
-- Evidence families (computed for all 4 modes, using all views of each role as `_alignment_bonus` does):
-  1. **Solder-mask overlap** (existing `_solder_mask` + `_align_partner_mask`-style IoU) — weak prior only; correlated/symmetry-invariant. Never sufficient for `auto_ok` alone.
-  2. **Outline/concavity**: use existing per-view `outline_mm` if present else `detect_board_polygon` on rectified view image (independent of fusion order); raster IoU + asymmetric vertex matching. Contribution only from **discriminative gap** between best and second mode; a symmetric rectangle yields ~0 gap and is ignored for qualification.
-  3. **Mounting holes**: `scipy.optimize.linear_sum_assignment` matching top/bottom transformed hole centers with tolerance `max(1.5 mm, 1.25 × median diameter)` plus diameter consistency; score requires ≥2 matched pairs and **uniqueness** (best mode matching more/better than runner-up); symmetric hole patterns yield no gap.
-  4. **Parts/connectors**: label-aware 1D-x / 2D IoU from existing logic; strong evidence only for distinct matching labels (label compatibility required); unlabeled boxes weak.
-- Aggregation: per-family score in [0,1] and family gap; total weighted score (weights calibrated, starting point mask 0.30, outline 0.15, holes 0.30, features 0.25). `auto_ok` requires: (a) best-vs-runner-up total margin ≥ `AUTO_MARGIN` (initial 0.10, calibrated), (b) at least one **asymmetric/discriminative** family (outline gap, ≥2 unique hole pairs, or labelled feature match) preferences the same mode with gap ≥ `FAMILY_GAP_MIN`, (c) no tie; mask alone never qualifies. `confidence` = function of best score and normalized margin (calibrated in tests, not a standalone arbitrary formula). Tie handling deterministic in fixed `PLAN_TRANSFORMS` order with `auto_ok=False`.
-- No-evidence fallback: when all families are weak/tied, return conservative mode (preserve current default behavior: old `_choose_plan_alignment` result / physical default `flipx`), `auto_ok=False`, warning `alignment_ambiguous`. Symmetric/adversarial noisy synthetic boards must yield `auto_ok=False`; thresholds live as named constants documented with calibration test cases.
-- 90° relative-rotation sanity: if outline/quad extents or labels indicate swapped W/D axes or detected board orientation rotated 90° between views, emit `rotation_mismatch` warning ("rotate one view") rather than silently choosing `flipx`; test.
+- Evidence families (all four modes evaluated; scores 0..1 per mode):
+  1. **Solder-mask overlap** (existing IoU logic) — weak prior; symmetric-invariant; weight `0.30`
+  2. **Outline/concavity** IoU + asymmetric vertex matching — weight `0.15`; contribution only from discriminative gap ≥ `FAMILY_GAP_MIN = 0.05`
+  3. **Mounting holes** matching via `scipy.optimize.linear_sum_assignment`; tolerance `max(1.5 mm, 1.25 × median diameter)`; weight `0.30`; requires ≥2 matched pairs with uniqueness gap ≥ `FAMILY_GAP_MIN`
+  4. **Parts/connectors** label-aware IoU; weight `0.25`; strong only for distinct matching labels
+- **Aggregation:** total score = weighted sum; gap = `best_score − runner_up_score`. Named constants (initial calibrated values, to be tuned by alignment test suite): `AUTO_MARGIN = 0.10` (min total gap for auto_ok), `FAMILY_GAP_MIN = 0.05` (min per-family gap to count as discriminative), `MASK_WEIGHT = 0.30`, `OUTLINE_WEIGHT = 0.15`, `HOLES_WEIGHT = 0.30`, `FEATURES_WEIGHT = 0.25`.
+- **`auto_ok = True`** requires: gap ≥ `AUTO_MARGIN` **AND** at least one asymmetric family (outline gap ≥ `FAMILY_GAP_MIN`, ≥2 unique hole pairs, or labelled feature match) supports the same mode. Mask alone never qualifies.
+- **`reason` field** (plain English, used directly in UI — no code strings): `"Detected: mirror left-right"` / `"Detected: mirror top-bottom (uncertain — check the outline overlay)"` / `"Manual: no flip"` / `"Alignment uncertain — check the preview"` / `"Not enough information to detect alignment automatically"`.
+- Fallback: when `not auto_ok`, use result of existing `_choose_plan_alignment` as mode; `reason = "Alignment uncertain — check the preview"`.
+- Symmetric board warning: `warnings = ["Top and bottom views look similar — check that they're correctly aligned"]`; 90° mismatch: `warnings = ["The top and bottom views may be rotated 90° — try rotating one view"]`.
 
 ### 7.2 Project policy, migration, and override
 - `from_dict` migration: views with existing `plan_alignment` but no `plan_alignment_source` get `plan_alignment_source="legacy"`. `_fuse_plan_outlines` never overwrites `"user"` or `"legacy"` modes; for `"auto"`/missing source on newly processed projects, evaluate and write mode + `metrics.alignment`; if `not auto_ok`, keep best/current default deterministically and emit guidance `alignment_check` ("Top/bottom alignment uncertain — verify in Outline") instead of asserting confidence. Legacy projects remain byte-stable in alignment/holes/cutouts until user explicitly selects Auto (or reassigns/changes alignment). Test old project JSON fixture.
@@ -289,13 +375,24 @@ def evaluate_plan_alignment(top_view, bottom_view, top_rgb, bottom_rgb,
 - Existing `plan_alignment()` reader stays; ignore `legacy`/`user` distinction at read sites; top/bottom mode atomicity tested.
 
 ### 7.3 UI
-- **Outline step** right panel, below the "Board size" card: add a "Top/bottom alignment" card with `alignment_combo` (`Auto` + `Same` / `Flip X` / `Flip Y` / `Rotate 180°`) and `alignment_status` label. Visible/enabled only when both top and bottom plan views have processed images; otherwise disabled with hint "Add and analyze both top and bottom views to align." Status shows confidence/reason (`Auto · flipx · high confidence`, `Auto · best guess flipy — verify alignment`, `Manual · flipx`, legacy note) and warnings. Changing the combo runs inside an existing undo transaction (`_begin_external_edit`/snapshot) so Undo restores geometry; calls `set_plan_alignment`/`clear_plan_alignment_override`, refreshes previews, holes/parts/cutouts, guidance and saves. Accessible names/tooltips include coordinate meaning. Offscreen Qt tests cover enable/disable, override persists across re-analysis, undo, refresh.
+- **Outline step** right panel, below the "Board size" card: add a "Top/bottom alignment" card. Visible/enabled only when both top and bottom plan views have processed images; disabled with hint "Analyze top and bottom photos first to enable alignment."
+- **Combo options** (plain language, no axis jargon):
+  - `Auto-detect` (replaces `Auto`)
+  - `No flip` (replaces `Same`)
+  - `Mirror left-right` (replaces `Flip X`)
+  - `Mirror top-bottom` (replaces `Flip Y`)
+  - `Rotate 180°` (unchanged)
+- **Status label** uses the `AlignmentResult.reason` field directly — plain English, not code strings. Examples: `"Detected: mirror left-right"`, `"Alignment uncertain — check the preview"`.
+- **When `not auto_ok`:** show an overlay thumbnail of the top outline projected onto the bottom outline (small, in the card) so the user can visually verify. Label: "Does this look right?" with a link "No — try a different option".
+- **After change:** brief inline status `"Alignment updated"` (no modal); change is undo-able via Ctrl+Z (uses existing `_begin_external_edit`/snapshot). Show warnings from `AlignmentResult.warnings` below the status.
+- Accessible names: combo = "Top/bottom alignment method"; status label = "Alignment status".
+- Offscreen Qt tests cover enable/disable, override persists across re-analysis, undo, refresh.
 
 ### 7.4 Validation
 - Synthetic pairs: labelled connectors asymmetric → correct mode + high confidence; rectangular board + 4 asymmetric holes → holes evidence selects mode, mask alone symmetric; symmetric board with noise/translation/lighting variation → `auto_ok=False` and deterministic safe fallback (no false high confidence); symmetric hole grid → no uniqueness gap; unlabeled connector boxes do not trigger high confidence; 90° mismatch warning; legacy project fixture unchanged; user override persists across `_fuse_plan_outlines`/worker re-analysis, updates transformed holes/outline/cutouts; existing `_alignment_bonus`/`_choose_plan_alignment` tests unchanged; only-one-plan-view behavior.
 
 ### 7.5 Deferred: calibration-mat metric validation (separate diagnostic PR)
-- Not required for Phase 3 alignment and removed from PR5. If implemented later, it must: detect ChArUco on the undistorted single-photo image before flip/rotation (mapping all 8 orientation combos), call `solvePnP` with `new_K` and zero distortion (or raw image with raw K/dist), use `cv2.solvePnPGeneric(IPPE)` and reject ambiguous/degenerate poses (finite, non-collinear, marker spread/conditioning), model the mat plane (z=0) and board top plane (z=thickness) explicitly via ray-plane intersection instead of board homography composition, verify physical print scale (target DPI/spec + measured scale bar/printed-size confirmation) separately from parallax and lens residual, and return `available=False` for video mosaics or missing profile. Tests: tilted view, wrong thickness, printer scale, wrong profile, nonzero ROI, occlusion/partial markers. This can be exposed as an opt-in CLI diagnostic/UI note later; no geometry is modified automatically from it.
+Not required for Phase 3 and removed from PR5. See §9 risk table row "Mat validation unsound" for the corrected-math requirements that any future implementation must meet. This can be exposed as an opt-in CLI diagnostic later; no geometry is modified automatically from it.
 
 ---
 
@@ -320,9 +417,9 @@ def evaluate_plan_alignment(top_view, bottom_view, top_rgb, bottom_rgb,
 | Bad calibration accepted | Sharpness/coverage corner cells/tilt diversity/outlier rejection/RMS/focal/principal/distortion monotonicity + displacement gates; degenerate tests |
 | Print scale confusion | Generated target with DPI/spec + 100%/ruler instructions; K/dist scale-invariant noted; mat validation deferred |
 | Double lens correction on video/CLI | Mosaic marks corrected + recipe hash; `prepare_source_image` skips; CLI sidecar guard; tests byte/geometry identity through process_view |
-| Video ghosting/double-pass memory/time | Two-pass streaming, limited SIFT config, ≤5-frame median via uint8 partition tiled + cancel, reference included, gain normalized in linear light, budgets measured |
+| Video registration failures / poor quality | Sharpness × quad_fill reference scoring, limited SIFT config, ≤5-frame median via uint8 partition tiled + cancel, reference always included, gain normalized in linear light, explicit fallback to sharpest registered frame, budgets measured |
 | Motion blur/rolling shutter/compression | Sharpness weighting/rejection, fallback, no metric guarantee for moving/rolling shutter; documented limitation |
-| Feature-poor/parallax/registration drift | Board mask features, unmmasked retry, strict quad/spatial validation, chain pass + consistency, no-profile warning, downstream hole tests |
+| Feature-poor/parallax/registration drift | Board quad fill used for reference scoring; direct SIFT+MAGSAC registration with strict validation; if >50% fail emit warning and fall back to best registered frame; no chain-pass (would compound drift); user instructed to re-shoot |
 | False high alignment confidence on symmetric boards | Discriminative-gap evidence only, mask can't qualify alone, hole uniqueness/labeled features/concave outline, symmetric/adversarial tests, legacy pinned, warnings, user override/undo |
 | Manual outline corruption on alignment override | Canonical polygon captured before mode mutation; tests for manual outline + override |
 | Mat validation unsound | Deferred with explicit corrected-math requirements; not in geometry path |
@@ -332,18 +429,28 @@ def evaluate_plan_alignment(top_view, bottom_view, top_rgb, bottom_rgb,
 
 ## 10. Delivery Plan (PR-sized, independently shippable)
 
-1. **PR1 — Camera profile core + calibration + pipeline/CLI (Phase 1 backend).** `camera_profile.py`, `calibrate_camera.py`, `pipeline.py`, `cli.py`, `synth.py` helpers, tests. Acceptance: isotropic map/crop + independent forward/inverse maps; printable target DPI test; synthetic calibration/distortion benchmarks meet gates; CLI + no-profile bit-identical regression; existing tests pass.
-2. **PR2 — Prepared source + project/UI lens correction (Phase 1 frontend).** `plane_project.py`, `analysis_worker.py`, `project_window.py`, `calibration_dialog.py`, tests. Acceptance: single prepared source across all consumers; project embedding/resolution incl video explicit selection; Photos lens controls/dialog; preview/guide coordinate round-trips; `preprocess` merge; cache invalidation.
-3. **PR3 — Video mosaic core + CLI (Phase 2 backend).** `video_mosaic.py`, `cli.py`, `synth.py` helpers, tests. Acceptance: two-pass streaming/median/occluder/noise/determinism/cancel/fallback; profile applied once; guards; `mosaic` CLI; measured budgets.
-4. **PR4 — Project/worker/UI video import (Phase 2 frontend).** `plane_project.py`, `analysis_worker.py`, `project_window.py`, tests. Acceptance: atomic `add_video` + poster/rollback; worker mosaic-before-classify + save/progress/cancel; recipe staleness/rebuild/error status; duplicate/oriented cache updates; end-to-end video view; CLI double-correction guard.
-5. **PR5 — Alignment evidence + override (Phase 3).** `stereo_align.py`, `plane_project.py`, `project_window.py`, tests. Acceptance: discriminative-gap evaluator with calibrated thresholds; legacy pinned; manual outline override safe; UI card + undo; existing alignment tests untouched; synthetic adversarial suite.
-6. **Deferred PR6 (optional) — Calibration-mat diagnostic** per §7.5, only after real-print validation; no effect on default geometry/alignment.
+Each PR touches at most one new module plus its tests, and at most two existing files. This keeps each PR implementable in a single context window by a less capable model.
+
+1. **PR1a — Camera profile core** (`camera_profile.py` only). `CameraProfile` dataclass, `to_dict/from_dict`, `save/load`, profile store directory (platform-correct, aligned with existing `paths.py`), validation, `read_camera_exif`, `SourceImageInfo` dataclass, shared utilities (`frame_sharpness`, `OperationCancelledError`, `ProgressCallback`, `_HOMOGRAPHY_METHOD` guard), isotropic undistort + valid-mask crop, forward/inverse point maps, LRU map cache. Tests: profile JSON roundtrip, forward/inverse map round-trip (error ≤2.4e-4 px), crop area gate, wrong aspect/orientation rejection, EXIF fingerprint matching, circle roundness, platform-store-path correctness. No pipeline integration yet. Acceptance: all new tests pass; no existing tests broken.
+
+2. **PR1b — Calibration** (`calibrate_camera.py` + `cli.py` `calibrate` command + `synth.py` helpers). ChArUco spec, `write_printable_target` (DPI test), frame selection, `calibrateCamera`, quality gates, `calibrate_from_frames`, `calibrate_from_video` (wrapper), `CalibrationResult`. CLI `calibrate --video FILE --name NAME [--frames DIR] [--json]`. Tests: synthetic frames recover intrinsics ±3%, profile roundtrip, rejection gates (blur/dark/few/central-only), cancellation, DPI test on saved PNG. Acceptance: synthetic calibration within tolerance gates; DPI test passes on all platforms.
+
+3. **PR2a — Pipeline and CLI integration** (`pipeline.py` + `cli.py` additions only). `reconstruct(..., camera_profile=None, lens_correction_info=None)`; `PIPELINE_VERSION 0.3.0`; `guide --camera-profile`; double-correction guard. `SourceImageInfo` threading through reconstruct. Tests: no-profile bit-identical regression (all 266 existing pass); with profile: raw+corrected corners in report; measurement coordinate transform; guide endpoint round-trip; double-correction guard exit 2.
+
+4. **PR2b — Prepared source + project lens integration** (`plane_project.py` + `analysis_worker.py` + `project_window.py` + `calibration_dialog.py`). `prepare_source_image` returning `SourceImageInfo`; all geometry consumers switched (process_view plan/side, side helpers); `classify_roles` and `oriented_photo_path` stay on raw image; profile resolution/embedding; Photos step lens controls (compact status, `Manage profiles…` link, per-view disclosure); `CalibrationDialog` step-by-step flow; `CalibrateWorker`; `preprocess` merge fix in `_build_llm_inputs`. Tests: prepared source consumers consistency (plan/side/previews/guides), nonzero crop offset + flip/rot overlays, cache invalidation, `preprocess` merge, embedded profile after store deletion, offscreen dialog (mocked worker). Acceptance: existing 266 tests + new tests green.
+
+5. **PR3a — Video mosaic core** (`video_mosaic.py` + `synth.py` helpers + `cli.py` `mosaic` command). `mosaic_from_frames`, `mosaic_from_video` (wrapper), `MosaicResult`, full pipeline: decode/sample, lens correction, reference selection, SIFT registration, exposure normalization, median accumulation, atomic write. CLI `mosaic`. Tests: synthetic 12-frame sequence — noise reduction, determinism (byte-identical twice), occluder absent from median, reference coverage, fallback to single frame, cancellation, `OperationCancelledError` propagation, `CAP_FFMPEG` backend path (mocked), unknown frame count, 1/2/3 frame edge cases, double-correction guard. Budget: mosaic tests ≤15 s added.
+
+6. **PR3b — Project/worker/UI video import** (`plane_project.py` + `analysis_worker.py` + `project_window.py`). `add_video` (atomic copy to project dir, rollback, undo), `ensure_mosaic`, worker mosaic-before-classify + save/progress/cancel, recipe staleness/rebuild, video tile UI (badge, error messages), mosaic thumbnail update after worker mosaic step. Tests: `add_video` success/rollback/undo, worker order (mosaic before classify), save-on-cancel, recipe staleness triggers rebuild, moved-project path round-trip, video tile state transitions, specific import error messages.
+
+7. **PR4 — Alignment evidence + override** (`stereo_align.py` + `plane_project.py` + `project_window.py`). `evaluate_plan_alignment` with discriminative-gap evidence, `AlignmentResult` (plain-English `reason`, `warnings`), named constants, policy/migration, `set_plan_alignment`, alignment UI card (plain-language combo labels, overlay thumbnail, undo). Tests: asymmetric connectors → correct mode; symmetric board → `auto_ok=False`; legacy fixture unchanged; manual outline + override; undo; 90° mismatch warning; existing `test_plan_alignment.py` untouched.
+
+8. **Deferred PR5 (optional) — Calibration-mat diagnostic** per §7.5, after real-print validation.
 
 ### Overall verification
-- `QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q` — existing 266 tests + new tests green; no skips introduced except explicitly environment-gated video codec tests (core `mosaic_from_frames` covers logic).
-- `suwmairka benchmark` existing gates unchanged and passing.
-- Synthetic photogrammetry tests/benchmarks record measured improvements (distortion correction ratios, calibration recovery, mosaic quality/timing/RSS, alignment accuracy); numbers included in PR notes.
-- Manual smoke on hardware when available (phone calibration video + PCB video); synthetic tests remain the CI acceptance gate.
+- `QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q` (Linux/macOS: env var prefix; Windows PowerShell: `$env:QT_QPA_PLATFORM='offscreen'; python -m pytest -q`) — existing 266 tests + new tests green.
+- Synthetic photogrammetry tests record measured improvements (distortion correction ratios, calibration recovery, mosaic quality/timing/RSS); numbers included in PR notes.
+- Manual smoke on hardware when available (phone calibration video + PCB video); synthetic tests are the CI acceptance gate.
 
 ---
 
@@ -369,3 +476,76 @@ Three reviewers were run against the first draft from distinct angles. Verified 
 | 14 | Arch/Validation | Tests missing for legacy migration, profile embed/delete store, nested paths, oriented cache, preprocess preservation, side coordinates, rebuild/cancel, manual outline+override, duplicate refresh, EXIF rotation, double profile | Included in §5.5, §6.5, §7.4 and PR acceptance |
 
 Verified reviewer probe facts were independently re-checked where quoted (OpenCV API presence/anisotropy/round-trip, asset dimensions/DPI, aligned 266-test collection).
+
+---
+
+## 12. Second-Round Review Findings and Disposition (KISS/DRY, Portability, UI/UX)
+
+Three further reviewers challenged this plan from new angles. Findings and how each was addressed:
+
+### 12.1 KISS and DRY (simplicity, code reuse, actionability)
+
+| # | Finding | Severity | Disposition |
+|---|---|---|---|
+| K1 | `prepare_source_image` returned an untyped `dict` with ≥10 keys; every consumer would access it inconsistently | High | **Fixed §3.2:** replaced with typed `SourceImageInfo` dataclass with defined defaults; field types documented |
+| K2 | `classify_roles` and `oriented_photo_path` listed as consumers of `prepare_source_image` — paying full undistortion cost for tasks that don't need geometry accuracy | High | **Fixed §3.2:** both stay on raw image; only geometry consumers (`process_view`, side helpers) use prepared source; explicitly noted |
+| K3 | `K_t = scale(K, s)` — `s` never defined; ambiguous when width and height ratios differ | High | **Fixed §5.1:** `s = (w/cal_w + h/cal_h) / 2`; only valid when both ratios agree within 1%, else `applied=False` |
+| K4 | `CharucoBoard(size=(7,5), ...)` keyword argument — does not exist in OpenCV 5.1.0 | High | **Fixed §5.2:** changed to positional `cv2.aruco.CharucoBoard((7, 5), 0.030, 0.022, dictionary)` |
+| K5 | Two separate cancellation exceptions (`CalibrationCancelled`, `MosaicCancelled`) | Medium | **Fixed §5.1:** single `OperationCancelledError` shared from `camera_profile.py`; both calibration and mosaic raise/propagate it |
+| K6 | `frame_sharpness` (Laplacian variance) duplicated in `calibrate_camera.py` and `video_mosaic.py` | Medium | **Fixed §5.1:** `frame_sharpness()` defined once in `camera_profile.py`, imported by both |
+| K7 | `ProgressCallback` type inconsistency across modules | Medium | **Fixed §5.1:** `ProgressCallback = Callable[[int, int, str], None]` defined once in `camera_profile.py` |
+| K8 | `PREPARE_VERSION` in LRU cache key — in-memory cache never survives a restart; constant adds nothing | Low | **Fixed §3.2:** removed `PREPARE_VERSION` from cache key |
+| K9 | Chain-pass registration fallback (register failed frames to nearest accepted, compose H) — not needed for short steady video, compounds drift risk | High | **Fixed §6.1:** chain-pass removed; if >50% fail, emit warning and fall back to sharpest registered frame; user is told to re-shoot |
+| K10 | `conf: Any` field on `MosaicResult` — internal detail with no typed contract | Low | **Fixed §6.1:** removed `conf`; diagnostic data under `meta.diagnostics` |
+| K11 | Excessive mosaic metadata — all fields in top-level `meta`; most are diagnostic noise | Medium | **Fixed §6.1:** minimal top-level meta (version, frames_used, method, warnings, lens_correction, recipe); diagnostic fields under `meta.diagnostics` |
+| K12 | Reference selection had 7 multi-criterion scoring formula; unclear precedence | Medium | **Fixed §6.1:** explicit formula `score = frame_sharpness(gray) × quad_fill_ratio`; simple and reproducible |
+| K13 | `AlignmentResult` exposed untyped `scores: dict[str, dict[str, float]]` and `evidence: dict[str, Any]` to UI consumers | Medium | **Fixed §7.1:** public fields are `mode`, `auto_ok`, `reason` (plain English), `warnings` (plain English); internal `_margin`/`_scores` for tests only |
+| K14 | `AUTO_MARGIN` and `FAMILY_GAP_MIN` had no initial values — unimplementable | High | **Fixed §7.1:** `AUTO_MARGIN = 0.10`, `FAMILY_GAP_MIN = 0.05`, all weights given |
+| K15 | §7.5 deferred section was 300+ words for a feature not being built | Low | **Fixed §7.5:** compressed to 3 sentences |
+| K16 | PR slices too large (PR1 touched 5 files; PR3 touched 4 files) | High | **Fixed §10:** split into 8 smaller PRs, each touching ≤1 new module + ≤2 existing files |
+| K17 | `mosaic_from_video` and `calibrate_from_video` risked duplicating algorithm in two implementations | High | **Fixed §5.2, §6.1:** both are explicitly specified as thin wrappers calling the `_from_frames` variant |
+| K18 | No before/after project JSON example; implementers would guess field names | Medium | **Fixed §4.1:** concrete before/after JSON example added |
+| K19 | Coordinate frame terminology scattered across 4 sections | Medium | **Fixed §3.1:** added coordinate frame reference table at the top of §3 |
+| K20 | `_build_llm_inputs` wholesale `preprocess` overwrite noted as a hazard but no fix given | High | **Fixed §4.2:** explicit fix: `v.setdefault("preprocess", {}).update({"camera": cam_info})` |
+
+### 12.2 Cross-Platform Portability (macOS / Linux / Windows)
+
+| # | Finding | Severity | Disposition |
+|---|---|---|---|
+| P1 | New path fields (`video`, `poster_image`, `mosaic_image`) not in `from_dict()` `path_keys` — projects can't be reopened on any platform | Critical | **Fixed §4.2:** explicitly required to be added to `path_keys` |
+| P2 | Atomic write: temp file location unspecified; `tempfile.gettempdir()` fails with cross-device rename on Windows | Critical | **Fixed §6.1, §6.2:** mandated `path.with_name(path.name + ".tmp")` (same directory); `os.replace` with `PermissionError` retry |
+| P3 | `%APPDATA%` used as a pathlib string — creates a literal `%APPDATA%` directory on Windows | High | **Fixed §4.1:** mandated `Path(os.environ["APPDATA"])` expansion; profile store aligned with existing `paths.py` `QStandardPaths` |
+| P4 | `CAP_PROP_ORIENTATION_AUTO/META` returns `-1.0` (unsupported) on GStreamer/DirectShow — silent wrong orientation | High | **Fixed §6.1:** explicit check: if returned value < 0, skip silently; no mandatory fallback assumed |
+| P5 | No explicit `cv2.CAP_FFMPEG` backend — GStreamer/DirectShow on Linux/Windows may silently drop `.mov`/`.mkv` | High | **Fixed §5.2, §6.1:** all `VideoCapture` calls use `VideoCapture(path, cv2.CAP_FFMPEG)` |
+| P6 | `NamedTemporaryFile(delete=True)` + `VideoCapture(tmp.name)` raises `PermissionError` on Windows | High | **Fixed §6.2:** explicit instruction: never use `NamedTemporaryFile`; copy to project directory first |
+| P7 | JSON files use text-mode write — CRLF on Windows breaks cross-platform content hashing | Medium | **Fixed §4.1:** mandated `newline="\n"` in all `write_text` calls for JSON files; applies to camera profiles and mosaic.json |
+| P8 | `np.random.seed()` deprecated in NumPy 2.x; mutates global state across threads | Medium | **Fixed §6.1:** use `np.random.default_rng(42)` thread-local |
+| P9 | `USAC_MAGSAC` may be absent in non-standard OpenCV builds | Low | **Fixed §5.1:** `_HOMOGRAPHY_METHOD = cv2.USAC_MAGSAC if hasattr(cv2, "USAC_MAGSAC") else cv2.RANSAC` guard |
+| P10 | Linux case-sensitive filesystem: `.m4v` filter won't match `.M4V` files | Low | **Fixed §6.3:** note to check case-folded extension at import on Linux |
+| P11 | No `set(CAP_PROP_POS_FRAMES, ...)` seek — accuracy varies by backend | Medium | **Fixed §6.1:** mandated sequential `grab()/retrieve()` only, no frame-index seek |
+| P12 | XDG config vs data dir: plan used `$XDG_CONFIG_HOME` for persistent user data (should be `XDG_DATA_HOME`) | Low | **Fixed §4.1:** changed to `XDG_DATA_HOME` (`~/.local/share`) for Linux |
+| P13 | Windows CI test execution for `QT_QPA_PLATFORM=offscreen` not specified | Low | **Fixed §10:** PowerShell equivalent added to overall verification |
+| P14 | `write_printable_target` must not use `__file__`-relative paths in packaged builds | Medium | **Fixed §5.2:** explicitly noted: target always generated dynamically; no static asset path accessed |
+
+### 12.3 UI/UX — Anti-patterns, Labels, Controls
+
+| # | Finding | Severity | Disposition |
+|---|---|---|---|
+| U1 | `video_needs_profile`, `mosaic_failed`, `mosaic_low_registration` — raw code strings in guidance; would ship verbatim to users | Critical | **Fixed §5.4:** all guidance strings specified as plain English |
+| U2 | Alignment combo: `Same`/`Flip X`/`Flip Y` are axis-math labels; ambiguous even to engineers | High | **Fixed §7.3:** changed to `No flip` / `Mirror left-right` / `Mirror top-bottom` / `Rotate 180°` |
+| U3 | Status `Auto · flipx · high confidence` — code identifier + ML jargon | High | **Fixed §7.1, §7.3:** `AlignmentResult.reason` is plain English; status label uses it directly |
+| U4 | `Matched iPhone 14 · RMS 0.38 px` — "RMS px" is meaningless to the user | Medium | **Fixed §5.4:** status shows `Lens correction: [iPhone 14 ▼]`; RMS only in expert Details section |
+| U5 | `Profile not applied: 4:3 photo vs 16:9 video profile` — internal mechanism exposed | Medium | **Fixed §5.4:** changed to `"Lens profile skipped — made from a different camera mode or resolution"` |
+| U6 | `No profile` status — curt null state | Low | **Fixed §5.4:** changed to `"No correction"` |
+| U7 | `Auto (match camera)` combo option — "match camera" is vague | Low | **Fixed §5.4:** changed to `Auto-detect` |
+| U8 | `Inherit project` per-view combo — programmer inheritance model in UI | Medium | **Fixed §5.4:** per-view override hidden behind disclosure triangle; label changed to `Use project setting` |
+| U9 | `Calibrate camera…` button in primary Photos step — wrong location for one-time expert task | High | **Fixed §5.4:** moved to `Manage profiles…` link; contextual prompt in guidance checklist instead |
+| U10 | `video · still built on Analyze` — "still" reads as adverb; "Analyze" as noun is opaque | High | **Fixed §6.3:** changed to `Video — processed when you Analyze`; state badges `🎬 Video — ready` / `Video — processing failed` |
+| U11 | CalibrationDialog described as a form, not a flow | High | **Fixed §5.4:** respecified as 7-step wizard with explicit step labels, pass/fail result, and named actions (Save / Save anyway / Try again) |
+| U12 | Guidance entries said "Show mosaic status via compute_guidance (code_key)" — no user text specified | Critical | **Fixed §5.4:** all four guidance states have explicit user-facing text |
+| U13 | No undo for video import; no visible remove button | Medium | **Fixed §6.2, §6.3:** video import added to undo stack; ✕ remove button on hover |
+| U14 | Alignment card shows confidence score but no visual overlay — user can't verify without diagram | High | **Fixed §7.3:** overlay thumbnail added; when `not auto_ok`, "Does this look right?" prompt shown |
+| U15 | Video import error messages unspecified ("catches errors") | High | **Fixed §6.3:** three specific error messages defined for unsupported format, permissions, no video track |
+| U16 | `Add and analyze both top and bottom views to align` — "views" is app-internal | Low | **Fixed §7.3:** changed to `"Analyze top and bottom photos first to enable alignment."` |
+| U17 | Calibration progress bar unspecified | Medium | **Fixed §5.4:** four step labels specified: "Finding calibration board…" → "Selecting best frames…" → "Computing lens model…" → "Checking result quality…" |
+| U18 | No mosaic thumbnail update until full analysis complete | Medium | **Fixed §6.3:** worker updates video tile thumbnail after mosaic step, before classify_roles |
